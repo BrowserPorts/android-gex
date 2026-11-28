@@ -538,12 +538,25 @@ pub fn load_or_compile(
     // Compiled here and not kept by the process (`memo`): what is kept is
     // the file.
     let mut module = compile_uncached(engine, &wasm).context("validating translated wasm")?;
-    // Over budget with nothing it may evict (this run maps all it has):
+    // Over budget: first what it may evict (the last walk's oldest entries
+    // this process does not map: another build's, an earlier run's). Still
+    // over budget with nothing it may evict (this run maps all it has):
     // kept in memory, not stored, so the cache's disk stays at its budget
-    // while a run makes more than the budget holds.
+    // while a run makes more than the budget holds -- and a sweep started,
+    // which finds what else may go for the next store.
     let budget = budget_for(dir);
-    let full = ledger_update(dir, |old| old.unwrap_or_default()).is_some_and(|l| l.bytes > budget);
+    let room = (wasm.len() as u64).saturating_mul(4).max(1 << 20);
+    let full = ledger_update(dir, |old| {
+        let mut l = old.unwrap_or_default();
+        if l.bytes > budget {
+            let over = l.bytes - budget;
+            l.bytes = l.bytes.saturating_sub(evict_victims(dir, over.saturating_add(room), l.walked));
+        }
+        l
+    })
+    .is_some_and(|l| l.bytes > budget);
     if full {
+        let _ = account_store(dir, 0, budget);
         return Ok(Loaded { module, metadata, hit: false });
     }
     if let Some(serialized) = serialize(&module) {
