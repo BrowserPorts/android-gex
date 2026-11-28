@@ -11951,6 +11951,15 @@ pub fn resume_guest_clock_at(ns: u64) {
     GUEST_OFFSET.store(off.clamp(i64::MIN as i128, i64::MAX as i128) as i64, std::sync::atomic::Ordering::Release);
 }
 
+/// The guest's clocks moved `ns` nanoseconds ahead at once: time the host
+/// skips while every guest thread waits (`GEX_IDLE_SKIP`), so a guest that
+/// sleeps does not wait for the host's slowed clock to get there. Its waits
+/// move on with it (the host's side of a wait counts the skip too).
+#[cfg(not(target_family = "wasm"))]
+pub fn skip_guest_clock(ns: u64) {
+    GUEST_OFFSET.fetch_add(ns.min(i64::MAX as u64) as i64, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// The guest's time written for a snapshot ([`crate::snap`]): its clocks'
 /// reading at the hold, the monotonic clock's base and what has been held
 /// from it, the clock scale, and the wall clock's shift and any time a

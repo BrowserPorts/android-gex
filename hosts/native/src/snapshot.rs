@@ -57,20 +57,71 @@ fn held_ns() -> u64 {
 /// a hold, as the guest's own clocks do not move then
 /// (`gex_kernel::syscalls::pause_clocks`). `Instant`'s two calls a wait
 /// makes, `now` and `elapsed`.
+///
+/// And on which time skipped while every guest thread waited counts as
+/// gone by ([`start_idle_skip`]), as it does on the guest's clocks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Since {
     at: Instant,
     held: u64,
+    skipped: u64,
 }
 
 impl Since {
     pub(crate) fn now() -> Since {
-        Since { at: Instant::now(), held: held_ns() }
+        Since { at: Instant::now(), held: held_ns(), skipped: SKIPPED_HOST_NS.load(Ordering::Acquire) }
     }
 
     pub(crate) fn elapsed(&self) -> Duration {
-        self.at.elapsed().saturating_sub(Duration::from_nanos(held_ns().saturating_sub(self.held)))
+        let skipped = Duration::from_nanos(SKIPPED_HOST_NS.load(Ordering::Acquire).saturating_sub(self.skipped));
+        (self.at.elapsed() + skipped).saturating_sub(Duration::from_nanos(held_ns().saturating_sub(self.held)))
     }
+}
+
+/// Host time skipped so far while every guest thread waited
+/// ([`start_idle_skip`]).
+static SKIPPED_HOST_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `GEX_IDLE_SKIP=1`: while every guest thread waits in the host (in a
+/// sleep, a futex, a poll, a read) and none runs, the guest's clocks move
+/// on at once rather than at the host's pace -- `GEX_IDLE_SKIP_MS` of the
+/// guest's time (50 unless said) at a step, a step at most every 25 ms of
+/// the host's (longer than the slices a wait checks its time in, so each
+/// waiter sees one step before the next), after 5 ms of quiet. A system
+/// that sleeps on timers, slowed by `GEX_TIME_SCALE`, then sleeps at the
+/// host's speed. Never while a snapshot hold is asked for. Off unless set.
+pub(crate) fn start_idle_skip() {
+    if std::env::var("GEX_IDLE_SKIP").as_deref() != Ok("1") {
+        return;
+    }
+    let step_ms: u64 = std::env::var("GEX_IDLE_SKIP_MS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(50);
+    let _ = std::thread::Builder::new().name("gex-idle-skip".into()).spawn(move || {
+        let (mut quiet_from, mut last_step, mut said) = (None::<Instant>, Instant::now(), Instant::now());
+        let (mut steps, mut guest_ns) = (0u64, 0u64);
+        loop {
+            std::thread::sleep(Duration::from_millis(1));
+            let (live, blocked) = (LIVE.load(Ordering::Acquire), BLOCKED.load(Ordering::Acquire));
+            if pending() || live == 0 || blocked < live {
+                quiet_from = None;
+                continue;
+            }
+            let from = *quiet_from.get_or_insert_with(Instant::now);
+            if from.elapsed() < Duration::from_millis(5) || last_step.elapsed() < Duration::from_millis(25) {
+                continue;
+            }
+            let guest = step_ms * 1_000_000;
+            let scale = gex_kernel::syscalls::time_scale().max(1) as u64;
+            gex_kernel::syscalls::skip_guest_clock(guest);
+            SKIPPED_HOST_NS.fetch_add(guest * scale, Ordering::AcqRel);
+            last_step = Instant::now();
+            steps += 1;
+            guest_ns += guest;
+            if said.elapsed() >= Duration::from_secs(60) {
+                said = Instant::now();
+                eprintln!("gex: idle skip: {steps} steps, {:.1} s of the guest's time skipped", guest_ns as f64 / 1e9);
+            }
+        }
+    });
 }
 
 /// Whether a hold is asked for: threads stop at their next hook.
