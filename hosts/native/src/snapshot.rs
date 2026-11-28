@@ -52,6 +52,40 @@ fn held_ns() -> u64 {
     HELD_TOTAL.load(Ordering::Acquire) + now
 }
 
+/// Guest threads being started (a fork's child, a new thread, a restored
+/// process's), from before their host thread is made until they are in
+/// their run loop ([`Live`]): a hold waits for none, or a snapshot taken
+/// meanwhile would leave the new one out (a parent snapshotted just after
+/// its fork resumed waiting for a child that was not in the snapshot).
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// One thread being started ([`STARTING`]): made by whoever starts it,
+/// carried into its host thread ([`Starting::carry`]), and let go when it
+/// enters its run loop, or when that thread ends without getting there.
+pub(crate) struct Starting(());
+
+impl Starting {
+    pub(crate) fn new() -> Starting {
+        STARTING.fetch_add(1, Ordering::AcqRel);
+        Starting(())
+    }
+
+    /// On the new thread: held until it enters its run loop.
+    pub(crate) fn carry(self) {
+        CARRIED.with(|c| *c.borrow_mut() = Some(self));
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+thread_local! {
+    static CARRIED: std::cell::RefCell<Option<Starting>> = const { std::cell::RefCell::new(None) };
+}
+
 /// When a wait began, on a clock that stands still while the system is
 /// held: a blocking call's timeout measured with it does not run out during
 /// a hold, as the guest's own clocks do not move then
@@ -143,6 +177,8 @@ impl Live {
         let at = (memory.map_or(0, |m| m.bytes().as_ptr() as usize), ctx_addr, tid);
         LIVE_AT.lock().unwrap_or_else(|e| e.into_inner()).push(at);
         LIVE.fetch_add(1, Ordering::AcqRel);
+        // Counted live now: no longer one being started.
+        drop(CARRIED.with(|c| c.borrow_mut().take()));
         Live { at }
     }
 }
@@ -264,7 +300,7 @@ pub(crate) fn ask(limit: Duration) -> Result<Hold, String> {
         let live = LIVE.load(Ordering::Acquire);
         let parked = PARKED.load(Ordering::Acquire);
         let blocked = BLOCKED.load(Ordering::Acquire);
-        if parked + blocked >= live && live == LIVE.load(Ordering::Acquire) {
+        if parked + blocked >= live && live == LIVE.load(Ordering::Acquire) && STARTING.load(Ordering::Acquire) == 0 {
             // No guest time passes while it is held, nor does a blocked
             // call's timeout run down ([`Since`]).
             gex_kernel::syscalls::pause_clocks();
@@ -273,7 +309,11 @@ pub(crate) fn ask(limit: Duration) -> Result<Hold, String> {
         }
         if started.elapsed() > limit {
             PENDING.store(false, Ordering::Release);
-            return Err(format!("{} of {live} threads did not stop in {limit:?} ({parked} held, {blocked} blocked)", live.saturating_sub(parked + blocked)));
+            return Err(format!(
+                "{} of {live} threads did not stop in {limit:?} ({parked} held, {blocked} blocked, {} being started)",
+                live.saturating_sub(parked + blocked),
+                STARTING.load(Ordering::Acquire)
+            ));
         }
         std::thread::sleep(Duration::from_millis(1));
     }

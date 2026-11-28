@@ -3109,12 +3109,18 @@ fn start_guest_thread(cx: Arc<SpawnContext>, child: ThreadState) -> Result<()> {
         }
         return Ok(());
     }
+    // Counted as being started until it is in its run loop, for a
+    // snapshot's hold.
+    let starting = snapshot::Starting::new();
     let spawned = std::thread::Builder::new()
         .name(format!("gex-tid-{}", child.tid))
         .stack_size(guest_thread_stack())
         .spawn({
             let cx = Arc::clone(&cx);
-            move || guest_thread_body(cx, child)
+            move || {
+                starting.carry();
+                guest_thread_body(cx, child)
+            }
         });
     if spawned.is_err() {
         cx.running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -3544,10 +3550,12 @@ fn run_child_thread(
         Arc::clone(&k.procs)
     };
     let locks = Arc::clone(&cx.kernel.lock().unwrap_or_else(|e| e.into_inner()).file_locks);
+    let starting = snapshot::Starting::new();
     std::thread::Builder::new()
         .name(format!("gex-pid-{pid}"))
         .stack_size(guest_thread_stack())
         .spawn(move || {
+            starting.carry();
             // (Weak: a child that execs drops its context, and its memory
             // (the parent's copy) with it, while the new program runs.)
             // (Its record locks are in a table every process shares.)
