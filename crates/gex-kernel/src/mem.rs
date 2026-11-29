@@ -2921,6 +2921,26 @@ impl MemoryMap {
         (a, b)
     }
 
+    /// The host's page size, where it can give pages back ([`HostPages`]).
+    pub fn host_page(&self) -> Option<u64> {
+        self.pages.0.as_ref().map(|h| h.page)
+    }
+
+    /// Whether the host holds any of `[a, b)` (`None`: it cannot say). A
+    /// page it never gave reads as zero, and reading it makes the host give
+    /// it (on macOS): a copy asks first.
+    pub fn holds_any(&self, a: u64, b: u64) -> Option<bool> {
+        self.resident.as_ref().and_then(|r| (r.0)(a, b)).map(|n| n > 0)
+    }
+
+    /// Make `[lo, hi)` read as zero without reading it: the host pages
+    /// wholly inside given back ([`Self::discard_pages`]), the rest left for
+    /// the caller to zero (returned as the part given back, `(lo, lo)`:
+    /// none).
+    pub fn clear_pages(&mut self, lo: u64, hi: u64) -> (u64, u64) {
+        self.discard_pages(lo, hi)
+    }
+
     /// The host's page size, where it can make ranges one ([`HostAlias`]).
     pub fn alias_page(&self) -> Option<u64> {
         self.aliases.host.as_ref().map(|h| h.page)

@@ -81,6 +81,27 @@ int main(void) {
     kept[5] = 'n';
     CHECK(moved[5] == 'k');
 
+    // A move onto a range that held other bytes, from a source mostly never
+    // written (a Java heap's collector moves its whole space so): the
+    // source's empty pages arrive as zeros, not as what was there, and its
+    // written ones as written. An odd page in, so the host's larger pages
+    // cannot simply be moved and the bytes are copied.
+    char *old = mmap(0, 9 * P, rw, anon, -1, 0);
+    char *space = mmap(0, 9 * P, rw, anon, -1, 0);
+    CHECK(old != MAP_FAILED && space != MAP_FAILED);
+    memset(old, 0xaa, 9 * P);
+    space[P + 3] = 'x';
+    space[6 * P + 7] = 'y';
+    CHECK(mremap(space + P, 8 * P, 8 * P, MREMAP_MAYMOVE | MREMAP_FIXED, old) == old);
+    CHECK(old[3] == 'x' && old[5 * P + 7] == 'y');
+    for (int i = 0; i < 8 * P; i++) {
+        if (i != 3 && i != 5 * P + 7 && old[i] != 0) {
+            printf("byte %d of the moved space is %#x, not 0\n", i, (unsigned char)old[i]);
+            return 1;
+        }
+    }
+    CHECK((unsigned char)old[8 * P] == 0xaa);
+
     printf("mremap ok\n");
     return 0;
 }

@@ -260,6 +260,22 @@ pub fn set_result(m: &mut GuestMem<'_>, ctx_addr: u64, ret: u64) -> Result<(), E
 
 /// `*at` calls use this to mean "relative to the current directory".
 const AT_FDCWD: i32 = -100;
+
+/// Write `data` at `at` a 4 KiB page at a time, the pages of zeros by
+/// [`GuestMem::zero_dirty`] (written only where not zero already), so the
+/// host commits only the pages that hold something. `at` page-aligned.
+fn write_sparse(m: &mut GuestMem<'_>, at: u64, data: &[u8]) -> Result<(), Errno> {
+    for (k, page) in data.chunks(4096).enumerate() {
+        let to = at + (k * 4096) as u64;
+        if crate::page_is_zero(page) {
+            m.zero_dirty(to, page.len())?;
+        } else {
+            m.write(to, page)?;
+        }
+    }
+    Ok(())
+}
+
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
@@ -5723,32 +5739,70 @@ impl MapIo<'_> {
         // before the map changes and written after: the new range may not
         // have been memory until it is mapped.
         let (a, b) = mm.move_pages(to, addr, keep as u64);
-        let (head, tail) = if a < b {
-            (m.read(addr, (a - addr) as usize)?.to_vec(), m.read(b, (addr + keep as u64 - b) as usize)?.to_vec())
+        // What is copied rather than moved, as offsets from `addr`.
+        let copied: Vec<(u64, u64)> = if a < b {
+            vec![(0, a - addr), (b - addr, keep as u64)]
         } else {
-            (m.read(addr, keep)?.to_vec(), Vec::new())
+            vec![(0, keep as u64)]
         };
+        // Read only the host pages the host holds: one it never gave reads
+        // as zero, and reading it makes the host give it (on macOS), so a
+        // Java heap's collector, which moves its whole space every
+        // collection, made all of it the process's.
+        // Not for a file's mapping: a page of one the host never gave is
+        // the file's bytes (a mapping of its pages, `GEX_MAP_FILES`), not
+        // zero.
+        let anon = mm.vma_at(addr).is_some_and(|v| v.origin.is_none());
+        let g = mm.host_page().unwrap_or(crate::mem::PAGE_SIZE).max(crate::mem::PAGE_SIZE);
+        let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+        for &(lo, hi) in &copied {
+            let mut s = lo;
+            while s < hi {
+                let e = ((addr + s) / g * g + g - addr).min(hi);
+                if !anon || mm.holds_any(addr + s, addr + e) != Some(false) {
+                    chunks.push((s, m.read(addr + s, (e - s) as usize)?.to_vec()));
+                }
+                s = e;
+            }
+        }
         let dst = mm.mremap_to(addr, old_len, new_len, to, keep_old)?;
         if a < b && dst != to {
             eprintln!("gex: BUG: mremap moved pages to {to:#x} and the mapping to {dst:#x}");
             return Err(Errno::EFAULT);
         }
-        m.write(dst, &head)?;
-        if a < b {
-            m.write(dst + (b - addr), &tail)?;
+        // Where the bytes land, and what the mapping grew by, made zero
+        // without reading it, then the pages that held something written.
+        let mut zeroed: Vec<(u64, u64)> = copied.iter().map(|&(lo, hi)| (dst + lo, dst + hi)).collect();
+        if new_len > keep as u64 {
+            zeroed.push((dst + keep as u64, dst + new_len));
         }
-        if new_len as usize > keep {
-            m.zero_dirty(dst + keep as u64, new_len as usize - keep)?;
-        }
+        // The source, emptied and kept (`MREMAP_DONTUNMAP`).
         if keep_old {
             if a < b {
-                m.zero_dirty(addr, (a - addr) as usize)?;
-                m.zero_dirty(b, (addr + old_len - b) as usize)?;
+                zeroed.push((addr, a));
+                zeroed.push((b, addr + old_len));
             } else {
-                m.zero_dirty(addr, old_len as usize)?;
+                zeroed.push((addr, addr + old_len));
             }
-            // The source, emptied and kept (`MREMAP_DONTUNMAP`): its pages
-            // a `userfaultfd` registered are missing. (The map is held.)
+        }
+        for (lo, hi) in zeroed {
+            if hi <= lo {
+                continue;
+            }
+            let (x, y) = mm.clear_pages(lo, hi);
+            if x < y {
+                m.zero_dirty(lo, (x - lo) as usize)?;
+                m.zero_dirty(y, (hi - y) as usize)?;
+            } else {
+                m.zero_dirty(lo, (hi - lo) as usize)?;
+            }
+        }
+        for (off, data) in chunks {
+            write_sparse(m, dst + off, &data)?;
+        }
+        if keep_old {
+            // Its pages a `userfaultfd` registered are missing. (The map is
+            // held.)
             mm.uffd_emptied(addr, addr + old_len);
         }
         Ok(dst)
