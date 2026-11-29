@@ -27,8 +27,11 @@ status=0
 # two processes, a parent and its forked child, talking over two pipes,
 # the child's state in its own memory and its end waited for. snapfive:
 # the same with a child that execs another program (the other build of
-# it, which a run at the low base can exec).
-for p in snapone snaptwo snapthree snapfour snapfive; do
+# it, which a run at the low base can exec). snapsix: the same pair over
+# unix sockets, a listener with a connection not yet accepted, bytes and a
+# passed pipe in flight. snapseven: the same pair sharing a mapping of a
+# file in a tmpfs (/dev/shm), carried with its mount.
+for p in snapone snaptwo snapthree snapfour snapfive snapsix snapseven; do
 case $p in
     snapone) set -- "$HERE/bin/$p" "$HERE/src/$p.c" ;;
     snapfive) set -- "$HERE/bin/low/$p" "$HERE/bin/$p" ;;
