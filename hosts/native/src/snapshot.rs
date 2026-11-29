@@ -369,10 +369,13 @@ fn survey() -> Vec<String> {
     let mut ids = gex_kernel::snap::Ids::new();
     // What refused, as a key (the refusal less what is particular to it),
     // with how many times and one example.
-    let mut by: std::collections::BTreeMap<String, (usize, String)> = std::collections::BTreeMap::new();
+    let mut by: std::collections::BTreeMap<String, (usize, Vec<String>)> = std::collections::BTreeMap::new();
     let mut note = |key: String, example: String| {
-        let e = by.entry(key).or_insert((0, example));
+        let e = by.entry(key).or_insert((0, Vec::new()));
         e.0 += 1;
+        if e.1.len() < 3 {
+            e.1.push(example);
+        }
     };
     let key_of = |why: &str| -> String {
         // "an open file of a kind ...: TypeName { fields }" -> the type name.
@@ -401,7 +404,9 @@ fn survey() -> Vec<String> {
             }
         }
         for (fd, path, why) in k.fds.snap_refusals(&mut ids) {
-            note(format!("fd: {}", key_of(&why)), format!("pid {pid} ({name}) fd {fd} {path}"));
+            // The handle's own words, shortened, after the descriptor's.
+            let what: String = why.split_once("carry yet: ").map_or(String::new(), |(_, w)| format!(": {}", w.chars().take(60).collect::<String>()));
+            note(format!("fd: {}", key_of(&why)), format!("pid {pid} ({name}) fd {fd} {path}{what}"));
         }
         if !threads_in(&cx.memory).iter().any(|&(_, t)| t == pid) {
             note("thread: its first thread has ended".into(), format!("pid {pid} ({name})"));
@@ -429,8 +434,8 @@ fn survey() -> Vec<String> {
     }
     let mut rows: Vec<_> = by.into_iter().collect();
     rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    for (key, (count, example)) in rows {
-        out.push(format!("{count:>5} x {key} (e.g. {example})"));
+    for (key, (count, examples)) in rows {
+        out.push(format!("{count:>5} x {key} (e.g. {})", examples.join("; ")));
     }
     out
 }
