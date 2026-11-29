@@ -581,6 +581,11 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         gex_kernel::loopdev::snap(&mut w);
         gex_kernel::dm::snap(&mut w);
         std::fs::write(dir.join("devices.bin"), w.into_bytes()).map_err(|e| format!("devices: {e}"))?;
+        // The cgroup hierarchies, v1 and v2: their groups and members.
+        let mut w = gex_kernel::snap::W::new();
+        gex_kernel::cgroup1::snap(&mut w);
+        gex_kernel::cgroup::snap(&mut w).map_err(|e| format!("cgroups: {e}"))?;
+        std::fs::write(dir.join("cgroups.bin"), w.into_bytes()).map_err(|e| format!("cgroups: {e}"))?;
         // The security server: its policy, SIDs, booleans and mode.
         let mut w = gex_kernel::snap::W::new();
         gex_kernel::selinux::kernel_server().lock().unwrap_or_else(|e| e.into_inner()).snap(&mut w);
@@ -593,6 +598,14 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         let mut w = gex_kernel::snap::W::new();
         k.vfs.snap_mounts(&mut w, &mut ids);
         std::fs::write(dir.join("mounts.bin"), w.into_bytes()).map_err(|e| format!("mounts: {e}"))?;
+    }
+    // The binder driver, whole: its transactions carry descriptions, which
+    // may be of the mounts' files; the descriptors on its devices name its
+    // processes.
+    {
+        let mut w = gex_kernel::snap::W::new();
+        gex_kernel::binder::snap(&mut w, &mut ids).map_err(|e| format!("binder: {e}"))?;
+        std::fs::write(dir.join("binder.bin"), w.into_bytes()).map_err(|e| format!("binder: {e}"))?;
     }
     let mut said = Vec::new();
     for (_, pid, ppid, pgid, sid, cx) in &listed {
@@ -838,6 +851,10 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let h = gex_kernel::netlink::Socket::unsnap_ref(ir, cx).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_BINDER => {
+            let h = gex_kernel::binder::unsnap_file(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
         other => bail!("{path}: a kind of file ({other}) this build does not restore here"),
     })
 }
@@ -1079,6 +1096,13 @@ pub(crate) fn apply(store: &mut wasmtime::Store<crate::HostState>, memory: &gex_
             let bytes = std::fs::read(&selinux).with_context(|| selinux.display().to_string())?;
             gex_kernel::selinux::kernel_server().lock().unwrap_or_else(|e| e.into_inner()).unsnap(&mut gex_kernel::snap::R::new(&bytes)).map_err(|e| anyhow!("{e}"))?;
         }
+        let cgroups = dir.join("cgroups.bin");
+        if cgroups.exists() {
+            let bytes = std::fs::read(&cgroups).with_context(|| cgroups.display().to_string())?;
+            let mut r = gex_kernel::snap::R::new(&bytes);
+            gex_kernel::cgroup1::unsnap(&mut r).map_err(|e| anyhow!("{e}"))?;
+            gex_kernel::cgroup::unsnap(&mut r).map_err(|e| anyhow!("{e}"))?;
+        }
         let devices = dir.join("devices.bin");
         if devices.exists() {
             let bytes = std::fs::read(&devices).with_context(|| devices.display().to_string())?;
@@ -1092,6 +1116,14 @@ pub(crate) fn apply(store: &mut wasmtime::Store<crate::HostState>, memory: &gex_
             let bytes = std::fs::read(&mounts).with_context(|| mounts.display().to_string())?;
             let names = std::sync::Arc::clone(&k.socket_names);
             k.vfs.unsnap_mounts(&mut gex_kernel::snap::R::new(&bytes), &mut ObjCx { objs: &mut objs, names }).map_err(|e| anyhow!("{e}"))?;
+        }
+        // The binder driver, after the mounts (its transactions may carry
+        // their files' descriptions) and before any descriptor on it.
+        let binder = dir.join("binder.bin");
+        if binder.exists() {
+            let bytes = std::fs::read(&binder).with_context(|| binder.display().to_string())?;
+            let mut cx = DescCx { k: &*k, objs: &mut objs };
+            gex_kernel::binder::unsnap(&mut gex_kernel::snap::R::new(&bytes), &mut cx).map_err(|e| anyhow!("{e}"))?;
         }
         let threads = restore_into(k, memory, &mut r, &mem_file, &mut objs, true, true)?;
         if threads[0].ctx_addr != ctx_addr {
