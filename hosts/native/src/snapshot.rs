@@ -599,6 +599,28 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         k.vfs.snap_mounts(&mut w, &mut ids);
         std::fs::write(dir.join("mounts.bin"), w.into_bytes()).map_err(|e| format!("mounts: {e}"))?;
     }
+    // Each process in a mount namespace other than its parent's: that
+    // namespace's mounts (its parent's, restored first, is what a restore
+    // copies before laying these over it).
+    {
+        let ns_of: std::collections::HashMap<i32, usize> = listed
+            .iter()
+            .map(|l| {
+                let k = l.5.kernel.lock().unwrap_or_else(|e| e.into_inner());
+                (l.1, std::sync::Arc::as_ptr(&k.vfs.view().mount_ns()) as usize)
+            })
+            .collect();
+        for l in listed.iter().skip(1) {
+            let (pid, ppid) = (l.1, l.2);
+            if ns_of.get(&pid) == ns_of.get(&ppid) {
+                continue;
+            }
+            let k = l.5.kernel.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = gex_kernel::snap::W::new();
+            k.vfs.snap_mounts(&mut w, &mut ids);
+            std::fs::write(dir.join(format!("mounts-{pid}.bin")), w.into_bytes()).map_err(|e| format!("pid {pid}: mounts: {e}"))?;
+        }
+    }
     // The binder driver, whole: its transactions carry descriptions, which
     // may be of the mounts' files; the descriptors on its devices name its
     // processes.
@@ -907,6 +929,15 @@ static CHILDREN: std::sync::Mutex<(Vec<(std::path::PathBuf, Vec<u8>)>, Option<Ob
 /// Its threads (context and id); its first, whose id is the pid, first.
 fn restore_into(k: &mut gex_kernel::syscalls::Kernel, memory: &gex_mem::GuestMemory, r: &mut gex_kernel::snap::R<'_>, mem_file: &std::path::Path, objs: &mut Objects, clear: bool, clocks: bool) -> anyhow::Result<Vec<gex_kernel::syscalls::ThreadState>> {
     use anyhow::{anyhow, bail, Context};
+    // A namespace of its own (its parent's, copied, with its own mounts
+    // laid over it), when the snapshot says so.
+    let own_mounts = mem_file.with_file_name(mem_file.file_name().and_then(|n| n.to_str()).map_or(String::new(), |n| n.replacen("mem-", "mounts-", 1)));
+    if own_mounts.exists() && own_mounts != mem_file {
+        let bytes = std::fs::read(&own_mounts).with_context(|| own_mounts.display().to_string())?;
+        k.vfs.unshare_mounts();
+        let names = std::sync::Arc::clone(&k.socket_names);
+        k.vfs.unsnap_mounts(&mut gex_kernel::snap::R::new(&bytes), &mut ObjCx { objs: &mut *objs, names }).map_err(|e| anyhow!("{}: {e}", own_mounts.display()))?;
+    }
     // What the process had cleared where it or the snapshot's has
     // anything, so what the snapshot left out as zero is zero.
     let mut mm = k.mem.lock();
