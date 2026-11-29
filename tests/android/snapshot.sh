@@ -32,11 +32,14 @@ status=0
 # passed pipe in flight. snapseven: the same pair sharing a mapping of a
 # file in a tmpfs (/dev/shm), carried with its mount. snapeight: the pair
 # over binder, the parent the context manager answering its child's calls.
+# snapnine: the child in a mount namespace of its own, with a tmpfs there.
 # SNAPS="snapsix snapeight" runs only those.
-for p in ${SNAPS:-snapone snaptwo snapthree snapfour snapfive snapsix snapseven snapeight}; do
+for p in ${SNAPS:-snapone snaptwo snapthree snapfour snapfive snapsix snapseven snapeight snapnine}; do
 case $p in
     snapone) set -- "$HERE/bin/$p" "$HERE/src/$p.c" ;;
     snapfive) set -- "$HERE/bin/low/$p" "$HERE/bin/$p" ;;
+    # (It unshares and mounts.)
+    snapnine) set -- --uid 0 "$HERE/bin/$p" ;;
     *) set -- "$HERE/bin/$p" ;;
 esac
 "$GEXC" run "$@" >/dev/null 2>&1
