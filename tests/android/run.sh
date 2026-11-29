@@ -139,6 +139,7 @@ run() {
     block) check "$1" "block ok" 0 ;;
     procfd) check "$1" "procfd ok" 0 ;;
     mremap) check "$1" "mremap ok" 0 ;;
+    kconfig) check "$1" "kconfig ok" 0 ;;
     mainstack) check "$1" "mainstack ok" 0 ;;
     sigqueue) check "$1" "sigqueue ok" 0 ;;
     futex) check "$1" "futex ok" 0 ;;
@@ -301,7 +302,7 @@ if [ "$#" -gt 0 ]; then
         run "$p"
     done
 else
-    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm"
+    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig"
     for p in $all; do
         run "$p"
     done
