@@ -18,17 +18,37 @@
 //! kernel path reads a guest word once and works from the copy); that a slice
 //! stays valid across a guest instruction (the borrow lives one host call).
 
+use std::sync::Arc;
 use wasmtime::SharedMemory;
+
+struct FileBackedRangeGuard {
+    base: usize,
+    len: usize,
+}
+
+impl Drop for FileBackedRangeGuard {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            forget_file_backed(self.base, self.len);
+        }
+    }
+}
 
 /// The guest's linear memory, viewable as bytes.
 #[derive(Clone)]
 pub struct GuestMemory {
     inner: SharedMemory,
+    _file_backed_guard: Arc<FileBackedRangeGuard>,
 }
 
 impl GuestMemory {
     pub fn new(inner: SharedMemory) -> GuestMemory {
-        GuestMemory { inner }
+        let cells = inner.data();
+        let _file_backed_guard = Arc::new(FileBackedRangeGuard {
+            base: cells.as_ptr() as usize,
+            len: cells.len(),
+        });
+        GuestMemory { inner, _file_backed_guard }
     }
 
     /// Total size in bytes. Fixed for the life of the process: gex sizes the
@@ -260,11 +280,59 @@ impl GuestMemory {
                 eprintln!("gex: copy-on-write mach_vm_remap of {len:#x} bytes at {at:#x}: {kr}, protection {cur}");
                 return false;
             }
+            // What was a file's there is the file's in the copy too, until
+            // written.
+            inherit_file_backed((src_base + at) as usize, (base + at) as usize, len as usize);
             true
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = src;
+            false
+        }
+    }
+
+    /// Map `len` bytes of host file `fd` from `offset` at `[start, start +
+    /// len)` of this memory, private and copy-on-write (`mmap` with
+    /// `MAP_PRIVATE | MAP_FIXED`): the file's pages, clean and shared with
+    /// every other mapping of the file until written, where a copy of the
+    /// file read in was every process's own dirty memory (a booting
+    /// Android's daemons each held their libraries so). Host-page aligned,
+    /// inside the memory, and inside the file (a host page past its end
+    /// would fault). The range is noted as file-backed ([`file_backed`]): a
+    /// page there not yet read is the file's, not zero. False where it
+    /// cannot be done, and nothing changed.
+    pub fn map_file(&self, start: u64, len: u64, fd: i32, offset: u64) -> bool {
+        let Some(page) = Self::discard_page() else { return false };
+        if len == 0 || fd < 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page) || !offset.is_multiple_of(page) || start.checked_add(len).is_none_or(|e| e > self.len() as u64) {
+            return false;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::ffi::c_void;
+            extern "C" {
+                fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+            }
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FIXED: i32 = 0x10;
+            let Ok(off) = i64::try_from(offset) else { return false };
+            let at = self.bytes()[start as usize..].as_mut_ptr() as *mut c_void;
+            // SAFETY: `[start, start + len)` is inside this memory's own
+            // mapping (checked above); the file's pages replace it, private
+            // (a write copies the page and never reaches the file), read and
+            // write as the memory's accessible part is. The caller has said
+            // the range is the file's from `offset` and all inside it.
+            let r = unsafe { mmap(at, len as usize, PROT_RW, MAP_PRIVATE | MAP_FIXED, fd, off) };
+            if r != at {
+                return false;
+            }
+            note_file_backed(at as usize, len as usize);
+            true
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (start, len, fd, offset);
             false
         }
     }
@@ -327,6 +395,7 @@ impl GuestMemory {
                 eprintln!("gex: giving back {len:#x} bytes at {start:#x} failed");
                 return false;
             }
+            forget_file_backed(at as usize, len as usize);
             true
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -385,6 +454,7 @@ impl GuestMemory {
                 eprintln!("gex: moving {len:#x} bytes from {src:#x} to {dst:#x}: {kr} at {:#x}, protection {cur}", at.wrapping_sub(base));
                 return false;
             }
+            move_file_backed((base + src) as usize, (base + dst) as usize, len as usize);
             if !self.discard(src, len) {
                 // Both name the same pages now: give `dst` its own, keeping
                 // what it holds, so a write to one is not in the other.
@@ -411,7 +481,12 @@ impl GuestMemory {
             // private anonymous mapping). Refused (and nothing moved) where
             // the memory is not one the host can so move.
             let r = unsafe { mremap(from, len as usize, len as usize, MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, to) };
-            r == to
+            if r == to {
+                move_file_backed(from as usize, to as usize, len as usize);
+                true
+            } else {
+                false
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -452,6 +527,7 @@ impl GuestMemory {
                 eprintln!("gex: mapping {len:#x} bytes at {start:#x} anew failed");
                 return false;
             }
+            forget_file_backed(at as usize, len as usize);
             let bytes = self.bytes();
             for (i, chunk) in keep.chunks(page as usize).enumerate() {
                 // A page of zeros stays untouched, and costs nothing.
@@ -471,6 +547,87 @@ impl GuestMemory {
 
 pub mod alloc_tag;
 pub mod hostthread;
+
+/// Host address ranges where a guest memory holds a host file's pages
+/// ([`GuestMemory::map_file`]), start to end, disjoint: a page there that
+/// the host never gave (not read yet, or dropped as clean) is the file's
+/// bytes, not zero, so a copy that skips untouched pages
+/// ([`host_pages_touched`]) must not skip it.
+static FILE_BACKED: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn note_file_backed_locked(m: &mut std::collections::BTreeMap<usize, usize>, addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (mut lo, mut hi) = (addr, addr.saturating_add(len));
+    // Merged with every range it touches.
+    let touching: Vec<(usize, usize)> = m.range(..=hi).rev().take_while(|(_, &e)| e >= lo).map(|(&s, &e)| (s, e)).collect();
+    for (s, e) in touching {
+        m.remove(&s);
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    m.insert(lo, hi);
+}
+
+fn note_file_backed(addr: usize, len: usize) {
+    let mut m = FILE_BACKED.lock().unwrap_or_else(|e| e.into_inner());
+    note_file_backed_locked(&mut m, addr, len);
+}
+
+fn forget_file_backed_locked(m: &mut std::collections::BTreeMap<usize, usize>, addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let hi = addr.saturating_add(len);
+    let hits: Vec<(usize, usize)> = m.range(..hi).rev().take_while(|(_, &e)| e > addr).map(|(&s, &e)| (s, e)).collect();
+    for (s, e) in hits {
+        m.remove(&s);
+        if s < addr {
+            m.insert(s, addr);
+        }
+        if e > hi {
+            m.insert(hi, e);
+        }
+    }
+}
+
+fn forget_file_backed(addr: usize, len: usize) {
+    let mut m = FILE_BACKED.lock().unwrap_or_else(|e| e.into_inner());
+    forget_file_backed_locked(&mut m, addr, len);
+}
+
+/// Whether any of `[addr, addr + len)` is file-backed ([`FILE_BACKED`]).
+pub fn file_backed(addr: usize, len: usize) -> bool {
+    let m = FILE_BACKED.lock().unwrap_or_else(|e| e.into_inner());
+    m.range(..addr.saturating_add(len)).next_back().is_some_and(|(_, &e)| e > addr)
+}
+
+/// A copy-on-write copy of `[from, from + len)` made at `to`: the parts of
+/// the source that were a file's are noted at the copy too.
+fn inherit_file_backed(from: usize, to: usize, len: usize) {
+    let mut m = FILE_BACKED.lock().unwrap_or_else(|e| e.into_inner());
+    let parts: Vec<(usize, usize)> = m.range(..from.saturating_add(len)).rev().take_while(|(_, &e)| e > from).map(|(&s, &e)| (s.max(from), e.min(from.saturating_add(len)))).collect();
+    for (s, e) in parts {
+        if s < e {
+            note_file_backed_locked(&mut m, to + (s - from), e - s);
+        }
+    }
+}
+
+/// Pages moved from `[from, from + len)` to `[to, to + len)`: replace `to`'s
+/// record with what `from` had, and forget `from`.
+fn move_file_backed(from: usize, to: usize, len: usize) {
+    let mut m = FILE_BACKED.lock().unwrap_or_else(|e| e.into_inner());
+    let parts: Vec<(usize, usize)> = m.range(..from.saturating_add(len)).rev().take_while(|(_, &e)| e > from).map(|(&s, &e)| (s.max(from), e.min(from.saturating_add(len)))).collect();
+    forget_file_backed_locked(&mut m, to, len);
+    forget_file_backed_locked(&mut m, from, len);
+    for (s, e) in parts {
+        if s < e {
+            note_file_backed_locked(&mut m, to + (s - from), e - s);
+        }
+    }
+}
 
 /// Which host pages of `[addr, addr + len)` the host has ever given this
 /// process (in memory, or swapped or compressed out of it), one byte each
@@ -780,5 +937,42 @@ pub fn raise_open_files() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn file_backed_note_forget_and_move() {
+        // Disjoint base addresses far from any real allocation in tests.
+        let base = 0x7000_0000_0000usize;
+        let mut map = BTreeMap::new();
+        note_file_backed_locked(&mut map, base + 0x1000, 0x4000);
+        note_file_backed_locked(&mut map, base + 0x5000, 0x2000);
+        assert_eq!(map.get(&(base + 0x1000)), Some(&(base + 0x7000)));
+
+        // Punch a hole in the middle: splits into two disjoint segments.
+        forget_file_backed_locked(&mut map, base + 0x2000, 0x2000);
+        assert_eq!(map.get(&(base + 0x1000)), Some(&(base + 0x2000)));
+        assert_eq!(map.get(&(base + 0x4000)), Some(&(base + 0x7000)));
+
+        // Global map forget + move preserves non-overlapping slices and
+        // clears source + destination stale state.
+        let dst = base + 0x2_0000;
+        note_file_backed(base + 0x1_0000, 0x4000);
+        note_file_backed(dst, 0x4000);
+        assert!(file_backed(base + 0x1_0000, 0x1000));
+        forget_file_backed(base + 0x1_2000, 0x2000);
+        assert!(!file_backed(base + 0x1_2000, 0x2000));
+        assert!(file_backed(base + 0x1_0000, 0x2000));
+        move_file_backed(base + 0x1_0000, dst, 0x4000);
+        assert!(!file_backed(base + 0x1_0000, 0x4000));
+        assert!(file_backed(dst, 0x2000));
+        assert!(!file_backed(dst + 0x2000, 0x2000));
+        forget_file_backed(dst, 0x4000);
+        assert!(!file_backed(dst, 0x4000));
     }
 }

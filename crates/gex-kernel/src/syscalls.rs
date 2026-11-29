@@ -6140,8 +6140,26 @@ impl MapIo<'_> {
             // which takes in what the process's shared mappings of the
             // file hold, read those zeros: libziparchive found no header,
             // and the package manager could not parse an APEX.
-            let n = file.pread_mapped(offset, m.read_mut(start, len_aligned as usize)?)? as usize;
-            m.zero_dirty(start + n as u64, len_aligned as usize - n)?;
+            // A private mapping of a host file opened only to read: the
+            // host pages wholly inside it the file's own, where the host can
+            // (`MemoryMap::map_file_pages`), and only the edges read in.
+            let taken = match file.handle.host_backing() {
+                Some((fd, size)) if !shared && !file.writable => self.mem.lock().map_file_pages(start, start + len_aligned, fd, offset, size),
+                _ => (start, start),
+            };
+            let mut read_in = |at: u64, len: u64, from: u64| -> Result<(), Errno> {
+                if len == 0 {
+                    return Ok(());
+                }
+                let n = file.pread_mapped(from, m.read_mut(at, len as usize)?)? as usize;
+                m.zero_dirty(at + n as u64, len as usize - n)
+            };
+            if taken.0 < taken.1 {
+                read_in(start, taken.0 - start, offset)?;
+                read_in(taken.1, start + len_aligned - taken.1, offset + (taken.1 - start))?;
+            } else {
+                read_in(start, len_aligned, offset)?;
+            }
             // A shared mapping is written back at `msync` and `munmap` (where
             // a program that never calls `msync` expects its changes to land).
             // An executable file mapping is a shared library arriving: tell the

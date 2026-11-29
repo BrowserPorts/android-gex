@@ -3226,8 +3226,12 @@ impl SparseCopy {
                 None
             };
             let first_host_page = host_page.map(|hp| (base + p) / hp);
+            // A host file's pages ([`gex_mem::GuestMemory::map_file`]): one
+            // never read in is the file's bytes, not zero, though neither
+            // the pagemap nor `mincore` counts it.
+            let file_pages = gex_mem::file_backed(base + p, n * page);
             for k in 0..n {
-                let present = match (entries, host_page, first_host_page) {
+                let present = file_pages || match (entries, host_page, first_host_page) {
                     (Some(e), _, _) => u64::from_le_bytes(e[k * 8..k * 8 + 8].try_into().unwrap()) >> 62 != 0,
                     (None, Some(hp), Some(first)) => self.touched.get((base + p + k * page) / hp - first).is_none_or(|&t| t != 0),
                     _ => true,
@@ -3311,7 +3315,15 @@ fn publish_vm(k: &Kernel, memory: &gex_mem::GuestMemory) {
     // And what it moves with `mremap` moved as whole pages, not copied.
     if let Some(page) = gex_mem::GuestMemory::discard_page().filter(|_| std::env::var_os("GEX_NO_DISCARD").is_none()) {
         let (d, mv) = (memory.clone(), memory.clone());
-        k.mem.lock().set_host_pages(gex_kernel::mem::HostPages::new(page, Arc::new(move |start, len| d.discard(start, len)), Arc::new(move |dst, src, len| mv.move_pages(dst, src, len))));
+        let mut pages = gex_kernel::mem::HostPages::new(page, Arc::new(move |start, len| d.discard(start, len)), Arc::new(move |dst, src, len| mv.move_pages(dst, src, len)));
+        // `GEX_MAP_FILES=1`: a private mapping of a host file takes the
+        // file's own pages, clean and shared by every process that maps it,
+        // rather than a copy read in that is each process's own.
+        if std::env::var("GEX_MAP_FILES").as_deref() == Ok("1") {
+            let f = memory.clone();
+            pages = pages.with_map_file(Arc::new(move |start, len, fd, offset| f.map_file(start, len, fd, offset)));
+        }
+        k.mem.lock().set_host_pages(pages);
     }
     // Two shared mappings of one file in the process as one memory, where
     // the host can map its pages twice (`GEX_NO_ALIAS=1`: copies kept in

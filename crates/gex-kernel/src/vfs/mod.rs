@@ -881,6 +881,14 @@ pub trait FileHandle: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// The host file behind this one, where it is one a mapping can take
+    /// pages from directly (a regular file of the host's): its descriptor,
+    /// for as long as this handle lives, and its size. `None` for anything
+    /// else, whose mappings are read in.
+    fn host_backing(&self) -> Option<(i32, u64)> {
+        None
+    }
+
     /// What a mapping of the file holds at `offset`, where that is not
     /// what `read` gives (a BPF ring buffer, which `read` refuses).
     fn read_mapped(&self, offset: u64, buf: &mut [u8]) -> SysResult {

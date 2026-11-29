@@ -586,11 +586,23 @@ struct HostPagesFns {
     page: u64,
     discard: std::sync::Arc<dyn Fn(u64, u64) -> bool + Send + Sync>,
     moves: std::sync::Arc<dyn Fn(u64, u64, u64) -> bool + Send + Sync>,
+    /// A host file's pages at a range (start, length, descriptor, offset):
+    /// a private file mapping taken from the file rather than read in.
+    map_file: Option<std::sync::Arc<dyn Fn(u64, u64, i32, u64) -> bool + Send + Sync>>,
 }
 
 impl HostPages {
     pub fn new(page: u64, discard: std::sync::Arc<dyn Fn(u64, u64) -> bool + Send + Sync>, moves: std::sync::Arc<dyn Fn(u64, u64, u64) -> bool + Send + Sync>) -> HostPages {
-        HostPages(Some(HostPagesFns { page, discard, moves }))
+        HostPages(Some(HostPagesFns { page, discard, moves, map_file: None }))
+    }
+
+    /// And private file mappings from the host file's own pages
+    /// ([`MemoryMap::map_file_pages`]).
+    pub fn with_map_file(mut self, f: std::sync::Arc<dyn Fn(u64, u64, i32, u64) -> bool + Send + Sync>) -> HostPages {
+        if let Some(h) = &mut self.0 {
+            h.map_file = Some(f);
+        }
+        self
     }
 }
 
@@ -2881,6 +2893,30 @@ impl MemoryMap {
         }
         if !(h.discard)(a, b - a) {
             return (lo, lo);
+        }
+        (a, b)
+    }
+
+    /// Take the host pages wholly inside `[start, end)` from host file `fd`
+    /// (a private mapping of it from `offset`, which is `size` bytes long),
+    /// where the host can: those inside the file, the same distance into a
+    /// host page in the file as in memory. The part taken (`(start, start)`:
+    /// none); the caller reads in the rest as before.
+    pub fn map_file_pages(&mut self, start: u64, end: u64, fd: i32, offset: u64, size: u64) -> (u64, u64) {
+        let Some(h) = self.pages.0.clone() else { return (start, start) };
+        let Some(map) = h.map_file.clone() else { return (start, start) };
+        let p = h.page;
+        if start % p != offset % p || offset >= size {
+            return (start, start);
+        }
+        // Whole host pages wholly inside the file.
+        let in_file = start.saturating_add(size - offset);
+        let (a, b) = (start.next_multiple_of(p), (end.min(in_file)) / p * p);
+        if b <= a || !self.own_pages(a, b, p) {
+            return (start, start);
+        }
+        if !map(a, b - a, fd, offset + (a - start)) {
+            return (start, start);
         }
         (a, b)
     }

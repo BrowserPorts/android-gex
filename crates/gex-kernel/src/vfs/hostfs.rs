@@ -328,6 +328,16 @@ fn file_times(atime: Option<(i64, u32)>, mtime: Option<(i64, u32)>) -> std::fs::
 }
 
 impl FileHandle for HostHandle {
+    /// A regular host file: its descriptor and size (`GuestMemory::map_file`).
+    fn host_backing(&self) -> Option<(i32, u64)> {
+        if self.stream {
+            return None;
+        }
+        let f = self.file.lock().ok()?;
+        let len = f.metadata().ok().filter(|m| m.is_file())?.len();
+        Some((std::os::fd::AsRawFd::as_raw_fd(&*f), len))
+    }
+
     /// A regular file of the host's: restore opens its path again, with
     /// the description's flags and offset. A FIFO, socket or device of the
     /// host's is not carried.
