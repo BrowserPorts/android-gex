@@ -1175,6 +1175,7 @@ fn fixed_random() {
         gex_mem::heap_stats_every();
         jit_stats_every();
         snapshot::start_test_hold();
+        snapshot::start_survey();
         snapshot::start_idle_skip();
         proc_stats_every();
         if let Ok(seed) = std::env::var("GEX_FIXED_RANDOM") {

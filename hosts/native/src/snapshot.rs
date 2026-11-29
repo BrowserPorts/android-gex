@@ -320,6 +320,95 @@ pub(crate) fn ask(limit: Duration) -> Result<Hold, String> {
     }
 }
 
+/// `GEX_SNAP_SURVEY_AT=<seconds>`: that many seconds in, what a snapshot
+/// of the whole system would refuse, everything tried (each process's map,
+/// each open description on its own), nothing written: the refusals by
+/// what they are, counted, with an example of each. What stands between a
+/// running boot and its snapshot, in one run.
+pub(crate) fn start_survey() {
+    let Some(secs) = std::env::var("GEX_SNAP_SURVEY_AT").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s >= 0.0) else {
+        return;
+    };
+    let _ = std::thread::Builder::new().name("gex-snap-survey".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs_f64(secs));
+        for line in survey() {
+            eprintln!("[gex] snapshot survey: {line}");
+        }
+    });
+}
+
+/// The lines [`start_survey`] says.
+fn survey() -> Vec<String> {
+    let procs: Vec<_> = PROCS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).filter(|cx| !cx.stopping.load(Ordering::Acquire)).collect();
+    let mut ids = gex_kernel::snap::Ids::new();
+    // What refused, as a key (the refusal less what is particular to it),
+    // with how many times and one example.
+    let mut by: std::collections::BTreeMap<String, (usize, String)> = std::collections::BTreeMap::new();
+    let mut note = |key: String, example: String| {
+        let e = by.entry(key).or_insert((0, example));
+        e.0 += 1;
+    };
+    let key_of = |why: &str| -> String {
+        // "an open file of a kind ...: TypeName { fields }" -> the type name.
+        match why.split_once("carry yet: ") {
+            Some((head, what)) => format!("{head}carry yet: {}", what.split(|c: char| c == ' ' || c == '{' || c == '(').next().unwrap_or(what)),
+            None => why.chars().take(90).collect(),
+        }
+    };
+    let n = procs.len();
+    // The mounts (the first process's table; most share it).
+    if let Some(cx) = procs.first() {
+        let k = cx.kernel.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, why) in k.vfs.snap_refusals(&mut ids) {
+            note(format!("mount: {}", why.chars().take(90).collect::<String>()), at);
+        }
+    }
+    for cx in &procs {
+        let k = cx.kernel.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = k.pid;
+        let name = k.exe_path.rsplit('/').next().unwrap_or(&k.exe_path).to_string();
+        {
+            let mm = k.mem.lock();
+            let mut scratch = gex_kernel::snap::W::new();
+            if let Err(e) = mm.snap(&mut scratch) {
+                note(format!("map: {}", e.0), format!("pid {pid} ({name})"));
+            }
+        }
+        for (fd, path, why) in k.fds.snap_refusals(&mut ids) {
+            note(format!("fd: {}", key_of(&why)), format!("pid {pid} ({name}) fd {fd} {path}"));
+        }
+        if !threads_in(&cx.memory).iter().any(|&(_, t)| t == pid) {
+            note("thread: its first thread has ended".into(), format!("pid {pid} ({name})"));
+        }
+    }
+    // The mounts a restore would have to make again: the first process's
+    // table (the rest share it or one made from it), by kind, with where.
+    let mut mounts: std::collections::BTreeMap<&'static str, Vec<String>> = std::collections::BTreeMap::new();
+    let mut tables = std::collections::HashSet::new();
+    for cx in &procs {
+        let k = cx.kernel.lock().unwrap_or_else(|e| e.into_inner());
+        let table = k.vfs.mount_table();
+        let sig: Vec<(String, &'static str)> = table.iter().map(|m| (m.at.clone(), m.fs_type)).collect();
+        if tables.is_empty() {
+            for m in &table {
+                mounts.entry(m.fs_type).or_default().push(m.at.clone());
+            }
+        }
+        tables.insert(sig);
+    }
+    let mut out = vec![format!("{n} processes, {} kinds of refusal, {} distinct mount tables", by.len(), tables.len())];
+    for (fs, at) in &mounts {
+        let shown: Vec<&str> = at.iter().take(6).map(String::as_str).collect();
+        out.push(format!("mounts: {:>3} x {fs} ({}{})", at.len(), shown.join(" "), if at.len() > 6 { " ..." } else { "" }));
+    }
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for (key, (count, example)) in rows {
+        out.push(format!("{count:>5} x {key} (e.g. {example})"));
+    }
+    out
+}
+
 /// `GEX_SNAP_HOLD_AT`: one hold, that many seconds in.
 pub(crate) fn start_test_hold() {
     let Some(secs) = std::env::var("GEX_SNAP_HOLD_AT").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s >= 0.0) else {
@@ -479,6 +568,32 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         return Err(format!("{} processes with no parent among them: a restore makes one tree", listed.iter().filter(|l| l.0 == 0).count()));
     }
     let mut ids = gex_kernel::snap::Ids::new();
+    // Every shared mapping's bytes written back to its file first: the
+    // files (a tmpfs's, in the mounts) then hold what the mappings show.
+    for l in &listed {
+        let k = l.5.kernel.lock().unwrap_or_else(|e| e.into_inner());
+        k.map_io().flush_all_shared(&gex_kernel::GuestMem::new(l.5.memory.bytes()));
+    }
+    // The block devices before the mounts on them: loop devices, then the
+    // mapped devices over them.
+    {
+        let mut w = gex_kernel::snap::W::new();
+        gex_kernel::loopdev::snap(&mut w);
+        gex_kernel::dm::snap(&mut w);
+        std::fs::write(dir.join("devices.bin"), w.into_bytes()).map_err(|e| format!("devices: {e}"))?;
+        // The security server: its policy, SIDs, booleans and mode.
+        let mut w = gex_kernel::snap::W::new();
+        gex_kernel::selinux::kernel_server().lock().unwrap_or_else(|e| e.into_inner()).snap(&mut w);
+        std::fs::write(dir.join("selinux.bin"), w.into_bytes()).map_err(|e| format!("selinux: {e}"))?;
+    }
+    // The mounts first (the first process's namespace, which a restore makes
+    // before any descriptor): the descriptors open on their files name them.
+    {
+        let k = listed[0].5.kernel.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = gex_kernel::snap::W::new();
+        k.vfs.snap_mounts(&mut w, &mut ids);
+        std::fs::write(dir.join("mounts.bin"), w.into_bytes()).map_err(|e| format!("mounts: {e}"))?;
+    }
     let mut said = Vec::new();
     for (_, pid, ppid, pgid, sid, cx) in &listed {
         let (pid, ppid, pgid, sid) = (*pid, *ppid, *pgid, *sid);
@@ -506,6 +621,8 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         // Its descriptors, its signals' state (dispositions, mask, pending
         // sets, alternate stack, prctl state, auxv) and its credentials.
         k.fds.snap(&mut w, &mut ids).map_err(|e| format!("pid {pid}: {e}"))?;
+        // Its shared mappings, which name descriptions as its table does.
+        w.section(0x5348_4d00, 1, |w| mm.log.shared_maps.snap(w, &mut ids)).map_err(|e| format!("pid {pid}: {e}"))?;
         w.section(0x5349_4700, 1, |w| {
             w.bytes(&k.signals.to_bytes(true));
             w.bytes(&k.creds.save());
@@ -573,6 +690,156 @@ struct Objects {
     pipes: std::collections::HashMap<u32, std::sync::Arc<gex_kernel::pipe::Pipe>>,
     /// The run's own standard streams, by number.
     stdio: std::collections::HashMap<i32, std::sync::Arc<gex_kernel::file::OpenFile>>,
+    /// Other objects handles share (a unix connection's directions), kept
+    /// by the handles' own code ([`gex_kernel::snap::Restore`]).
+    shared: std::collections::HashMap<u32, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// What a restore makes descriptions with: the kernel being restored and
+/// the objects made so far ([`gex_kernel::snap::Restore`], for a handle that
+/// names others: a unix socket's connection and the descriptions in flight
+/// in it).
+struct DescCx<'a> {
+    k: &'a gex_kernel::syscalls::Kernel,
+    objs: &'a mut Objects,
+}
+
+impl gex_kernel::snap::Restore for DescCx<'_> {
+    fn shared(&self, id: u32) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.objs.shared.get(&id).cloned()
+    }
+
+    fn keep(&mut self, id: u32, obj: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.objs.shared.insert(id, obj);
+    }
+
+    fn desc(&mut self, r: &mut gex_kernel::snap::R<'_>) -> Result<std::sync::Arc<gex_kernel::file::OpenFile>, gex_kernel::snap::Refused> {
+        let re = |e: anyhow::Error| gex_kernel::snap::Refused::new(format!("{e:#}"));
+        let id = r.u32()?;
+        if let Some(f) = self.objs.descs.get(&id) {
+            return Ok(std::sync::Arc::clone(f));
+        }
+        let path = r.str()?.to_string();
+        let flags = r.u64()?;
+        let offset = r.u64()?;
+        let readable = r.bool()?;
+        let writable = r.bool()?;
+        let kind = r.u16()?;
+        let inner = r.bytes()?;
+        let mut ir = gex_kernel::snap::R::new(inner);
+        let file = make_body(self, kind, &mut ir, &path, flags, offset, readable, writable).map_err(re)?;
+        self.objs.descs.insert(id, std::sync::Arc::clone(&file));
+        Ok(file)
+    }
+
+    fn socket_names(&self) -> std::sync::Arc<gex_kernel::unix::SocketNames> {
+        std::sync::Arc::clone(&self.k.socket_names)
+    }
+}
+
+/// [`gex_kernel::snap::Restore`] over the objects alone: for what names no
+/// description (the mounts).
+struct ObjCx<'a> {
+    objs: &'a mut Objects,
+    names: std::sync::Arc<gex_kernel::unix::SocketNames>,
+}
+
+impl gex_kernel::snap::Restore for ObjCx<'_> {
+    fn shared(&self, id: u32) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.objs.shared.get(&id).cloned()
+    }
+
+    fn keep(&mut self, id: u32, obj: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.objs.shared.insert(id, obj);
+    }
+
+    fn desc(&mut self, _r: &mut gex_kernel::snap::R<'_>) -> Result<std::sync::Arc<gex_kernel::file::OpenFile>, gex_kernel::snap::Refused> {
+        Err(gex_kernel::snap::Refused::new("a description where none is expected"))
+    }
+
+    fn socket_names(&self) -> std::sync::Arc<gex_kernel::unix::SocketNames> {
+        std::sync::Arc::clone(&self.names)
+    }
+}
+
+/// A description's handle made from what its kind wrote: the kinds that
+/// need nothing but the kernel and what is made already. (A signalfd and an
+/// epoll set wait for the rest of their process: the descriptor table's
+/// own loop makes those.)
+#[allow(clippy::too_many_arguments)]
+fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_kernel::snap::R<'_>, path: &str, flags: u64, offset: u64, readable: bool, writable: bool) -> anyhow::Result<std::sync::Arc<gex_kernel::file::OpenFile>> {
+    use anyhow::{anyhow, bail};
+    let re = |e: gex_kernel::snap::Refused| anyhow!("{e}");
+    Ok(match kind {
+        gex_kernel::snap::KIND_STDIO => {
+            let stream = ir.u8().map_err(re)? as i32;
+            cx.objs.stdio.get(&stream).cloned().ok_or_else(|| anyhow!("this run has no standard stream {stream}"))?
+        }
+        gex_kernel::snap::KIND_HOST_FILE => {
+            use gex_kernel::fs::oflags;
+            let open = flags & !(oflags::O_CREAT | oflags::O_TRUNC | oflags::O_EXCL);
+            let h = cx.k.vfs.open(path, open, 0).map_err(|er| anyhow!("{path}: {er:?}"))?;
+            let f = gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable);
+            f.set_offset(offset);
+            f
+        }
+        gex_kernel::snap::KIND_EVENTFD => {
+            let count = ir.u64().map_err(re)?;
+            let semaphore = ir.bool().map_err(re)?;
+            gex_kernel::file::OpenFile::new(std::sync::Arc::new(gex_kernel::eventfd::EventFd::new(count, semaphore)), path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_TIMERFD => {
+            let t = gex_kernel::syscalls::timerfd_unsnap(cx.k.clock, ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(std::sync::Arc::new(t), path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_PIPE => {
+            let write = ir.bool().map_err(re)?;
+            let pid = ir.u32().map_err(re)?;
+            let pipe = if ir.bool().map_err(re)? {
+                let p = std::sync::Arc::new(gex_kernel::pipe::Pipe::unsnap(ir).map_err(re)?);
+                cx.objs.pipes.insert(pid, std::sync::Arc::clone(&p));
+                p
+            } else {
+                std::sync::Arc::clone(cx.objs.pipes.get(&pid).ok_or_else(|| anyhow!("pipe {pid} before it was written"))?)
+            };
+            // Counted in as an end, as when it was made.
+            pipe.open_end(write);
+            gex_kernel::file::OpenFile::new(std::sync::Arc::new(gex_kernel::file::PipeEnd { pipe, write }), path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_UNIX => {
+            let s = gex_kernel::unix::UnixSocket::unsnap_state(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(s, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_UNIX_DGRAM => {
+            let s = gex_kernel::unix::UnixDgram::unsnap_ref(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(s, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_DEVICE => {
+            let h = gex_kernel::vfs::devfs::unsnap_device(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_TMPFILE => {
+            let h = gex_kernel::vfs::tmpfs::unsnap_handle(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_PRESSURE => {
+            let h = gex_kernel::vfs::procfs::unsnap_pressure(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_BLOCK => {
+            let h = gex_kernel::block::unsnap_block(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_MEMFD => {
+            let h = gex_kernel::unix::MemFd::unsnap_ref(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_NETLINK => {
+            let h = gex_kernel::netlink::Socket::unsnap_ref(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        other => bail!("{path}: a kind of file ({other}) this build does not restore here"),
+    })
 }
 
 /// A process's file read as far as its head: pid, parent, group, session,
@@ -668,27 +935,6 @@ fn restore_into(k: &mut gex_kernel::syscalls::Kernel, memory: &gex_mem::GuestMem
             let inner = fds.bytes().map_err(e)?;
             let mut ir = gex_kernel::snap::R::new(inner);
             let file = match kind {
-                gex_kernel::snap::KIND_STDIO => {
-                    let stream = ir.u8().map_err(e)? as i32;
-                    objs.stdio.get(&stream).cloned().ok_or_else(|| anyhow!("fd {fd}: this run has no standard stream {stream}"))?
-                }
-                gex_kernel::snap::KIND_HOST_FILE => {
-                    use gex_kernel::fs::oflags;
-                    let open = flags & !(oflags::O_CREAT | oflags::O_TRUNC | oflags::O_EXCL);
-                    let h = k.vfs.open(&path, open, 0).map_err(|er| anyhow!("fd {fd}: {path}: {er:?}"))?;
-                    let f = gex_kernel::file::OpenFile::new(h, path.clone(), flags, readable, writable);
-                    f.set_offset(offset);
-                    f
-                }
-                gex_kernel::snap::KIND_EVENTFD => {
-                    let count = ir.u64().map_err(e)?;
-                    let semaphore = ir.bool().map_err(e)?;
-                    gex_kernel::file::OpenFile::new(std::sync::Arc::new(gex_kernel::eventfd::EventFd::new(count, semaphore)), path.clone(), flags, readable, writable)
-                }
-                gex_kernel::snap::KIND_TIMERFD => {
-                    let t = gex_kernel::syscalls::timerfd_unsnap(k.clock, &mut ir).map_err(e)?;
-                    gex_kernel::file::OpenFile::new(std::sync::Arc::new(t), path.clone(), flags, readable, writable)
-                }
                 gex_kernel::snap::KIND_SIGNALFD => {
                     // Made once the process's signal state is back
                     // (below): it notes itself with that state.
@@ -697,20 +943,6 @@ fn restore_into(k: &mut gex_kernel::syscalls::Kernel, memory: &gex_mem::GuestMem
                     objs.signalfds.insert(id, (mask, path.clone(), flags, readable, writable));
                     continue;
                 }
-                gex_kernel::snap::KIND_PIPE => {
-                    let write = ir.bool().map_err(e)?;
-                    let pid = ir.u32().map_err(e)?;
-                    let pipe = if ir.bool().map_err(e)? {
-                        let p = std::sync::Arc::new(gex_kernel::pipe::Pipe::unsnap(&mut ir).map_err(e)?);
-                        objs.pipes.insert(pid, std::sync::Arc::clone(&p));
-                        p
-                    } else {
-                        std::sync::Arc::clone(objs.pipes.get(&pid).ok_or_else(|| anyhow!("fd {fd}: pipe {pid} before it was written"))?)
-                    };
-                    // Counted in as an end, as when it was made.
-                    pipe.open_end(write);
-                    gex_kernel::file::OpenFile::new(std::sync::Arc::new(gex_kernel::file::PipeEnd { pipe, write }), path.clone(), flags, readable, writable)
-                }
                 gex_kernel::snap::KIND_EPOLL => {
                     // Its watches name descriptors by number: they are
                     // watched again once every descriptor is back.
@@ -718,12 +950,22 @@ fn restore_into(k: &mut gex_kernel::syscalls::Kernel, memory: &gex_mem::GuestMem
                     later_epolls.push((std::sync::Arc::clone(&set), inner.to_vec()));
                     gex_kernel::file::OpenFile::new(set, path.clone(), flags, readable, writable)
                 }
-                other => bail!("fd {fd} ({path}): a kind of file ({other}) this build does not restore"),
+                other => {
+                    let mut cx = DescCx { k: &*k, objs: &mut *objs };
+                    make_body(&mut cx, other, &mut ir, &path, flags, offset, readable, writable).with_context(|| format!("fd {fd}"))?
+                }
             };
             objs.descs.insert(id, std::sync::Arc::clone(&file));
             file
         };
         k.fds.install(fd, file, cloexec).map_err(|er| anyhow!("fd {fd}: {er:?}"))?;
+    }
+    // Its shared mappings, over the descriptions just made.
+    let mut shm = r.expect(0x5348_4d00, 1, "shared mappings").map_err(|e| anyhow!("{e}"))?;
+    {
+        let mut cx = DescCx { k: &*k, objs: &mut *objs };
+        let mut mm = cx.k.mem.lock();
+        mm.log.shared_maps.unsnap(&mut shm, &mut cx).map_err(|e| anyhow!("{e}"))?;
     }
 
     // Signals' state and credentials.
@@ -828,6 +1070,29 @@ pub(crate) fn apply(store: &mut wasmtime::Store<crate::HostState>, memory: &gex_
         }
         k.procs.adopt_process(pid, head.ppid, head.pgid, head.sid).map_err(|er| anyhow!("pid {pid}: {er:?}"))?;
         objs.stdio = k.fds.entries().into_iter().filter(|(fd, _, _)| (0..3).contains(fd)).map(|(fd, f, _)| (fd, f)).collect();
+        // The mounts, before any descriptor names their files. (A snapshot
+        // written before mounts were carried has none.)
+        // The block devices, before the mounts on them: a loop device's file
+        // opened again by its name, in this namespace.
+        let selinux = dir.join("selinux.bin");
+        if selinux.exists() {
+            let bytes = std::fs::read(&selinux).with_context(|| selinux.display().to_string())?;
+            gex_kernel::selinux::kernel_server().lock().unwrap_or_else(|e| e.into_inner()).unsnap(&mut gex_kernel::snap::R::new(&bytes)).map_err(|e| anyhow!("{e}"))?;
+        }
+        let devices = dir.join("devices.bin");
+        if devices.exists() {
+            let bytes = std::fs::read(&devices).with_context(|| devices.display().to_string())?;
+            let mut r = gex_kernel::snap::R::new(&bytes);
+            let vfs = &k.vfs;
+            gex_kernel::loopdev::unsnap(&mut r, &mut |path| vfs.open(path, 0, 0).map_err(|er| gex_kernel::snap::Refused::new(format!("a loop device's file {path}: {er:?}")))).map_err(|e| anyhow!("{e}"))?;
+            gex_kernel::dm::unsnap(&mut r).map_err(|e| anyhow!("{e}"))?;
+        }
+        let mounts = dir.join("mounts.bin");
+        if mounts.exists() {
+            let bytes = std::fs::read(&mounts).with_context(|| mounts.display().to_string())?;
+            let names = std::sync::Arc::clone(&k.socket_names);
+            k.vfs.unsnap_mounts(&mut gex_kernel::snap::R::new(&bytes), &mut ObjCx { objs: &mut objs, names }).map_err(|e| anyhow!("{e}"))?;
+        }
         let threads = restore_into(k, memory, &mut r, &mem_file, &mut objs, true, true)?;
         if threads[0].ctx_addr != ctx_addr {
             bail!("pid {pid}: its own thread's context is at {:#x}, and this run's at {ctx_addr:#x}", threads[0].ctx_addr);
