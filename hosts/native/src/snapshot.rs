@@ -135,7 +135,8 @@ pub(crate) fn start_idle_skip() {
         loop {
             std::thread::sleep(Duration::from_millis(1));
             let (live, blocked) = (LIVE.load(Ordering::Acquire), BLOCKED.load(Ordering::Acquire));
-            if pending() || live == 0 || blocked < live {
+            // Nor while a thread is being started: it is about to run.
+            if pending() || live == 0 || blocked < live || STARTING.load(Ordering::Acquire) != 0 {
                 quiet_from = None;
                 continue;
             }
