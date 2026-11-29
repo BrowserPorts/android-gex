@@ -312,6 +312,11 @@ impl Mm {
     }
 
     /// The same map, not a copy.
+    /// A handle that does not keep the map alive ([`WeakMm::upgrade`]).
+    pub fn downgrade(&self) -> WeakMm {
+        WeakMm { map: std::sync::Arc::downgrade(&self.map), view: std::sync::Arc::downgrade(&self.view), shared: std::sync::Arc::downgrade(&self.shared) }
+    }
+
     pub fn shared(&self) -> Mm {
         Mm { map: std::sync::Arc::clone(&self.map), view: std::sync::Arc::clone(&self.view), shared: std::sync::Arc::clone(&self.shared) }
     }
@@ -378,6 +383,19 @@ impl Mm {
     /// Whether `other` is this same map (one [`Mm::shared`] the other).
     pub fn same(&self, other: &Mm) -> bool {
         std::sync::Arc::ptr_eq(&self.map, &other.map)
+    }
+}
+
+/// [`Mm::downgrade`]: the same map while it lives.
+pub struct WeakMm {
+    map: std::sync::Weak<crate::sync::Mutex<MemoryMap>>,
+    view: std::sync::Weak<MapView>,
+    shared: std::sync::Weak<crate::syscalls::SharedMapView>,
+}
+
+impl WeakMm {
+    pub fn upgrade(&self) -> Option<Mm> {
+        Some(Mm { map: self.map.upgrade()?, view: self.view.upgrade()?, shared: self.shared.upgrade()? })
     }
 }
 
@@ -2774,6 +2792,28 @@ impl MemoryMap {
             }
         }
         (size, rss, anon)
+    }
+
+    /// What the host holds of each mapping (as [`Self::vm_counters`] counts
+    /// it), summed by what the mapping is (its file, or its name, or
+    /// "[anon]"): for `GEX_RSS_MAP`, largest first.
+    pub fn resident_by_origin(&self) -> Vec<(u64, String)> {
+        let mut by: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for v in &self.vmas {
+            if v.prot == 0 {
+                continue;
+            }
+            let held = self.resident.as_ref().and_then(|r| (r.0)(v.start, v.end)).unwrap_or(v.end - v.start);
+            let what = match (&v.origin, v.name.is_empty()) {
+                (Some((f, _)), _) => f.clone(),
+                (None, false) => v.name.clone(),
+                (None, true) => format!("[anon] {:#x}-{:#x} ({} KiB mapped)", v.start, v.end, (v.end - v.start) >> 10),
+            };
+            *by.entry(what).or_default() += held;
+        }
+        let mut v: Vec<(u64, String)> = by.into_iter().map(|(k, n)| (n, k)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v
     }
 
     /// The host's way to say how much of a range of this process's memory

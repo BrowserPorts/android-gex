@@ -3287,6 +3287,23 @@ fn publish_vm(k: &Kernel, memory: &gex_mem::GuestMemory) {
     k.procs.set_vm(k.pid, Some(Arc::new(vm)));
     let held = memory.clone();
     k.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(move |a, b| held.resident(a, b))));
+    // `GEX_RSS_MAP=SECS`: that many seconds in, what the host holds of this
+    // process's memory by mapping, largest first (a diagnostic).
+    if let Some(secs) = std::env::var("GEX_RSS_MAP").ok().and_then(|v| v.parse::<u64>().ok()) {
+        // Held weakly: a process that ends first takes its map with it.
+        let mm = k.mem.downgrade();
+        let pid = k.pid;
+        let _ = std::thread::Builder::new().name("gex-rss-map".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let Some(mm) = mm.upgrade() else { return };
+            let rows = mm.lock().resident_by_origin();
+            let total: u64 = rows.iter().map(|r| r.0).sum();
+            eprintln!("gex: rss map of {pid}: {} MiB held", total >> 20);
+            for (n, what) in rows.iter().take(25) {
+                eprintln!("gex: rss map of {pid}: {:>8} KiB {what}", n >> 10);
+            }
+        });
+    }
     // What the guest empties with `madvise(MADV_DONTNEED)` given back to
     // the host as fresh zero pages, rather than written over with zeros
     // and kept (`GEX_NO_DISCARD=1`: written over, and moves copied, as
