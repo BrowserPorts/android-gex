@@ -419,6 +419,90 @@ impl FileHandle for OomScoreAdj {
     }
 }
 
+/// The configuration `/proc/config.gz` gives: what this kernel does, in
+/// the words of a kernel built so (the drivers and filesystems it has, its
+/// security, its event and memory calls), and what it does not, as such a
+/// kernel says it.
+const KERNEL_CONFIG: &str = "\
+CONFIG_64BIT=y
+CONFIG_ARM64=y
+CONFIG_HZ=100
+CONFIG_SMP=y
+CONFIG_MMU=y
+CONFIG_VMAP_STACK=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+# CONFIG_MODULES is not set
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_TMPFS=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_EXT4_FS=y
+CONFIG_EXT4_FS_SECURITY=y
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_LINEAR=y
+# CONFIG_DM_VERITY is not set
+CONFIG_ANDROID_BINDER_IPC=y
+CONFIG_ANDROID_BINDERFS=y
+CONFIG_ANDROID_BINDER_DEVICES=\"\"
+CONFIG_FUTEX=y
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_INOTIFY_USER=y
+CONFIG_MEMFD_CREATE=y
+CONFIG_USERFAULTFD=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+CONFIG_PSI=y
+CONFIG_CGROUPS=y
+CONFIG_CGROUP_BPF=y
+CONFIG_CGROUP_FREEZER=y
+CONFIG_CGROUP_SCHED=y
+CONFIG_CPUSETS=y
+CONFIG_BLK_CGROUP=y
+CONFIG_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_SECURITY=y
+CONFIG_SECURITY_NETWORK=y
+CONFIG_SECURITY_SELINUX=y
+CONFIG_AUDIT=y
+CONFIG_NET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+CONFIG_IPV6=y
+CONFIG_NETFILTER=y
+CONFIG_TUN=y
+CONFIG_VSOCKETS=y
+CONFIG_HW_RANDOM=y
+";
+
+/// `data` as a gzip stream of stored (uncompressed) deflate blocks: what
+/// `gunzip` and zlib read, with no compressor needed.
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    let mut chunks = data.chunks(0xffff).peekable();
+    if chunks.peek().is_none() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(c) = chunks.next() {
+        out.push(u8::from(chunks.peek().is_none()));
+        let n = c.len() as u16;
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&(!n).to_le_bytes());
+        out.extend_from_slice(c);
+    }
+    out.extend_from_slice(&gex_store::format::crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
 /// A pressure file as its snapshot wrote it.
 pub fn unsnap_pressure(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
     let p = Pressure::new(r.bool()?);
@@ -1125,6 +1209,11 @@ impl ProcFs {
             ))
             .into_bytes(),
             "version" => format!("Linux version {} (gex@puter) #1 SMP\n", crate::syscalls::KERNEL_RELEASE).into_bytes(),
+            // The kernel's configuration (`CONFIG_IKCONFIG_PROC`), gzipped:
+            // Android reads it (`Debug.isVmapStack`, from ActivityManager's
+            // memory report) and aborts where it cannot be fetched.
+            "config.gz" if gex_abi::X86 => gzip_stored(KERNEL_CONFIG.replace("CONFIG_ARM64=y", "CONFIG_X86_64=y").as_bytes()),
+            "config.gz" => gzip_stored(KERNEL_CONFIG.as_bytes()),
             "uptime" => match s.system() {
                 Some(sys) => uptime_text(&sys, crate::cpus::count() as u64).into_bytes(),
                 None => b"1000.00 1000.00\n".to_vec(),
@@ -1304,7 +1393,7 @@ impl FileSystem for ProcFs {
                 for pid in pids {
                     out.push(DirEntry { name: pid.to_string(), file_type: FileType::Directory, ino: 1 });
                 }
-                for name in ["self", "meminfo", "cpuinfo", "version", "uptime", "stat", "loadavg", "mounts", "sys", "pressure", "cmdline", "filesystems", "cgroups", "kmsg"].into_iter().chain(BOOTCONFIG.get().map(|_| "bootconfig")) {
+                for name in ["self", "meminfo", "cpuinfo", "version", "config.gz", "uptime", "stat", "loadavg", "mounts", "sys", "pressure", "cmdline", "filesystems", "cgroups", "kmsg"].into_iter().chain(BOOTCONFIG.get().map(|_| "bootconfig")) {
                     let file_type = match name {
                         "self" => FileType::Symlink,
                         "sys" | "pressure" => FileType::Directory,
