@@ -7578,7 +7578,9 @@ fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]
         (SOL_SOCKET, 20 | 21) => Some(2 * ptr),
         (SOL_SOCKET, 66 | 67) => Some(16),
         (IPPROTO_IP, 1 | 2 | 33 | 34) if family == 2 || family == 10 => Some(1),
-        (IPPROTO_IP, 3 | 8 | 10) if family == 2 || family == 10 => Some(4),
+        // IP_TTL, IP_PKTINFO, IP_MTU_DISCOVER; and IP_MULTICAST_ALL (49),
+        // checked and taken but not kept (a boot sets it on a socket).
+        (IPPROTO_IP, 3 | 8 | 10 | 49) if family == 2 || family == 10 => Some(4),
         (IPPROTO_TCP, 1 | 2 | 4 | 5 | 6) if (family == 2 || family == 10) && ty == 1 => Some(4),
         (IPPROTO_IPV6, 16 | 18 | 19) if family == 10 => Some(4),
         _ => None,
