@@ -584,7 +584,7 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         // The cgroup hierarchies, v1 and v2: their groups and members.
         let mut w = gex_kernel::snap::W::new();
         gex_kernel::cgroup1::snap(&mut w);
-        gex_kernel::cgroup::snap(&mut w).map_err(|e| format!("cgroups: {e}"))?;
+        gex_kernel::cgroup::snap(&mut w, &mut ids).map_err(|e| format!("cgroups: {e}"))?;
         std::fs::write(dir.join("cgroups.bin"), w.into_bytes()).map_err(|e| format!("cgroups: {e}"))?;
         // The security server: its policy, SIDs, booleans and mode.
         let mut w = gex_kernel::snap::W::new();
@@ -855,6 +855,14 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let h = gex_kernel::binder::unsnap_file(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_BPF_MAP => {
+            let h = gex_kernel::bpf::unsnap_map_file(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_BPF_PROG => {
+            let h = gex_kernel::bpf::unsnap_prog_file(ir, cx).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
         other => bail!("{path}: a kind of file ({other}) this build does not restore here"),
     })
 }
@@ -1101,7 +1109,8 @@ pub(crate) fn apply(store: &mut wasmtime::Store<crate::HostState>, memory: &gex_
             let bytes = std::fs::read(&cgroups).with_context(|| cgroups.display().to_string())?;
             let mut r = gex_kernel::snap::R::new(&bytes);
             gex_kernel::cgroup1::unsnap(&mut r).map_err(|e| anyhow!("{e}"))?;
-            gex_kernel::cgroup::unsnap(&mut r).map_err(|e| anyhow!("{e}"))?;
+            let names = std::sync::Arc::clone(&k.socket_names);
+            gex_kernel::cgroup::unsnap(&mut r, &mut ObjCx { objs: &mut objs, names }).map_err(|e| anyhow!("{e}"))?;
         }
         let devices = dir.join("devices.bin");
         if devices.exists() {

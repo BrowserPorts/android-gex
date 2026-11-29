@@ -264,12 +264,9 @@ static TREE: OnceLock<Mutex<Tree>> = OnceLock::new();
 
 /// The v2 hierarchy as a snapshot keeps it: every group (its limits,
 /// files, events, freezing) and which group each process and thread is in.
-/// Refused while a group has BPF programs attached (not carried yet).
-pub fn snap(w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
+/// The programs attached to a group by their own numbers in `ids`.
+pub fn snap(w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
     let t = tree();
-    if let Some(g) = t.groups.values().find(|g| g.bpf.values().any(|v| !v.is_empty())) {
-        return Err(crate::snap::Refused::new(format!("cgroup {:?} has BPF programs attached", g.name)));
-    }
     w.u64(t.next);
     w.len_of(t.groups.len());
     for (id, g) in &t.groups {
@@ -311,6 +308,16 @@ pub fn snap(w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
             w.u32(*k);
             w.u64(*v);
         }
+        // The programs attached, by attach type, each by its own number.
+        w.len_of(g.bpf.len());
+        for (k, list) in &g.bpf {
+            w.u32(*k);
+            w.len_of(list.len());
+            for a in list {
+                crate::bpf::snap_prog(&a.prog, w, ids)?;
+                w.u32(a.flags);
+            }
+        }
     }
     w.len_of(t.members.len());
     for (p, g) in &t.members {
@@ -326,7 +333,7 @@ pub fn snap(w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
 }
 
 /// The v2 hierarchy as [`snap`] wrote it, in place of this one.
-pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+pub fn unsnap(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<(), crate::snap::Refused> {
     use crate::snap::Refused;
     let next = r.u64()?;
     let mut groups = BTreeMap::new();
@@ -343,6 +350,16 @@ pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
         let (events, gone_ns, freeze, frozen_shown) = (r.u64()?, r.u64()?, r.bool()?, r.bool()?);
         let bpf_flags = (0..r.len_of()?).map(|_| Ok((r.u32()?, r.u32()?))).collect::<Result<BTreeMap<_, _>, Refused>>()?;
         let bpf_revision = (0..r.len_of()?).map(|_| Ok((r.u32()?, r.u64()?))).collect::<Result<BTreeMap<_, _>, Refused>>()?;
+        let mut bpf = BTreeMap::new();
+        for _ in 0..r.len_of()? {
+            let k = r.u32()?;
+            let mut list = Vec::new();
+            for _ in 0..r.len_of()? {
+                let prog = crate::bpf::unsnap_prog(r, cx)?;
+                list.push(Attached { prog, flags: r.u32()? });
+            }
+            bpf.insert(k, list);
+        }
         let mut g = Group::new(id, has_parent.then_some(parent), name, mode, made_by);
         g.children = children;
         g.max_depth = max_depth;
@@ -356,6 +373,7 @@ pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
         g.frozen_shown = frozen_shown;
         g.bpf_flags = bpf_flags;
         g.bpf_revision = bpf_revision;
+        g.bpf = bpf;
         groups.insert(id, g);
     }
     let members = (0..r.len_of()?).map(|_| Ok((r.i32()?, r.u64()?))).collect::<Result<HashMap<_, _>, Refused>>()?;

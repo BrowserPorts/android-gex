@@ -348,6 +348,244 @@ fn prog_after(after: u32) -> Option<Arc<crate::bpfprog::Prog>> {
     progs.range(after.saturating_add(1)..).find_map(|(_, m)| m.upgrade())
 }
 
+/// A BTF object by its own number in `ids`, and where first met its bytes
+/// (parsed again on restore).
+pub fn snap_btf(b: &Arc<crate::btf::Btf>, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) {
+    let (id, first) = ids.of(b);
+    w.u32(id);
+    w.bool(first);
+    if first {
+        w.bytes(&b.data);
+    }
+}
+
+pub fn unsnap_btf(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<crate::btf::Btf>, crate::snap::Refused> {
+    let id = r.u32()?;
+    if !r.bool()? {
+        return cx.shared(id).and_then(|o| o.downcast::<crate::btf::Btf>().ok()).ok_or_else(|| crate::snap::Refused::new(format!("BTF {id} before it was written")));
+    }
+    let b = Arc::new(crate::btf::Btf::parse(r.bytes()?.to_vec()).map_err(|e| crate::snap::Refused::new(format!("the snapshot's BTF does not parse: {e:?}")))?);
+    cx.keep(id, Arc::clone(&b) as Arc<dyn std::any::Any + Send + Sync>);
+    Ok(b)
+}
+
+/// A map by its own number in `ids`, and where first met all of it: its
+/// kind, sizes, flags, name, number, BTF, contents, and whether frozen.
+/// Refused: socket storage that holds sockets.
+pub fn snap_map(m: &Arc<Map>, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+    let (id, first) = ids.of(m);
+    w.u32(id);
+    w.bool(first);
+    if !first {
+        return Ok(());
+    }
+    for v in [m.id, m.ty, m.key_size, m.value_size, m.max_entries, m.flags, m.hashrnd] {
+        w.u32(v);
+    }
+    w.bytes(&m.name);
+    w.bool(m.btf.is_some());
+    if let Some((b, k, v)) = &m.btf {
+        snap_btf(b, w, ids);
+        w.u32(*k);
+        w.u32(*v);
+    }
+    w.bool(m.frozen.load(std::sync::atomic::Ordering::Relaxed));
+    w.u64(m.changes.load(std::sync::atomic::Ordering::Relaxed));
+    let d = m.data.lock().unwrap_or_else(|e| e.into_inner());
+    match &*d {
+        Data::Array(v) => {
+            w.u8(0);
+            w.bytes(v);
+        }
+        Data::PercpuArray(v) => {
+            w.u8(1);
+            w.bytes(v);
+        }
+        Data::Hash(h) => {
+            w.u8(2);
+            w.u64(h.next);
+            w.len_of(h.order.len());
+            for (at, (k, v)) in &h.order {
+                w.u64(*at);
+                w.bytes(k);
+                w.bytes(v);
+            }
+        }
+        Data::Lpm(entries) => {
+            w.u8(3);
+            w.len_of(entries.len());
+            for (len, k, v) in entries {
+                w.u32(*len);
+                w.bytes(k);
+                w.bytes(v);
+            }
+        }
+        Data::SkStorage(s) => {
+            if s.values().any(|(sk, _)| sk.strong_count() > 0) {
+                return Err(crate::snap::Refused::new("a BPF socket-storage map that holds sockets"));
+            }
+            w.u8(4);
+        }
+        Data::Ringbuf(ring) => {
+            w.u8(5);
+            w.bytes(&ring.consumer);
+            w.bytes(&ring.producer);
+            w.bytes(&ring.data);
+            w.u64(ring.changes);
+        }
+    }
+    Ok(())
+}
+
+pub fn unsnap_map(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<Map>, crate::snap::Refused> {
+    use crate::snap::Refused;
+    let id = r.u32()?;
+    if !r.bool()? {
+        return cx.shared(id).and_then(|o| o.downcast::<Map>().ok()).ok_or_else(|| Refused::new(format!("BPF map {id} before it was written")));
+    }
+    let (num, ty, key_size, value_size, max_entries, flags, hashrnd) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    let mut name = [0u8; 16];
+    let got = r.bytes()?;
+    name[..got.len().min(16)].copy_from_slice(&got[..got.len().min(16)]);
+    let mut m = Map::create(ty, key_size, value_size, max_entries, flags, name).map_err(|e| Refused::new(format!("BPF map {name:?}: {e:?}")))?;
+    m.id = num;
+    m.hashrnd = hashrnd;
+    if r.bool()? {
+        let b = unsnap_btf(r, cx)?;
+        m.btf = Some((b, r.u32()?, r.u32()?));
+    }
+    m.frozen.store(r.bool()?, std::sync::atomic::Ordering::Relaxed);
+    m.changes.store(r.u64()?, std::sync::atomic::Ordering::Relaxed);
+    let data = match r.u8()? {
+        0 => Data::Array(r.bytes()?.to_vec()),
+        1 => Data::PercpuArray(r.bytes()?.to_vec()),
+        2 => {
+            let mut h = Hash { next: r.u64()?, ..Hash::default() };
+            for _ in 0..r.len_of()? {
+                let at = r.u64()?;
+                let (k, v) = (r.bytes()?.to_vec(), r.bytes()?.to_vec());
+                h.at.insert(k.clone(), at);
+                h.order.insert(at, (k, v));
+            }
+            Data::Hash(h)
+        }
+        3 => Data::Lpm((0..r.len_of()?).map(|_| Ok((r.u32()?, r.bytes()?.to_vec(), r.bytes()?.to_vec()))).collect::<Result<_, Refused>>()?),
+        4 => Data::SkStorage(Default::default()),
+        5 => Data::Ringbuf(Ring { consumer: r.bytes()?.to_vec(), producer: r.bytes()?.to_vec(), data: r.bytes()?.to_vec(), changes: r.u64()? }),
+        other => return Err(Refused::new(format!("a BPF map's contents of kind {other}"))),
+    };
+    *m.data.lock().unwrap_or_else(|e| e.into_inner()) = data;
+    let m = Arc::new(m);
+    register(&m);
+    cx.keep(id, Arc::clone(&m) as Arc<dyn std::any::Any + Send + Sync>);
+    Ok(m)
+}
+
+/// A program by its own number in `ids`, and where first met what loading
+/// it again needs: its kind, attach type, name, licence, owner, number,
+/// instructions, and the maps its 64-bit loads name.
+pub fn snap_prog(p: &Arc<crate::bpfprog::Prog>, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+    use crate::bpfprog::Imm64;
+    let (id, first) = ids.of(p);
+    w.u32(id);
+    w.bool(first);
+    if !first {
+        return Ok(());
+    }
+    for v in [p.id, p.ty, p.expected_attach, p.uid] {
+        w.u32(v);
+    }
+    w.bytes(&p.name);
+    w.bool(p.gpl);
+    let raw: Vec<u8> = p.insns.iter().flat_map(|x| x.encode()).collect();
+    w.bytes(&raw);
+    let maps: Vec<(usize, &Arc<Map>)> = p
+        .imm64
+        .iter()
+        .filter_map(|(i, v)| match v {
+            Imm64::Map(m) | Imm64::MapValue(m, _) => Some((*i, m)),
+            _ => None,
+        })
+        .collect();
+    w.len_of(maps.len());
+    for (i, m) in maps {
+        w.u64(i as u64);
+        snap_map(m, w, ids)?;
+    }
+    Ok(())
+}
+
+pub fn unsnap_prog(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<crate::bpfprog::Prog>, crate::snap::Refused> {
+    use crate::snap::Refused;
+    let id = r.u32()?;
+    if !r.bool()? {
+        return cx.shared(id).and_then(|o| o.downcast::<crate::bpfprog::Prog>().ok()).ok_or_else(|| Refused::new(format!("BPF program {id} before it was written")));
+    }
+    let (num, ty, expected_attach, uid) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    let mut name = [0u8; 16];
+    let got = r.bytes()?;
+    name[..got.len().min(16)].copy_from_slice(&got[..got.len().min(16)]);
+    let gpl = r.bool()?;
+    let raw = r.bytes()?.to_vec();
+    // The descriptor each 64-bit load named when loaded, and the map it
+    // is now.
+    let mut by_fd: std::collections::HashMap<i32, Arc<Map>> = std::collections::HashMap::new();
+    for _ in 0..r.len_of()? {
+        let i = r.u64()? as usize;
+        let m = unsnap_map(r, cx)?;
+        let at = i * 8;
+        let fd = raw.get(at + 4..at + 8).map(|b| i32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| Refused::new("a BPF program's map load past its end"))?;
+        by_fd.insert(fd, m);
+    }
+    let license = if gpl { "GPL" } else { "Proprietary" };
+    let mut p = crate::bpfprog::Prog::load(ty, expected_attach, &raw, license, name, uid, None, &|fd| by_fd.get(&fd).cloned().ok_or(Errno::EBADF))
+        .map_err(|e| Refused::new(format!("BPF program {name:?} does not load again: {e:?}")))?;
+    p.id = num;
+    let p = Arc::new(p);
+    register_prog(&p);
+    cx.keep(id, Arc::clone(&p) as Arc<dyn std::any::Any + Send + Sync>);
+    Ok(p)
+}
+
+/// A pinned or passed object: which kind, then it.
+pub fn snap_object(o: &Object, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+    match o {
+        Object::Map(m) => {
+            w.u8(0);
+            snap_map(m, w, ids)
+        }
+        Object::Btf(b) => {
+            w.u8(1);
+            snap_btf(b, w, ids);
+            Ok(())
+        }
+        Object::Prog(p) => {
+            w.u8(2);
+            snap_prog(p, w, ids)
+        }
+    }
+}
+
+pub fn unsnap_object(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Object, crate::snap::Refused> {
+    Ok(match r.u8()? {
+        0 => Object::Map(unsnap_map(r, cx)?),
+        1 => Object::Btf(unsnap_btf(r, cx)?),
+        2 => Object::Prog(unsnap_prog(r, cx)?),
+        other => return Err(crate::snap::Refused::new(format!("a BPF object of kind {other}"))),
+    })
+}
+
+/// A map's or a program's descriptor as its snapshot wrote it.
+pub fn unsnap_map_file(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    let map = unsnap_map(r, cx)?;
+    let (read, write) = (r.bool()?, r.bool()?);
+    Ok(Arc::new(MapFile { map, read, write }))
+}
+
+pub fn unsnap_prog_file(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    Ok(Arc::new(ProgFile(unsnap_prog(r, cx)?)))
+}
+
 /// Where a value a program found is in its map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueAt {
@@ -366,6 +604,12 @@ pub enum ValueAt {
 pub struct ProgFile(pub Arc<crate::bpfprog::Prog>);
 
 impl FileHandle for ProgFile {
+    /// The program, loaded again on restore ([`unsnap_prog_file`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        snap_prog(&self.0, w, ids)?;
+        Ok(crate::snap::KIND_BPF_PROG)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> crate::errno::SysResult {
         Err(Errno::EINVAL)
     }
@@ -997,6 +1241,14 @@ pub struct MapFile {
 }
 
 impl FileHandle for MapFile {
+    /// The map, and what the descriptor may do with it ([`unsnap_map_file`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        snap_map(&self.map, w, ids)?;
+        w.bool(self.read);
+        w.bool(self.write);
+        Ok(crate::snap::KIND_BPF_MAP)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> crate::errno::SysResult {
         Err(Errno::EINVAL)
     }
@@ -2101,6 +2353,61 @@ fn lpm_order(a: &&(u32, Vec<u8>, Vec<u8>), b: &&(u32, Vec<u8>, Vec<u8>)) -> std:
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    struct Keep(std::collections::HashMap<u32, Arc<dyn std::any::Any + Send + Sync>>);
+    impl crate::snap::Restore for Keep {
+        fn shared(&self, id: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            self.0.get(&id).cloned()
+        }
+        fn keep(&mut self, id: u32, obj: Arc<dyn std::any::Any + Send + Sync>) {
+            self.0.insert(id, obj);
+        }
+        fn desc(&mut self, _r: &mut crate::snap::R<'_>) -> Result<Arc<crate::file::OpenFile>, crate::snap::Refused> {
+            Err(crate::snap::Refused::new("none"))
+        }
+        fn socket_names(&self) -> Arc<crate::unix::SocketNames> {
+            Arc::new(crate::unix::SocketNames::new())
+        }
+    }
+
+    /// A map and a program that names it come back from their snapshot: the
+    /// map with its entries and number, the program loaded again with its
+    /// 64-bit load naming the restored map, which is one map again.
+    #[test]
+    fn maps_and_programs_come_back_from_their_snapshot() {
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"snap");
+        let m = Arc::new(Map::create(map_type::HASH, 4, 8, 16, 0, name).unwrap());
+        register(&m);
+        m.update(&1u32.to_le_bytes(), &11u64.to_le_bytes(), 0).unwrap();
+        m.update(&2u32.to_le_bytes(), &22u64.to_le_bytes(), 0).unwrap();
+        // r1 = map (fd 7); r0 = 0; exit
+        let insns = [
+            crate::bpfprog::Insn { code: 0x18, dst: 1, src: 1, off: 0, imm: 7 },
+            crate::bpfprog::Insn { code: 0, dst: 0, src: 0, off: 0, imm: 0 },
+            crate::bpfprog::Insn { code: 0xb7, dst: 0, src: 0, off: 0, imm: 0 },
+            crate::bpfprog::Insn { code: 0x95, dst: 0, src: 0, off: 0, imm: 0 },
+        ];
+        let raw: Vec<u8> = insns.iter().flat_map(|x| x.encode()).collect();
+        let held = Arc::clone(&m);
+        let p = Arc::new(crate::bpfprog::Prog::load(crate::bpfprog::prog_type::SOCKET_FILTER, 0, &raw, "GPL", [0; 16], 0, None, &|fd| if fd == 7 { Ok(Arc::clone(&held)) } else { Err(Errno::EBADF) }).unwrap());
+        let mut ids = crate::snap::Ids::new();
+        let (mut wp, mut wm) = (crate::snap::W::new(), crate::snap::W::new());
+        snap_prog(&p, &mut wp, &mut ids).unwrap();
+        snap_map(&m, &mut wm, &mut ids).unwrap();
+        let (bp, bm) = (wp.into_bytes(), wm.into_bytes());
+        let mut cx = Keep(Default::default());
+        let p2 = unsnap_prog(&mut crate::snap::R::new(&bp), &mut cx).unwrap();
+        let m2 = unsnap_map(&mut crate::snap::R::new(&bm), &mut cx).unwrap();
+        assert_eq!(m2.lookup(&2u32.to_le_bytes()).unwrap(), 22u64.to_le_bytes());
+        assert_eq!(m2.lookup(&1u32.to_le_bytes()).unwrap(), 11u64.to_le_bytes());
+        assert_eq!(m2.id, m.id);
+        assert_eq!((p2.id, p2.insns.len()), (p.id, p.insns.len()));
+        match p2.imm64.get(&0) {
+            Some(crate::bpfprog::Imm64::Map(pm)) => assert!(Arc::ptr_eq(pm, &m2), "the program names another map"),
+            other => panic!("the program's map load is {other:?}"),
+        }
+    }
 
     /// `jhash` over bytes and `jhash2` over the same words agree, as the
     /// kernel's do (both start from the length in bytes); a key's bucket is

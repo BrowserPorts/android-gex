@@ -60,6 +60,24 @@ impl BpfFs {
         BpfFs { inner: Mutex::new(Inner { nodes, next_ino: 2 }) }
     }
 
+    /// A bpffs as its snapshot wrote it, its objects shared through `cx`.
+    pub fn unsnap(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<BpfFs, crate::snap::Refused> {
+        let next_ino = r.u64()?;
+        let mut nodes = BTreeMap::new();
+        for _ in 0..r.len_of()? {
+            let path = r.str()?.to_string();
+            let (mode, uid, gid, ino) = (r.u32()?, r.u32()?, r.u32()?, r.u64()?);
+            let kind = match r.u8()? {
+                0 => Kind::Dir,
+                1 => Kind::Link(r.str()?.to_string()),
+                2 => Kind::Obj(crate::bpf::unsnap_object(r, cx)?),
+                other => return Err(crate::snap::Refused::new(format!("a bpffs node of kind {other}"))),
+            };
+            nodes.insert(path, Node { kind, mode, uid, gid, ino });
+        }
+        Ok(BpfFs { inner: Mutex::new(Inner { nodes, next_ino }) })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -144,6 +162,33 @@ impl FileHandle for Dir {
 impl FileSystem for BpfFs {
     fn fs_type(&self) -> &'static str {
         "bpf"
+    }
+
+    /// Every pin: its path, owner, mode and inode, and a directory, a link's
+    /// target, or the object pinned by its own number ([`BpfFs::unsnap`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let inner = self.lock();
+        w.u64(inner.next_ino);
+        w.len_of(inner.nodes.len());
+        for (path, n) in &inner.nodes {
+            w.str(path);
+            w.u32(n.mode);
+            w.u32(n.uid);
+            w.u32(n.gid);
+            w.u64(n.ino);
+            match &n.kind {
+                Kind::Dir => w.u8(0),
+                Kind::Link(to) => {
+                    w.u8(1);
+                    w.str(to);
+                }
+                Kind::Obj(o) => {
+                    w.u8(2);
+                    crate::bpf::snap_object(o, w, ids)?;
+                }
+            }
+        }
+        Ok(crate::snap::FS_BPF)
     }
 
     fn magic(&self) -> u64 {

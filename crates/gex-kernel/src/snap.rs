@@ -67,6 +67,9 @@ pub const KIND_NETLINK: Kind = 15;
 /// A binder device's descriptor: its device's name and its process's number
 /// in the driver, which is written whole apart.
 pub const KIND_BINDER: Kind = 16;
+/// A BPF map's and a BPF program's descriptors, the object by its own number.
+pub const KIND_BPF_MAP: Kind = 17;
+pub const KIND_BPF_PROG: Kind = 18;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;
@@ -84,6 +87,8 @@ pub const FS_SUBTREE: Kind = 105;
 /// v2 one: their groups are the hierarchies', carried apart.
 pub const FS_CGROUP1: Kind = 106;
 pub const FS_CGROUP2: Kind = 107;
+/// bpffs: its pins (directories, links, and objects by their numbers).
+pub const FS_BPF: Kind = 108;
 
 /// Why a snapshot could not be taken or read: what stopped it, as a
 /// person reading the error needs it ("a binder thread with a reply
