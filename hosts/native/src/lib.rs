@@ -6734,6 +6734,28 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                     r.set((start, n));
                     n
                 });
+                // A block that runs onto the next page checks that page's
+                // directory entry too. Where this process's entry there is not
+                // the one the family's page table gives (a zygote's child,
+                // whose units for that page were never installed here), no
+                // translation can pass: the entry is written as a replay would
+                // write it, and the block dispatched again. (Translating again
+                // gave the same unit, two million times, in a WebView zygote.)
+                let next = (start | (gex_abi::DISPATCH_PAGE - 1)) + 1;
+                if next - start <= 256 {
+                    let alt = thread_alt(&caller);
+                    let next_key = gex_abi::page_key(next, alt);
+                    let shared_base = caller.data().jit.as_ref().and_then(|j| j.shared.lock().unwrap_or_else(|e| e.into_inner()).page_table.lookup(next_key));
+                    let alt_dir = if alt { other_dir(&caller) } else { 0 };
+                    if let (Some(base), Some(memory), Some(at)) = (shared_base, caller.data().memory.clone(), gex_abi::dir_entry_addr(next_key, alt_dir)) {
+                        let mut gm = GuestMem::new(memory.bytes());
+                        if gm.read_u32(at).ok().is_some_and(|e| e != base) {
+                            let _ = gm.write_u32(at, base);
+                            jit_stats::STALE_PASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                    }
+                }
                 if n == 100_000 {
                     let alt = thread_alt(&caller);
                     let page = gex_abi::page_key(start, alt);
