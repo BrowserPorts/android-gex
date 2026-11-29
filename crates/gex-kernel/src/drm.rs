@@ -856,6 +856,8 @@ impl DrmFile {
             0x0d => self.set_client_cap(k),
             0x10 => Err(Errno::EINVAL),
             0x11 => self.auth_magic(g, get32(k, 0)),
+            // BLOCK, UNBLOCK, ADD_DRAW, RM_DRAW, FINISH, UPDATE_DRAW,
+            // MODE_ATTACHMODE, MODE_DETACHMODE: Linux `drm_noop` ioctls.
             0x12 | 0x13 | 0x27 | 0x28 | 0x2c | 0x3f | 0xa8 | 0xa9 => Ok(0),
             0x1e => self.set_master(g, cx),
             0x1f => self.drop_master(g, cx),
