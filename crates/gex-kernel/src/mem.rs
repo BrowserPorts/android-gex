@@ -997,7 +997,9 @@ impl MemoryMap {
     /// table's state, the host's pages, the view, the placement hooks) is
     /// not written: a restore makes it again from the mappings. A map with
     /// what snapshots do not carry yet (userfaultfd ranges, two views of
-    /// one memory, shared mappings, a host's data views) refuses.
+    /// one memory, a host's data views) refuses. Its shared mappings are
+    /// written apart, with the descriptions they name
+    /// (`SharedMaps::snap`).
     pub fn snap(&self, w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
         use crate::snap::Refused;
         if !self.uffd.regs.is_empty() || !self.uffd.missing.all().is_empty() {
@@ -1005,9 +1007,6 @@ impl MemoryMap {
         }
         if !self.aliases.ranges.is_empty() {
             return Err(Refused::new("a memory map with two views of one memory"));
-        }
-        if !self.log.shared_maps.is_empty() {
-            return Err(Refused::new("a memory map with shared mappings"));
         }
         if !self.host_data.is_empty() || !self.host_live.is_empty() {
             return Err(Refused::new("a memory map with the host's data views"));

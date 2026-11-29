@@ -169,6 +169,11 @@ pub fn proc_attrs() -> &'static Mutex<(u32, u32, u32)> {
 pub struct ProcKmsg;
 
 impl FileHandle for ProcKmsg {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         // Nothing unread is EAGAIN before the length is looked at
         // (`kmsg_read`, then `do_syslog`'s 0 for a zero-length read).
@@ -257,6 +262,11 @@ impl Kmsg {
 }
 
 impl FileHandle for Kmsg {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         let log = shared().log.lock().unwrap_or_else(|e| e.into_inner());
         let at = self.seq.load(Ordering::Acquire);

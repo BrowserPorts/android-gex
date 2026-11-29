@@ -869,26 +869,32 @@ impl FdTable {
             for (fd, f, cloexec) in &entries {
                 w.i32(*fd);
                 w.bool(*cloexec);
-                let (id, first) = ids.of(f);
-                w.u32(id);
-                if !first {
-                    continue;
-                }
-                w.str(&f.path);
-                w.u64(f.flags());
-                w.u64(f.offset());
-                w.bool(f.readable);
-                w.bool(f.writable);
-                if f.unlink_on_close.is_some() {
-                    return Err(crate::snap::Refused::new(format!("fd {fd}: a file to be removed at its close ({})", f.path)));
-                }
-                let mut inner = crate::snap::W::new();
-                let kind = f.handle.snap(&mut inner, ids).map_err(|e| crate::snap::Refused::new(format!("fd {fd} ({}): {}", f.path, e.0)))?;
-                w.u16(kind);
-                w.bytes(&inner.into_bytes());
+                snap_desc(f, w, ids).map_err(|e| crate::snap::Refused::new(format!("fd {fd}: {}", e.0)))?;
             }
             Ok(())
         })
+    }
+
+    /// What a snapshot of this table would refuse, each descriptor tried on
+    /// its own (where [`Self::snap`] stops at the first): for a survey of
+    /// what a snapshot of a whole system still lacks. Writes nothing kept.
+    pub fn snap_refusals(&self, ids: &mut crate::snap::Ids) -> Vec<(i32, String, String)> {
+        let mut out = Vec::new();
+        for (fd, f, _) in self.entries() {
+            let (_, first) = ids.of(&f);
+            if !first {
+                continue;
+            }
+            if f.unlink_on_close.is_some() {
+                out.push((fd, f.path.clone(), "a file to be removed at its close".to_string()));
+                continue;
+            }
+            let mut scratch = crate::snap::W::new();
+            if let Err(e) = f.handle.snap(&mut scratch, ids) {
+                out.push((fd, f.path.clone(), e.0));
+            }
+        }
+        out
     }
 
     /// Every open descriptor and the path behind it.
@@ -1015,6 +1021,31 @@ impl Drop for PipeEnd {
     fn drop(&mut self) {
         self.pipe.close_end(self.write);
     }
+}
+
+/// One open description as a snapshot keeps it: its number in `ids`, and
+/// where it is first met, its path, flags, offset, access and its handle's
+/// own state (`FileHandle::snap`). A descriptor table's entries, and
+/// descriptions in flight in a socket, are written so.
+pub fn snap_desc(f: &Arc<OpenFile>, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+    let (id, first) = ids.of(f);
+    w.u32(id);
+    if !first {
+        return Ok(());
+    }
+    w.str(&f.path);
+    w.u64(f.flags());
+    w.u64(f.offset());
+    w.bool(f.readable);
+    w.bool(f.writable);
+    if f.unlink_on_close.is_some() {
+        return Err(crate::snap::Refused::new(format!("a file to be removed at its close ({})", f.path)));
+    }
+    let mut inner = crate::snap::W::new();
+    let kind = f.handle.snap(&mut inner, ids).map_err(|e| crate::snap::Refused::new(format!("{}: {}", f.path, e.0)))?;
+    w.u16(kind);
+    w.bytes(&inner.into_bytes());
+    Ok(())
 }
 
 #[cfg(test)]

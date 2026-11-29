@@ -633,6 +633,11 @@ fn xattr(fs: &Ext4, inode: &Inode, op: XattrOp<'_>) -> Result<usize, Errno> {
 }
 
 impl FileHandle for File {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         self.fs.read_file(&self.inode, self.extents.as_deref(), offset, buf).map(|n| n as u64)
     }
@@ -681,6 +686,17 @@ impl Ext4Fs {
 }
 
 impl FileSystem for Ext4Fs {
+    /// The device it reads ([`crate::snap::FS_EXT4`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let mut inner = crate::snap::W::new();
+        let kind = self.0.dev.snap(&mut inner, ids)?;
+        if kind != crate::snap::KIND_BLOCK {
+            return Err(crate::snap::Refused::new("an ext4 filesystem not on a block device"));
+        }
+        w.bytes(&inner.into_bytes());
+        Ok(crate::snap::FS_EXT4)
+    }
+
     fn fs_type(&self) -> &'static str {
         "ext4"
     }

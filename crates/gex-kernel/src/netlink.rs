@@ -846,6 +846,46 @@ fn broadcast(protocol: u32, sender: Option<&Socket>, d: &Datagram, except: u32, 
 
 impl Socket {
     /// `socket(AF_NETLINK, kind, protocol)`, made by `opener`.
+    /// A netlink socket as its snapshot named it: made the first time (and
+    /// so in the table messages are delivered from), shared after.
+    pub fn unsnap_ref(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<Socket>, crate::snap::Refused> {
+        let id = r.u32()?;
+        if !r.bool()? {
+            return cx.shared(id).and_then(|o| o.downcast::<Socket>().ok()).ok_or_else(|| crate::snap::Refused::new(format!("netlink socket {id} before it was written")));
+        }
+        let (protocol, kind) = (r.u32()?, r.u32()?);
+        let opener = Sender { pid: r.i32()?, uid: r.u32()?, gid: r.u32()?, net_admin: r.bool()?, sys_admin: r.bool()? };
+        let s = Socket::new(protocol, kind, opener);
+        {
+            let mut st = s.state();
+            st.portid = r.u32()?;
+            st.groups = r.u32()?;
+            st.dst_portid = r.u32()?;
+            st.dst_group = r.u32()?;
+            st.rcvbuf = r.u32()?;
+            st.sndbuf = r.u32()?;
+            st.queued = r.u32()?;
+            st.bound = r.bool()?;
+            st.connected = r.bool()?;
+            st.passcred = r.bool()?;
+            st.no_enobufs = r.bool()?;
+            st.cap_ack = r.bool()?;
+            st.congested = r.bool()?;
+            let has_err = r.bool()?;
+            let e = r.i32()?;
+            st.err = has_err.then_some(Errno(e));
+            let n = r.len_of()?;
+            for _ in 0..n {
+                let data = r.bytes()?.to_vec();
+                let (from, group) = (r.u32()?, r.u32()?);
+                let cred = (r.i32()?, r.u32()?, r.u32()?);
+                st.inbox.push_back(Datagram { data, from, group, cred });
+            }
+        }
+        cx.keep(id, Arc::clone(&s) as Arc<dyn std::any::Any + Send + Sync>);
+        Ok(s)
+    }
+
     pub fn new(protocol: u32, kind: u32, opener: Sender) -> Arc<Socket> {
         let s = Arc::new(Socket {
             protocol,
@@ -1333,6 +1373,44 @@ pub mod option {
 }
 
 impl FileHandle for Socket {
+    /// The socket by its own number in `ids`, and where first met its whole
+    /// state ([`Socket::unsnap_ref`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let (id, first) = ids.of_addr(self as *const Socket as usize);
+        w.u32(id);
+        w.bool(first);
+        if !first {
+            return Ok(crate::snap::KIND_NETLINK);
+        }
+        w.u32(self.protocol);
+        w.u32(self.kind);
+        let o = &self.opener;
+        w.i32(o.pid);
+        w.u32(o.uid);
+        w.u32(o.gid);
+        w.bool(o.net_admin);
+        w.bool(o.sys_admin);
+        let st = self.state();
+        for v in [st.portid, st.groups, st.dst_portid, st.dst_group, st.rcvbuf, st.sndbuf, st.queued] {
+            w.u32(v);
+        }
+        for b in [st.bound, st.connected, st.passcred, st.no_enobufs, st.cap_ack, st.congested] {
+            w.bool(b);
+        }
+        w.bool(st.err.is_some());
+        w.i32(st.err.map_or(0, |e| e.0));
+        w.len_of(st.inbox.len());
+        for d in &st.inbox {
+            w.bytes(&d.data);
+            w.u32(d.from);
+            w.u32(d.group);
+            w.i32(d.cred.0);
+            w.u32(d.cred.1);
+            w.u32(d.cred.2);
+        }
+        Ok(crate::snap::KIND_NETLINK)
+    }
+
     /// A socket is in the sockets' filesystem.
     fn fs_dev(&self) -> u64 {
         crate::vfs::anon_dev(crate::vfs::DevKey::Kind("sockfs"))

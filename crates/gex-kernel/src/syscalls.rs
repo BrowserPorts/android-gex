@@ -12773,6 +12773,53 @@ pub fn pool_map<'a>(
 }
 
 impl SharedMaps {
+    /// The mappings as a snapshot keeps them: each one's place, length,
+    /// offset, holders and page hashes, and its description by its number
+    /// in `ids` (shared with the descriptor tables). Their bytes are the
+    /// memory's, written with it; the file has them too, written back
+    /// before the snapshot ([`MapIo::flush_all_shared`]). Refused: a mapping
+    /// that holds the host's objects (a graphics buffer's).
+    pub fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+        w.len_of(self.list.len());
+        for m in &self.list {
+            if !m.hold.0.is_empty() {
+                return Err(crate::snap::Refused::new(format!("a shared mapping of {} that holds the host's objects", m.file.path)));
+            }
+            w.u64(m.start);
+            w.u64(m.len);
+            w.u64(m.offset);
+            w.len_of(m.holders.len());
+            for &(a, l) in &m.holders {
+                w.u64(a);
+                w.u64(l);
+            }
+            w.len_of(m.pages.len());
+            for p in m.pages.iter() {
+                w.u64(p.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            crate::file::snap_desc(&m.file, w, ids)?;
+        }
+        Ok(())
+    }
+
+    /// The mappings as [`Self::snap`] wrote them, added to these (a
+    /// restore's: none yet). Their counts are not carried, as a fork's
+    /// child's are not: the next look at a file hashes afresh.
+    pub fn unsnap(&mut self, r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<(), crate::snap::Refused> {
+        let n = r.len_of()?;
+        for _ in 0..n {
+            let (start, len, offset) = (r.u64()?, r.u64()?, r.u64()?);
+            let holders = (0..r.len_of()?).map(|_| Ok((r.u64()?, r.u64()?))).collect::<Result<Vec<_>, crate::snap::Refused>>()?;
+            let pages = (0..r.len_of()?).map(|_| Ok(std::sync::atomic::AtomicU64::new(r.u64()?))).collect::<Result<Arc<[_]>, crate::snap::Refused>>()?;
+            let file = cx.desc(r)?;
+            self.list.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold: MapHold::default() });
+        }
+        self.publish();
+        Ok(())
+    }
+}
+
+impl SharedMaps {
     pub fn new() -> SharedMaps {
         SharedMaps { list: Vec::new(), view: Arc::new(SharedMapView::new(&[])), recent: Vec::new() }
     }

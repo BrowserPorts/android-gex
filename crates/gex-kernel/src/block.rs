@@ -263,6 +263,15 @@ impl Drop for BlockFile {
 /// `ENXIO` for a number no disk has, as Linux says of one. A driver may
 /// make the disk of a number that is asked for (`blk_request_module`:
 /// the loop driver does).
+/// A block device's descriptor as its snapshot wrote it: the device of
+/// its node's number opened again (made first: the devices are restored
+/// before anything opens them), its node's metadata as it was.
+pub fn unsnap_block(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    let meta = crate::vfs::Metadata::unsnap(r)?;
+    let dev = meta.rdev;
+    open(dev, Arc::new(move || meta.clone())).map_err(|e| crate::snap::Refused::new(format!("block device {dev:#x}: {e:?}")))
+}
+
 pub fn open(dev: u64, node: NodeMeta) -> Result<Arc<dyn FileHandle>, Errno> {
     let entry = match entry(dev) {
         Some(e) => e,
@@ -331,6 +340,12 @@ impl BlockFile {
 }
 
 impl FileHandle for BlockFile {
+    /// Its node as it is now, which says its number ([`unsnap_block`]).
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        (self.node)().snap(w);
+        Ok(crate::snap::KIND_BLOCK)
+    }
+
     fn as_block(self: Arc<Self>) -> Option<Arc<BlockFile>> {
         Some(self)
     }

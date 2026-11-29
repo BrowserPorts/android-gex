@@ -125,6 +125,65 @@ fn dev(number: u32) -> u64 {
     makedev(LOOP_MAJOR, number)
 }
 
+/// Every loop device as a snapshot keeps it: its number, flags, block
+/// size and size, and what is behind it (its file by the name it was
+/// opened under, at its offset and size limit). Its opens are not kept:
+/// the descriptors and filesystems that hold it open it again.
+pub fn snap(w: &mut crate::snap::W) {
+    let loops = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+    w.len_of(loops.len());
+    for (n, lo) in loops.iter() {
+        let st = lo.state.lock().unwrap_or_else(|e| e.into_inner());
+        w.u32(*n);
+        w.u32(st.flags);
+        w.u32(st.block_size);
+        w.u64(st.size);
+        w.bool(st.rundown);
+        w.bool(st.backing.is_some());
+        if let Some(b) = &st.backing {
+            w.str(&b.path);
+            w.u64(b.ino);
+            w.u64(b.offset);
+            w.u64(b.sizelimit);
+            w.bytes(&b.name);
+        }
+    }
+}
+
+/// The loop devices as [`snap`] wrote them: each made if it is not there
+/// yet, and given its file again through `open` (by the name it was
+/// opened under).
+pub fn unsnap(r: &mut crate::snap::R<'_>, open: &mut dyn FnMut(&str) -> Result<Arc<dyn FileHandle>, crate::snap::Refused>) -> Result<(), crate::snap::Refused> {
+    block::boot();
+    let n = r.len_of()?;
+    for _ in 0..n {
+        let number = r.u32()?;
+        let (flags, block_size, size, rundown) = (r.u32()?, r.u32()?, r.u64()?, r.bool()?);
+        let backing = if r.bool()? {
+            let path = r.str()?.to_string();
+            let (ino, offset, sizelimit) = (r.u64()?, r.u64()?, r.u64()?);
+            let mut name = [0u8; 64];
+            let got = r.bytes()?;
+            let k = got.len().min(64);
+            name[..k].copy_from_slice(&got[..k]);
+            let file = open(&path)?;
+            Some(Backing { file, path, ino, offset, sizelimit, name })
+        } else {
+            None
+        };
+        let lo = {
+            let mut loops = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+            if !loops.contains_key(&number) {
+                add(&mut loops, number, false);
+            }
+            Arc::clone(&loops[&number])
+        };
+        let mut st = lo.state.lock().unwrap_or_else(|e| e.into_inner());
+        *st = State { backing, flags, block_size, size, openers: 0, rundown };
+    }
+    Ok(())
+}
+
 /// Add loop device `number` (`loop_add`).
 fn add(loops: &mut BTreeMap<u32, Arc<Loop>>, number: u32, announce: bool) {
     let lo = Arc::new(Loop { number, state: Mutex::new(State { block_size: 512, ..State::default() }) });

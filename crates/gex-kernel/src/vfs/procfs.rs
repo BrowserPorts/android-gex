@@ -419,6 +419,13 @@ impl FileHandle for OomScoreAdj {
     }
 }
 
+/// A pressure file as its snapshot wrote it.
+pub fn unsnap_pressure(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    let p = Pressure::new(r.bool()?);
+    p.armed.store(r.bool()?, std::sync::atomic::Ordering::Relaxed);
+    Ok(Arc::new(p))
+}
+
 /// `/proc/pressure/<resource>`: pressure-stall information, how much of
 /// the time tasks waited for memory, a processor or I/O (`kernel/sched/
 /// psi.c`). **Here the answer is always none**: this kernel keeps no task
@@ -462,6 +469,13 @@ impl Pressure {
 }
 
 impl FileHandle for Pressure {
+    /// Which file, and whether a trigger is armed ([`unsnap_pressure`]).
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        w.bool(self.irq);
+        w.bool(self.armed.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(crate::snap::KIND_PRESSURE)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         Generated { data: Pressure::text(self.irq).as_bytes().to_vec() }.read_at(offset, buf)
     }
@@ -872,6 +886,11 @@ impl FileHandle for CommFile {
 }
 
 impl FileHandle for Generated {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         let start = (offset as usize).min(self.data.len());
         let n = buf.len().min(self.data.len() - start);

@@ -448,6 +448,11 @@ struct HostDir {
 }
 
 impl FileHandle for HostDir {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn xattr(&self, op: super::XattrOp<'_>) -> Option<Result<usize, Errno>> {
         let (f, _, _) = self.held.as_ref()?;
         Some(host_xattr::call(host_xattr::On::Fd(f), op))

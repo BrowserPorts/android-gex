@@ -148,6 +148,25 @@ impl Mount {
 }
 
 impl FileSystem for Mount {
+    /// Its source and flags, and the filesystem it holds by its number in
+    /// `ids` (one mounted in two places is one filesystem again), written
+    /// once with its own kind.
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let r = self.record();
+        w.str(&r.source);
+        w.u64(r.flags);
+        let (id, first) = ids.of(&self.fs);
+        w.u32(id);
+        w.bool(first);
+        if first {
+            let mut inner = crate::snap::W::new();
+            let kind = self.fs.snap(&mut inner, ids)?;
+            w.u16(kind);
+            w.bytes(&inner.into_bytes());
+        }
+        Ok(crate::snap::FS_MOUNT)
+    }
+
     fn bpf(&self) -> Option<&super::bpffs::BpfFs> {
         self.fs.bpf()
     }

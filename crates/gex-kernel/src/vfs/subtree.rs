@@ -33,6 +33,22 @@ impl Subtree {
 }
 
 impl FileSystem for Subtree {
+    /// Its directory, and the filesystem it is in by its number in `ids`
+    /// (written once, with its kind, where first met).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        w.str(&self.dir);
+        let (id, first) = ids.of(&self.inner);
+        w.u32(id);
+        w.bool(first);
+        if first {
+            let mut inner = crate::snap::W::new();
+            let kind = self.inner.snap(&mut inner, ids)?;
+            w.u16(kind);
+            w.bytes(&inner.into_bytes());
+        }
+        Ok(crate::snap::FS_SUBTREE)
+    }
+
     fn magic(&self) -> u64 {
         self.inner.magic()
     }

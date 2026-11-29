@@ -174,6 +174,90 @@ pub struct Mapped {
 
 static DEVICES: Mutex<BTreeMap<u32, Arc<Mapped>>> = Mutex::new(BTreeMap::new());
 
+fn snap_table(w: &mut crate::snap::W, t: &Option<Table>) {
+    w.bool(t.is_some());
+    if let Some(t) = t {
+        w.bool(t.read_only);
+        w.len_of(t.targets.len());
+        for x in &t.targets {
+            w.u64(x.start);
+            w.u64(x.len);
+            match &x.kind {
+                Kind::Linear { dev, offset, .. } => {
+                    w.u8(0);
+                    w.u64(*dev);
+                    w.u64(*offset);
+                }
+                Kind::Zero => w.u8(1),
+                Kind::Error => w.u8(2),
+            }
+        }
+    }
+}
+
+fn unsnap_table(r: &mut crate::snap::R<'_>) -> Result<Option<Table>, crate::snap::Refused> {
+    if !r.bool()? {
+        return Ok(None);
+    }
+    let read_only = r.bool()?;
+    let n = r.len_of()?;
+    let mut targets = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (start, len) = (r.u64()?, r.u64()?);
+        let kind = match r.u8()? {
+            0 => {
+                let (dev, offset) = (r.u64()?, r.u64()?);
+                let disk = block::disk(dev).ok_or_else(|| crate::snap::Refused::new(format!("a mapped device's table names device {dev:#x}, which is not there")))?;
+                Kind::Linear { disk, dev, offset }
+            }
+            1 => Kind::Zero,
+            2 => Kind::Error,
+            other => return Err(crate::snap::Refused::new(format!("a mapped device's target kind {other}"))),
+        };
+        targets.push(Target { start, len, kind });
+    }
+    Ok(Some(Table { targets, read_only }))
+}
+
+/// Every mapped device as a snapshot keeps it: its number, name, uuid,
+/// tables (a linear target by the number of the device under it) and
+/// flags. Written after the loop devices, which they map, and made again
+/// after them.
+pub fn snap(w: &mut crate::snap::W) {
+    let devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    w.len_of(devices.len());
+    for (minor, d) in devices.iter() {
+        let st = d.state();
+        w.u32(*minor);
+        w.str(&st.name);
+        w.str(&st.uuid);
+        snap_table(w, &st.active);
+        snap_table(w, &st.inactive);
+        w.bool(st.suspended);
+        w.bool(st.added);
+        w.bool(st.deferred);
+        w.u32(st.event_nr);
+    }
+}
+
+/// The mapped devices as [`snap`] wrote them, each made and its disk added
+/// again (without an event: nothing is there to see one yet).
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    let n = r.len_of()?;
+    for _ in 0..n {
+        let minor = r.u32()?;
+        let (name, uuid) = (r.str()?.to_string(), r.str()?.to_string());
+        let (active, inactive) = (unsnap_table(r)?, unsnap_table(r)?);
+        let (suspended, added, deferred, event_nr) = (r.bool()?, r.bool()?, r.bool()?, r.u32()?);
+        let d = Arc::new(Mapped { minor, state: Mutex::new(State { name, uuid, active, inactive, suspended, openers: 0, added, deferred, event_nr }) });
+        DEVICES.lock().unwrap_or_else(|e| e.into_inner()).insert(minor, Arc::clone(&d));
+        if added {
+            block::add(d.dev(), &format!("dm-{minor}"), Arc::clone(&d) as Arc<dyn Disk>, false);
+        }
+    }
+    Ok(())
+}
+
 impl Mapped {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())

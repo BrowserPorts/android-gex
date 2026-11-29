@@ -123,6 +123,52 @@ pub fn anon_dev(key: DevKey) -> u64 {
     devices::makedev(0, *t.entry(key).or_insert(next))
 }
 
+/// A filesystem as its `FileSystem::snap` wrote it, of kind `kind`, made
+/// again: a mount's filesystem shared through `cx` with the other mounts of
+/// it.
+pub fn unsnap_fs(kind: crate::snap::Kind, r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<dyn FileSystem>, crate::snap::Refused> {
+    use crate::snap::Refused;
+    Ok(match kind {
+        crate::snap::FS_MOUNT => {
+            let source = r.str()?.to_string();
+            let flags = r.u64()?;
+            let id = r.u32()?;
+            let fs: Arc<dyn FileSystem> = if r.bool()? {
+                let kind = r.u16()?;
+                let fs = unsnap_fs(kind, &mut crate::snap::R::new(r.bytes()?), cx)?;
+                cx.keep(id, Arc::new(Arc::clone(&fs)) as Arc<dyn std::any::Any + Send + Sync>);
+                fs
+            } else {
+                let held = cx.shared(id).and_then(|o| o.downcast::<Arc<dyn FileSystem>>().ok()).ok_or_else(|| Refused::new(format!("filesystem {id} before it was written")))?;
+                Arc::clone(&held)
+            };
+            mounted::Mount::new(fs, &source, flags)
+        }
+        crate::snap::FS_SUBTREE => {
+            let dir = r.str()?.to_string();
+            let id = r.u32()?;
+            let inner: Arc<dyn FileSystem> = if r.bool()? {
+                let kind = r.u16()?;
+                let fs = unsnap_fs(kind, &mut crate::snap::R::new(r.bytes()?), cx)?;
+                cx.keep(id, Arc::new(Arc::clone(&fs)) as Arc<dyn std::any::Any + Send + Sync>);
+                fs
+            } else {
+                let held = cx.shared(id).and_then(|o| o.downcast::<Arc<dyn FileSystem>>().ok()).ok_or_else(|| Refused::new(format!("filesystem {id} before it was written")))?;
+                Arc::clone(&held)
+            };
+            Arc::new(subtree::Subtree::new(inner, &dir))
+        }
+        crate::snap::FS_TMPFS => Arc::new(TmpFs::unsnap_tree(r, cx)?),
+        crate::snap::FS_SYSFS => Arc::new(SysFs),
+        crate::snap::FS_DEVFS => Arc::new(DevFs::new()),
+        crate::snap::FS_EXT4 => {
+            let dev = crate::block::unsnap_block(&mut crate::snap::R::new(r.bytes()?))?;
+            Arc::new(ext4::Ext4Fs::new(dev).map_err(|e| Refused::new(format!("an ext4 filesystem: {e:?}")))?)
+        }
+        other => return Err(Refused::new(format!("a filesystem of kind {other} this build does not restore"))),
+    })
+}
+
 /// Metadata about a path, independent of any open file.
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -162,6 +208,65 @@ pub struct Times {
     pub atime_ns: u32,
     pub ctime: i64,
     pub ctime_ns: u32,
+}
+
+impl Metadata {
+    /// As a snapshot keeps it.
+    pub fn snap(&self, w: &mut crate::snap::W) {
+        w.u8(match self.file_type {
+            FileType::Regular => 0,
+            FileType::Directory => 1,
+            FileType::Symlink => 2,
+            FileType::CharDevice => 3,
+            FileType::BlockDevice => 4,
+            FileType::Fifo => 5,
+            FileType::Socket => 6,
+        });
+        w.u64(self.size);
+        w.u32(self.mode);
+        w.u64(self.ino);
+        w.i64(self.mtime);
+        w.u32(self.nlink);
+        w.u64(self.rdev);
+        w.u64(self.dev);
+        let t = self.times;
+        w.u32(t.mtime_ns);
+        w.i64(t.atime);
+        w.u32(t.atime_ns);
+        w.i64(t.ctime);
+        w.u32(t.ctime_ns);
+        w.bool(self.owner.is_some());
+        if let Some((u, g)) = self.owner {
+            w.u32(u);
+            w.u32(g);
+        }
+    }
+
+    /// As [`Self::snap`] wrote it.
+    pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Metadata, crate::snap::Refused> {
+        let file_type = match r.u8()? {
+            0 => FileType::Regular,
+            1 => FileType::Directory,
+            2 => FileType::Symlink,
+            3 => FileType::CharDevice,
+            4 => FileType::BlockDevice,
+            5 => FileType::Fifo,
+            6 => FileType::Socket,
+            other => return Err(crate::snap::Refused::new(format!("a file type {other}"))),
+        };
+        Ok(Metadata {
+            file_type,
+            size: r.u64()?,
+            mode: r.u32()?,
+            ino: r.u64()?,
+            mtime: r.i64()?,
+            nlink: r.u32()?,
+            rdev: r.u64()?,
+            dev: r.u64()?,
+            times: Times { mtime_ns: r.u32()?, atime: r.i64()?, atime_ns: r.u32()?, ctime: r.i64()?, ctime_ns: r.u32()? },
+            owner: if r.bool()? { Some((r.u32()?, r.u32()?)) } else { None },
+        })
+    }
 }
 
 impl Metadata {
@@ -954,6 +1059,11 @@ pub trait FileHandle: Send + Sync + std::fmt::Debug {
 pub struct PathHandle(pub Metadata);
 
 impl FileHandle for PathHandle {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
         Err(Errno::EBADF)
     }
@@ -1124,6 +1234,13 @@ impl Moved {
 
 /// A mounted filesystem.
 pub trait FileSystem: Send + Sync {
+    /// This filesystem as a snapshot keeps it, and the kind it was written
+    /// as (`crate::snap::FS_*`): refused for a kind snapshots do not carry
+    /// yet.
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Err(crate::snap::Refused::new(format!("a filesystem of a kind snapshots do not carry yet: {}", self.fs_type())))
+    }
+
     /// This filesystem as a bpffs, which `BPF_OBJ_PIN` puts objects in;
     /// `None` for any other kind.
     fn bpf(&self) -> Option<&bpffs::BpfFs> {
@@ -2198,6 +2315,31 @@ impl Vfs {
         Ok(())
     }
 
+    /// The mounts as [`Namespace::snap_mounts`] wrote them, made again over
+    /// this namespace's: a carried filesystem mounted at its place; a kept
+    /// one checked to be here already, of the same type. Refused when one
+    /// is not.
+    pub fn unsnap_mounts(&mut self, r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<(), crate::snap::Refused> {
+        use crate::snap::Refused;
+        let n = r.len_of()?;
+        for _ in 0..n {
+            let at = r.str()?.to_string();
+            if r.bool()? {
+                let kind = r.u16()?;
+                let fs = unsnap_fs(kind, &mut crate::snap::R::new(r.bytes()?), cx).map_err(|e| Refused::new(format!("the mount at {at}: {}", e.0)))?;
+                self.mount(&at, fs);
+            } else {
+                let fs_type = r.str()?.to_string();
+                let why = r.str()?.to_string();
+                let here = self.mount_table().into_iter().any(|m| m.at == at && m.fs_type == fs_type);
+                if !here {
+                    return Err(Refused::new(format!("the mount at {at} ({fs_type}): not carried ({why}), and this run has none of its own there")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Mount `fs` at `at` ([`VfsView::mount`]).
     pub fn mount(&mut self, at: &str, fs: Arc<dyn FileSystem>) {
         self.view.0.mount(at, fs);
@@ -2322,6 +2464,43 @@ impl Namespace {
 
     /// Every mount, parents before what is mounted under them: where,
     /// its [`FileSystem::fs_type`], and what it was mounted from and how.
+    /// The mounts as a snapshot keeps them, in path order (a mount before
+    /// those under it): each one whose filesystem a snapshot carries,
+    /// whole; any other as kept, by its type, which the restoring run must
+    /// have mounted at the same place already (the sysroot at `/`).
+    pub fn snap_mounts(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) {
+        w.len_of(self.mounts.len());
+        for (at, fs) in &self.mounts {
+            w.str(at);
+            let mut inner = crate::snap::W::new();
+            match fs.snap(&mut inner, ids) {
+                Ok(kind) => {
+                    w.bool(true);
+                    w.u16(kind);
+                    w.bytes(&inner.into_bytes());
+                }
+                Err(e) => {
+                    w.bool(false);
+                    w.str(fs.fs_type());
+                    w.str(&e.0);
+                }
+            }
+        }
+    }
+
+    /// What a snapshot of each mount would refuse (mount point, why), each
+    /// tried on its own, for a survey. Writes nothing kept.
+    pub fn snap_refusals(&self, ids: &mut crate::snap::Ids) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (at, fs) in &self.mounts {
+            let mut scratch = crate::snap::W::new();
+            if let Err(e) = fs.snap(&mut scratch, ids) {
+                out.push((at.clone(), e.0));
+            }
+        }
+        out
+    }
+
     pub fn mount_table(&self) -> Vec<MountLine> {
         self.mounts
             .iter()
@@ -3324,6 +3503,76 @@ mod tests {
     /// A program's mount covers what programs mounted at its place and
     /// under it, until it is unmounted; an unmount with mounts under it is
     /// `EBUSY` but for `MNT_DETACH`. The host's own mounts stay.
+    /// A namespace's mounts come back from their snapshot: a tmpfs a
+    /// program mounted, with its source, flags and files, at its place
+    /// again; and a mount the snapshot does not carry, kept where the
+    /// restoring namespace has one of its own of that type, refused where
+    /// it has none.
+    #[test]
+    fn mounts_come_back_from_their_snapshot() {
+        struct Keep(std::collections::HashMap<u32, Arc<dyn std::any::Any + Send + Sync>>);
+        impl crate::snap::Restore for Keep {
+            fn shared(&self, id: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+                self.0.get(&id).cloned()
+            }
+            fn keep(&mut self, id: u32, obj: Arc<dyn std::any::Any + Send + Sync>) {
+                self.0.insert(id, obj);
+            }
+            fn desc(&mut self, _r: &mut crate::snap::R<'_>) -> Result<Arc<crate::file::OpenFile>, crate::snap::Refused> {
+                Err(crate::snap::Refused::new("none"))
+            }
+            fn socket_names(&self) -> Arc<crate::unix::SocketNames> {
+                Arc::new(crate::unix::SocketNames::new())
+            }
+        }
+        let root = Arc::new(TmpFs::new());
+        root.add_dir("dev");
+        root.add_dir("proc");
+        let mut v = Vfs::new();
+        v.mount("/", root);
+        let dev = TmpFs::mounted("mode=0755").unwrap();
+        dev.add_file("kmsg-note", b"boot".to_vec());
+        v.mount("/dev", mounted::Mount::new(Arc::new(dev), "tmpfs", mounted::flag::NOSUID));
+        v.mount("/proc", Arc::new(ProcFsStandIn));
+        let mut w = crate::snap::W::new();
+        v.snap_mounts(&mut w, &mut crate::snap::Ids::new());
+        let bytes = w.into_bytes();
+
+        // A restoring namespace with proc of its own: the tmpfs comes back.
+        let fresh = Arc::new(TmpFs::new());
+        fresh.add_dir("dev");
+        fresh.add_dir("proc");
+        let mut back = Vfs::new();
+        back.mount("/", fresh);
+        back.mount("/proc", Arc::new(ProcFsStandIn));
+        back.unsnap_mounts(&mut crate::snap::R::new(&bytes), &mut Keep(Default::default())).unwrap();
+        let f = back.open("/dev/kmsg-note", 0, 0).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"boot");
+        let line = back.mount_table().into_iter().find(|m| m.at == "/dev").unwrap();
+        assert_eq!((line.record.source.as_str(), line.record.flags & mounted::flag::NOSUID != 0), ("tmpfs", true));
+
+        // One with no proc of its own: refused.
+        let mut bare = Vfs::new();
+        bare.mount("/", Arc::new(TmpFs::new()));
+        assert!(bare.unsnap_mounts(&mut crate::snap::R::new(&bytes), &mut Keep(Default::default())).is_err());
+    }
+
+    /// A filesystem a snapshot does not carry, of proc's type.
+    struct ProcFsStandIn;
+    impl FileSystem for ProcFsStandIn {
+        fn fs_type(&self) -> &'static str {
+            "proc"
+        }
+        fn open(&self, _path: &str, _flags: u64, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+            Err(Errno::ENOENT)
+        }
+        fn metadata(&self, _path: &str) -> Result<Metadata, Errno> {
+            Ok(Metadata::dir())
+        }
+    }
+
     #[test]
     fn a_programs_mount_covers_what_is_under_it() {
         let root = Arc::new(TmpFs::new());

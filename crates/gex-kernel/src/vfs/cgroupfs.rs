@@ -95,6 +95,11 @@ struct File {
 }
 
 impl FileHandle for File {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::errno::SysResult {
         if let Some(p) = &self.pressure {
             return p.read_at(offset, buf);

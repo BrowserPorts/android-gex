@@ -94,7 +94,49 @@ pub(super) fn open_numbered(dev: u64, node: super::devices::NodeMeta) -> Option<
     Some(Arc::new(DevHandle { device, node: Some(node) }))
 }
 
+/// A device as [`DevHandle`]'s snapshot wrote it. Its node's metadata is
+/// what it was when the snapshot was taken.
+pub fn unsnap_device(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    let (code, n) = (r.u8()?, r.u32()?);
+    let device = match code {
+        0 => Device::Null,
+        1 => Device::Zero,
+        2 => Device::Full,
+        3 => Device::Random,
+        4 => Device::Tty,
+        5 => Device::Hvc(n),
+        other => return Err(crate::snap::Refused::new(format!("a device {other}"))),
+    };
+    let node: Option<super::devices::NodeMeta> = if r.bool()? {
+        let meta = Metadata::unsnap(r)?;
+        Some(Arc::new(move || meta.clone()))
+    } else {
+        None
+    };
+    Ok(Arc::new(DevHandle { device, node }))
+}
+
 impl FileHandle for DevHandle {
+    /// The device, and the node it was opened through as it was then
+    /// ([`unsnap_device`]): it holds nothing else.
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let (code, n) = match self.device {
+            Device::Null => (0u8, 0),
+            Device::Zero => (1, 0),
+            Device::Full => (2, 0),
+            Device::Random => (3, 0),
+            Device::Tty => (4, 0),
+            Device::Hvc(n) => (5, n),
+        };
+        w.u8(code);
+        w.u32(n);
+        w.bool(self.node.is_some());
+        if let Some(node) = &self.node {
+            node().snap(w);
+        }
+        Ok(crate::snap::KIND_DEVICE)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         match self.device {
             Device::Null => Ok(0),
@@ -275,6 +317,15 @@ impl Default for DevFs {
 }
 
 impl FileSystem for DevFs {
+    /// Nothing of its own, unless the host added nodes (refused: the host
+    /// adds them again itself, or not).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        if !self.extra.is_empty() || !self.per_open.is_empty() || self.pts.is_some() || !self.links.is_empty() {
+            return Err(crate::snap::Refused::new("a devtmpfs with nodes the host added"));
+        }
+        Ok(crate::snap::FS_DEVFS)
+    }
+
     fn fs_type(&self) -> &'static str {
         "devtmpfs"
     }

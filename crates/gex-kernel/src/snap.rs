@@ -41,6 +41,42 @@ pub const KIND_SIGNALFD: Kind = 5;
 pub const KIND_EPOLL: Kind = 6;
 /// An end of a pipe ([`crate::file::PipeEnd`]).
 pub const KIND_PIPE: Kind = 7;
+/// A unix stream socket ([`crate::unix::UnixSocket`]).
+pub const KIND_UNIX: Kind = 8;
+/// A unix datagram socket ([`crate::unix::UnixDgram`]).
+pub const KIND_UNIX_DGRAM: Kind = 9;
+/// One of devfs's own devices (null, zero, full, random, tty, a console).
+pub const KIND_DEVICE: Kind = 10;
+/// A descriptor onto a tmpfs file or directory.
+pub const KIND_TMPFILE: Kind = 11;
+/// A handle made again by opening its path with its flags, at its offset
+/// (as a host file is): one that holds nothing of its own beyond where it
+/// is, its filesystem made again first (an ext4 image's file, a proc or
+/// sysfs file, a host directory, an `O_PATH` handle, the kernel's log).
+pub const KIND_REOPEN: Kind = KIND_HOST_FILE;
+/// A pressure file (`/proc/pressure/*`), with whether a trigger is armed.
+pub const KIND_PRESSURE: Kind = 12;
+/// A block device's descriptor (a loop device, a mapped one), by its node.
+pub const KIND_BLOCK: Kind = 13;
+/// A memfd, by its own number (descriptions of one share it): its name,
+/// bytes and seals.
+pub const KIND_MEMFD: Kind = 14;
+/// A netlink socket, by its own number: its protocol, opener, port,
+/// groups, flags and the datagrams waiting in it.
+pub const KIND_NETLINK: Kind = 15;
+/// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
+/// flags, and the filesystem it holds), and a tmpfs's tree.
+pub const FS_MOUNT: Kind = 100;
+pub const FS_TMPFS: Kind = 101;
+/// sysfs, and devtmpfs with no nodes the host added: made fresh.
+pub const FS_SYSFS: Kind = 102;
+pub const FS_DEVFS: Kind = 103;
+/// An ext4 filesystem, by the block device it reads (read-only: nothing else
+/// of it is kept).
+pub const FS_EXT4: Kind = 104;
+/// A directory of another filesystem as one (a bind mount of a directory,
+/// a chroot's root): the directory, and the filesystem by its number.
+pub const FS_SUBTREE: Kind = 105;
 
 /// Why a snapshot could not be taken or read: what stopped it, as a
 /// person reading the error needs it ("a binder thread with a reply
@@ -540,4 +576,19 @@ mod tests {
         // a number met before it was written
         assert!(found.get_or(5, || Ok(Arc::new(5))).is_err());
     }
+}
+
+/// What a restore offers a handle that names other objects
+/// ([`crate::unix::UnixSocket::unsnap_state`]): the objects already made,
+/// by their number in the snapshot (shared between the handles that name
+/// them), and descriptions in flight made as a descriptor table's are.
+pub trait Restore {
+    /// The object numbered `id`, if made already.
+    fn shared(&self, id: u32) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
+    /// Keep `obj` as the object numbered `id`.
+    fn keep(&mut self, id: u32, obj: std::sync::Arc<dyn std::any::Any + Send + Sync>);
+    /// A description as [`crate::file::snap_desc`] wrote it.
+    fn desc(&mut self, r: &mut R<'_>) -> Result<std::sync::Arc<crate::file::OpenFile>, Refused>;
+    /// The socket names of the kernel being restored.
+    fn socket_names(&self) -> std::sync::Arc<crate::unix::SocketNames>;
 }

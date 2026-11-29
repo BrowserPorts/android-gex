@@ -54,6 +54,8 @@ enum Entry {
 }
 
 struct Loaded {
+    /// The policy as it was written to `load` (for a snapshot).
+    raw: Vec<u8>,
     policy: Policy,
     bools: Vec<bool>,
     /// What each boolean becomes at the next commit: what it is, until
@@ -110,6 +112,77 @@ impl Loaded {
 }
 
 impl Server {
+    /// The server as a snapshot keeps it: the policy as it was loaded, its
+    /// booleans (as they are and as they will be at the next commit), every
+    /// SID given out past the kernel's, in order, by its context's text
+    /// (the numbers processes and files hold are those again), whether it
+    /// enforces, and its counts.
+    pub fn snap(&self, w: &mut crate::snap::W) {
+        w.bool(self.loaded.is_some());
+        if let Some(l) = &self.loaded {
+            w.bytes(&l.raw);
+            for v in [&l.bools, &l.pending] {
+                w.len_of(v.len());
+                for &b in v.iter() {
+                    w.bool(b);
+                }
+            }
+            w.len_of(l.others.len());
+            for e in &l.others {
+                match e {
+                    Entry::Context(c) => {
+                        w.bool(true);
+                        w.str(&l.policy.context_string(c));
+                    }
+                    Entry::Unmapped(t) => {
+                        w.bool(false);
+                        w.str(t);
+                    }
+                }
+            }
+        }
+        w.bool(self.enforcing);
+        w.u32(self.seqno);
+        w.u32(self.changes);
+    }
+
+    /// The server as [`Self::snap`] wrote it, in place of this one.
+    pub fn unsnap(&mut self, r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+        use crate::snap::Refused;
+        let mut fresh = Server::default();
+        if r.bool()? {
+            fresh.load(r.bytes()?).map_err(|_| Refused::new("the snapshot's SELinux policy does not load"))?;
+            let l = fresh.loaded.as_mut().unwrap();
+            for v in [&mut l.bools, &mut l.pending] {
+                let n = r.len_of()?;
+                if n != v.len() {
+                    return Err(Refused::new("the snapshot's SELinux booleans are not its policy's"));
+                }
+                for b in v.iter_mut() {
+                    *b = r.bool()?;
+                }
+            }
+            let n = r.len_of()?;
+            for i in 0..n {
+                let mapped = r.bool()?;
+                let text = r.str()?;
+                let e = match mapped.then(|| l.policy.context_from_str(text)).flatten() {
+                    Some(c) => {
+                        l.by_context.entry(c.clone()).or_insert(INITIAL_SIDS + 1 + i as u32);
+                        Entry::Context(c)
+                    }
+                    None => Entry::Unmapped(text.to_string()),
+                };
+                l.others.push(e);
+            }
+        }
+        fresh.enforcing = r.bool()?;
+        fresh.seqno = r.u32()?;
+        fresh.changes = r.u32()?;
+        *self = fresh;
+        Ok(())
+    }
+
     pub fn policy(&self) -> Option<&Policy> {
         self.loaded.as_ref().map(|l| &l.policy)
     }
@@ -175,7 +248,7 @@ impl Server {
         }
         // Nothing waits for a commit across a load.
         let pending = bools.clone();
-        self.loaded = Some(Loaded { policy, bools, pending, initial, others, by_context });
+        self.loaded = Some(Loaded { raw: bytes.to_vec(), policy, bools, pending, initial, others, by_context });
         self.seqno += 1;
         self.changes += 1;
         Ok(())
@@ -548,6 +621,33 @@ mod tests {
         // the range is the transition's): given while not enforcing.
         let new = s.compute_sid(init, exec, 1, av::TRANSITION, None).unwrap();
         assert_eq!(s.sid_to_context(new, false).as_deref(), Ok("system_u:app_r:app_t:s1:c0,c1"));
+    }
+
+    /// A server comes back from its snapshot: the same policy, every SID
+    /// given out the same context again (text with no words in the policy
+    /// too), the booleans, enforcing, and its counts; and SIDs given out
+    /// after it go on from the same place.
+    #[test]
+    fn a_server_comes_back_from_its_snapshot() {
+        let v33: &[u8] = fixture!("test.33");
+        let mut s = Server::default();
+        s.load(v33).unwrap();
+        let init = s.context_to_sid("system_u:system_r:init_t:s0").unwrap();
+        let odd = s.context_to_sid_force("odd_u:odd_r:odd_t:s0").unwrap();
+        let exec = s.context_to_sid("system_u:object_r:exec_t:s0").unwrap();
+        s.set_enforcing(true);
+        let mut w = crate::snap::W::new();
+        s.snap(&mut w);
+        let bytes = w.into_bytes();
+        let mut back = Server::default();
+        back.unsnap(&mut crate::snap::R::new(&bytes)).unwrap();
+        for sid in [SID_KERNEL, 5, 27, init, odd, exec] {
+            assert_eq!(back.sid_to_context(sid, true), s.sid_to_context(sid, true), "SID {sid}");
+        }
+        assert!(back.enforcing());
+        assert_eq!((back.seqno, back.status()), (s.seqno, s.status()));
+        assert_eq!(back.context_to_sid("system_u:object_r:exec_t:s0"), Ok(exec));
+        assert_eq!(back.context_to_sid("system_u:object_r:tmp_t:s0"), s.context_to_sid("system_u:object_r:tmp_t:s0"));
     }
 
     /// selinuxfs's files before a policy, as Linux 6.8 was seen to have

@@ -74,6 +74,11 @@ impl std::fmt::Debug for Rng {
 }
 
 impl FileHandle for Rng {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     /// `rng_dev_read`: what is asked for, from the generator in use, or
     /// `ENODEV` with none.
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {

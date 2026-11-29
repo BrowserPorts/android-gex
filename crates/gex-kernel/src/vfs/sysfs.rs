@@ -661,6 +661,11 @@ struct File {
 }
 
 impl FileHandle for File {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         let data = self.text.as_bytes();
         let at = (offset as usize).min(data.len());
@@ -694,6 +699,11 @@ impl FileHandle for File {
 }
 
 impl FileSystem for SysFs {
+    /// Nothing of its own: what it shows is the kernel's.
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::FS_SYSFS)
+    }
+
     fn fs_type(&self) -> &'static str {
         "sysfs"
     }

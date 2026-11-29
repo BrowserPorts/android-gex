@@ -560,6 +560,55 @@ impl FileNode {
         *lazy = Some(Lazy { url: url.to_string(), size, chunks, held: have, ahead: 0, reads: 0 });
     }
 
+    /// Its inode number, times and bytes, as a snapshot keeps them.
+    fn snap_node(&self, w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
+        w.u64(self.ino);
+        w.i64(self.mtime.load(Ordering::Acquire));
+        let t = self.times();
+        w.u32(t.mtime_ns);
+        w.i64(t.atime);
+        w.u32(t.atime_ns);
+        w.i64(t.ctime);
+        w.u32(t.ctime_ns);
+        let bytes = self.snap_bytes().map_err(|e| crate::snap::Refused::new(format!("{e:?}")))?;
+        w.bytes(&bytes);
+        Ok(())
+    }
+
+    /// A file node as [`Self::snap_node`] wrote it.
+    fn unsnap_node(r: &mut crate::snap::R<'_>) -> Result<Arc<FileNode>, crate::snap::Refused> {
+        let ino = r.u64()?;
+        let mtime = r.i64()?;
+        let times = super::Times { mtime_ns: r.u32()?, atime: r.i64()?, atime_ns: r.u32()?, ctime: r.i64()?, ctime_ns: r.u32()? };
+        let f = Arc::new(FileNode::new(r.bytes()?.to_vec(), ino, false));
+        f.mtime.store(mtime, Ordering::Release);
+        *f.times.lock().unwrap() = times;
+        Ok(f)
+    }
+
+    /// All of its bytes, as a read of the whole file gives them (for a
+    /// snapshot), whatever holds them.
+    fn snap_bytes(&self) -> Result<Vec<u8>, Errno> {
+        self.ready()?;
+        let size = self.size() as usize;
+        let mut all = vec![0u8; size];
+        if let Some(l) = self.lazy.lock().unwrap().as_mut() {
+            l.read(0, &mut all)?;
+            return Ok(all);
+        }
+        if let Some(p) = self.pg.lock().unwrap().as_mut() {
+            p.read(0, &mut all)?;
+            return Ok(all);
+        }
+        let data = self.data.lock().unwrap();
+        if let Some(c) = self.cow.lock().unwrap().as_ref() {
+            let n = c.read(0, &mut all) as usize;
+            all.truncate(n);
+            return Ok(all);
+        }
+        Ok(data.clone())
+    }
+
     /// Make a lazy file an ordinary one (all of it fetched), before a write
     /// or a truncation changes it.
     fn materialize(&self) -> Result<(), Errno> {
@@ -1295,6 +1344,182 @@ impl TmpFs {
         Ok(())
     }
 
+    /// The whole tree as a snapshot keeps it: its options, every node by
+    /// path (a file by its number in `ids`, so its hard links name one file
+    /// again, with its bytes and times written once), and its inode
+    /// numbers, modes, times, link counts, moves, extended attributes (its
+    /// SELinux labels among them) and owners.
+    pub fn snap_tree(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+        use crate::snap::Refused;
+        // Its own number, for the descriptors open on its files.
+        let (tid, _) = ids.of(&self.inner);
+        w.u32(tid);
+        let inner = self.inner.read().unwrap();
+        w.bool(inner.options.is_some());
+        if let Some(o) = &inner.options {
+            w.u32(o.mode);
+            w.u32(o.uid);
+            w.u32(o.gid);
+            for v in [o.size_kb, o.nr_inodes] {
+                w.bool(v.is_some());
+                w.u64(v.unwrap_or(0));
+            }
+        }
+        w.u64(inner.next_ino);
+        w.len_of(inner.nodes.len());
+        for (path, node) in &inner.nodes {
+            w.str(path);
+            match node {
+                Node::File(f) => {
+                    w.u8(0);
+                    let (id, first) = ids.of(f);
+                    w.u32(id);
+                    w.bool(first);
+                    if first {
+                        f.snap_node(w).map_err(|e| Refused::new(format!("tmpfs file {path:?}: {}", e.0)))?;
+                    }
+                }
+                Node::Dir => w.u8(1),
+                Node::Symlink(to) => {
+                    w.u8(2);
+                    w.str(to);
+                }
+                Node::Socket => w.u8(3),
+                Node::Device { rdev, block } => {
+                    w.u8(4);
+                    w.u64(*rdev);
+                    w.bool(*block);
+                }
+            }
+        }
+        w.len_of(inner.inos.len());
+        for (p, i) in &inner.inos {
+            w.str(p);
+            w.u64(*i);
+        }
+        w.len_of(inner.modes.len());
+        for (p, m) in &inner.modes {
+            w.str(p);
+            w.u32(*m);
+        }
+        w.len_of(inner.mtimes.len());
+        for (p, t) in &inner.mtimes {
+            w.str(p);
+            w.i64(*t);
+        }
+        w.len_of(inner.inferred.len());
+        for p in &inner.inferred {
+            w.str(p);
+        }
+        w.len_of(inner.links.len());
+        for (i, n) in &inner.links {
+            w.u64(*i);
+            w.u32(*n);
+        }
+        w.len_of(inner.moves.len());
+        for (i, n) in &inner.moves {
+            w.u64(*i);
+            w.u64(*n);
+        }
+        w.len_of(inner.xattrs.len());
+        for (i, attrs) in &inner.xattrs {
+            w.u64(*i);
+            w.len_of(attrs.len());
+            for (name, v) in attrs {
+                w.str(name);
+                w.bytes(v);
+            }
+        }
+        w.len_of(inner.owners.len());
+        for (i, (u, g)) in &inner.owners {
+            w.u64(*i);
+            w.u32(*u);
+            w.u32(*g);
+        }
+        Ok(())
+    }
+
+    /// A tree as [`Self::snap_tree`] wrote it, its files shared through `cx` with
+    /// the descriptors open on them.
+    pub fn unsnap_tree(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<TmpFs, crate::snap::Refused> {
+        use crate::snap::Refused;
+        let tid = r.u32()?;
+        let mut inner = Inner::default();
+        if r.bool()? {
+            let (mode, uid, gid) = (r.u32()?, r.u32()?, r.u32()?);
+            let mut opt = || -> Result<Option<u64>, Refused> {
+                let some = r.bool()?;
+                let v = r.u64()?;
+                Ok(some.then_some(v))
+            };
+            let (size_kb, nr_inodes) = (opt()?, opt()?);
+            inner.options = Some(Options { mode, uid, gid, size_kb, nr_inodes });
+        }
+        inner.next_ino = r.u64()?;
+        let n = r.len_of()?;
+        for _ in 0..n {
+            let path = r.str()?.to_string();
+            let node = match r.u8()? {
+                0 => {
+                    let id = r.u32()?;
+                    let f = if r.bool()? {
+                        let f = FileNode::unsnap_node(r)?;
+                        cx.keep(id, Arc::clone(&f) as Arc<dyn std::any::Any + Send + Sync>);
+                        f
+                    } else {
+                        cx.shared(id).and_then(|o| o.downcast::<FileNode>().ok()).ok_or_else(|| Refused::new(format!("tmpfs file {id} before it was written")))?
+                    };
+                    Node::File(f)
+                }
+                1 => Node::Dir,
+                2 => Node::Symlink(r.str()?.to_string()),
+                3 => Node::Socket,
+                4 => Node::Device { rdev: r.u64()?, block: r.bool()? },
+                other => return Err(Refused::new(format!("a tmpfs node of kind {other}"))),
+            };
+            inner.nodes.insert(path, node);
+        }
+        for _ in 0..r.len_of()? {
+            let p = r.str()?.to_string();
+            inner.inos.insert(p, r.u64()?);
+        }
+        for _ in 0..r.len_of()? {
+            let p = r.str()?.to_string();
+            inner.modes.insert(p, r.u32()?);
+        }
+        for _ in 0..r.len_of()? {
+            let p = r.str()?.to_string();
+            inner.mtimes.insert(p, r.i64()?);
+        }
+        for _ in 0..r.len_of()? {
+            inner.inferred.insert(r.str()?.to_string());
+        }
+        for _ in 0..r.len_of()? {
+            let i = r.u64()?;
+            inner.links.insert(i, r.u32()?);
+        }
+        for _ in 0..r.len_of()? {
+            let i = r.u64()?;
+            inner.moves.insert(i, r.u64()?);
+        }
+        for _ in 0..r.len_of()? {
+            let i = r.u64()?;
+            let mut attrs = BTreeMap::new();
+            for _ in 0..r.len_of()? {
+                let name = r.str()?.to_string();
+                attrs.insert(name, r.bytes()?.to_vec());
+            }
+            inner.xattrs.insert(i, attrs);
+        }
+        for _ in 0..r.len_of()? {
+            let i = r.u64()?;
+            inner.owners.insert(i, (r.u32()?, r.u32()?));
+        }
+        let shared = Arc::new(Shared { m: RwLock::new(inner), gate: Default::default(), store: Default::default(), pending: Default::default() });
+        cx.keep(tid, Arc::clone(&shared) as Arc<dyn std::any::Any + Send + Sync>);
+        Ok(TmpFs { inner: shared })
+    }
+
     pub fn new() -> TmpFs {
         let mut inner = Inner {
             next_ino: 2,
@@ -1852,7 +2077,58 @@ impl TmpHandle {
     }
 }
 
+/// A descriptor's tmpfs file as [`TmpHandle`]'s snapshot wrote it: its tree
+/// and file the ones made already through `cx`.
+pub fn unsnap_handle(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    use crate::snap::Refused;
+    let tid = r.u32()?;
+    let inner = cx.shared(tid).and_then(|o| o.downcast::<Shared>().ok()).ok_or_else(|| Refused::new(format!("tmpfs {tid} before it was mounted")))?;
+    let path = r.str()?.to_string();
+    let for_write = r.bool()?;
+    let has_dir = r.bool()?;
+    let dir = r.u64()?;
+    let file = if r.bool()? {
+        let id = r.u32()?;
+        Some(if r.bool()? {
+            let f = FileNode::unsnap_node(r)?;
+            cx.keep(id, Arc::clone(&f) as Arc<dyn std::any::Any + Send + Sync>);
+            f
+        } else {
+            cx.shared(id).and_then(|o| o.downcast::<FileNode>().ok()).ok_or_else(|| Refused::new(format!("tmpfs file {id} before it was written")))?
+        })
+    } else {
+        None
+    };
+    Ok(Arc::new(TmpHandle { inner, path, file, dir: has_dir.then_some(dir), for_write }))
+}
+
 impl FileHandle for TmpHandle {
+    /// Its tree by number (written with its mount, before any descriptor),
+    /// its name, its file by number (written whole here when no name has
+    /// it any more) or its directory's inode, and whether it was opened to
+    /// write.
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let (tid, first) = ids.of(&self.inner);
+        if first {
+            return Err(crate::snap::Refused::new(format!("a tmpfs file ({}) whose filesystem is not mounted", self.path)));
+        }
+        w.u32(tid);
+        w.str(&self.path);
+        w.bool(self.for_write);
+        w.bool(self.dir.is_some());
+        w.u64(self.dir.unwrap_or(0));
+        w.bool(self.file.is_some());
+        if let Some(f) = &self.file {
+            let (id, first) = ids.of(f);
+            w.u32(id);
+            w.bool(first);
+            if first {
+                f.snap_node(w)?;
+            }
+        }
+        Ok(crate::snap::KIND_TMPFILE)
+    }
+
     fn chown(&self, uid: Option<u32>, gid: Option<u32>) -> Option<Result<(), Errno>> {
         let whose = super::Maker::current().unwrap_or((0, 0));
         let mut inner = self.inner.lock().unwrap();
@@ -2433,6 +2709,12 @@ impl TmpFs {
 }
 
 impl FileSystem for TmpFs {
+    /// The tree ([`TmpFs::snap_tree`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        self.snap_tree(w, ids)?;
+        Ok(crate::snap::FS_TMPFS)
+    }
+
     /// The tree's number, whoever holds it.
     fn dev(&self) -> u64 {
         super::anon_dev(super::DevKey::Instance(fs_key(&self.inner)))
@@ -3271,6 +3553,56 @@ mod tests {
         assert_eq!(fs.metadata("d/f").unwrap().nlink, 1);
         fs.rmdir("d/a-b/y").unwrap();
         assert_eq!(fs.metadata("d/a-b").unwrap().nlink, 2);
+    }
+
+    /// A tree comes back from its snapshot as it was: a file's bytes and
+    /// mode, a hard link still one file with it, a symlink, a device node,
+    /// a socket's name, an extended attribute, the mount's options.
+    #[test]
+    fn a_tree_comes_back_from_its_snapshot() {
+        struct Keep(std::collections::HashMap<u32, Arc<dyn std::any::Any + Send + Sync>>);
+        impl crate::snap::Restore for Keep {
+            fn shared(&self, id: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+                self.0.get(&id).cloned()
+            }
+            fn keep(&mut self, id: u32, obj: Arc<dyn std::any::Any + Send + Sync>) {
+                self.0.insert(id, obj);
+            }
+            fn desc(&mut self, _r: &mut crate::snap::R<'_>) -> Result<Arc<crate::file::OpenFile>, crate::snap::Refused> {
+                Err(crate::snap::Refused::new("no descriptions here"))
+            }
+            fn socket_names(&self) -> Arc<crate::unix::SocketNames> {
+                Arc::new(crate::unix::SocketNames::new())
+            }
+        }
+        let fs = TmpFs::mounted("mode=0751,uid=1000,gid=1000").unwrap();
+        fs.add_dir("dev");
+        fs.add_file("dev/props", b"ro.x=1".to_vec());
+        fs.chmod("dev/props", 0o444).unwrap();
+        fs.link("dev/props", "dev/props2").unwrap();
+        fs.symlink("props", "dev/link").unwrap();
+        fs.mknod("dev/null", 0o20666, crate::vfs::devices::makedev(1, 3)).unwrap();
+        fs.xattr("dev/props", crate::vfs::XattrOp::Set { name: "security.selinux", value: b"u:object_r:properties_device:s0", flags: 0 }).unwrap();
+        let mut w = crate::snap::W::new();
+        fs.snap_tree(&mut w, &mut crate::snap::Ids::new()).unwrap();
+        let bytes = w.into_bytes();
+        let back = TmpFs::unsnap_tree(&mut crate::snap::R::new(&bytes), &mut Keep(Default::default())).unwrap();
+        let f = back.open("dev/props", oflags::O_RDONLY, 0).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 6);
+        assert_eq!(&buf[..6], b"ro.x=1");
+        assert_eq!(back.metadata("dev/props").unwrap().mode & 0o7777, 0o444);
+        assert_eq!(back.metadata("dev/props").unwrap().nlink, 2);
+        assert_eq!(back.metadata("dev/props").unwrap().ino, back.metadata("dev/props2").unwrap().ino);
+        back.open("dev/props2", oflags::O_RDWR, 0).unwrap().write_at(0, b"RO").unwrap();
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 6);
+        assert_eq!(&buf[..2], b"RO", "the hard link is not one file with it");
+        assert_eq!(back.read_link("dev/link").unwrap(), "props");
+        assert_eq!(back.metadata("dev/null").unwrap().rdev, crate::vfs::devices::makedev(1, 3));
+        let mut label = [0u8; 64];
+        let n = back.xattr("dev/props", crate::vfs::XattrOp::Get { name: "security.selinux", buf: &mut label }).unwrap();
+        assert_eq!(&label[..n], b"u:object_r:properties_device:s0");
+        assert_eq!(back.metadata("").unwrap().mode & 0o7777, 0o751);
     }
 
     #[test]

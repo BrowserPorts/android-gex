@@ -390,6 +390,216 @@ pub struct Cred {
 }
 
 impl UnixSocket {
+    /// Its state as a snapshot keeps it: its flags, credentials and
+    /// addresses, and its role. A connection's two directions are written
+    /// by their numbers in `ids` (once, where first met: the far end names
+    /// the same two), each with its bytes and the descriptions in flight in
+    /// it; a listener's sockets not yet accepted are written whole. Refused:
+    /// descriptors between a `sendmsg` and its write, and connections the
+    /// host serves.
+    pub fn snap_state(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+        use crate::snap::Refused;
+        if !self.pending_send.lock().unwrap().is_empty() || !self.pending_recv.lock().unwrap().is_empty() {
+            return Err(Refused::new("a unix socket with descriptors between a sendmsg and its write"));
+        }
+        w.bool(self.stream);
+        w.bool(self.nonblocking.load(Ordering::Relaxed));
+        w.bool(self.passcred.load(Ordering::Relaxed));
+        w.bool(self.seqpacket.load(Ordering::Relaxed));
+        w.bool(self.gone.load(Ordering::Relaxed));
+        for c in [*self.cred.lock().unwrap(), *self.peer_cred.lock().unwrap()] {
+            w.bool(c.is_some());
+            if let Some(c) = c {
+                w.i32(c.pid);
+                w.u32(c.uid);
+                w.u32(c.gid);
+                w.u32(c.sid);
+            }
+        }
+        for a in [*self.addr.lock().unwrap(), *self.peer_addr.lock().unwrap()] {
+            w.bool(a.is_some());
+            if let Some((ip, port)) = a {
+                w.u32(ip);
+                w.u16(port);
+            }
+        }
+        let opt_str = |w: &mut crate::snap::W, v: &Option<String>| {
+            w.bool(v.is_some());
+            if let Some(v) = v {
+                w.str(v);
+            }
+        };
+        match &*self.role.lock().unwrap() {
+            Role::Fresh => w.u8(0),
+            Role::Bound(path) => {
+                w.u8(1);
+                w.str(path);
+            }
+            Role::Listening { path, backlog } => {
+                w.u8(2);
+                w.str(path);
+                let b = backlog.lock().unwrap();
+                w.len_of(b.len());
+                for s in b.iter() {
+                    s.snap_state(w, ids)?;
+                }
+            }
+            Role::Connected { rx, tx, peer, local } => {
+                w.u8(3);
+                for p in [rx, tx] {
+                    let (id, first) = ids.of(p);
+                    w.u32(id);
+                    w.bool(first);
+                    if first {
+                        p.snap(w, ids)?;
+                    }
+                }
+                opt_str(w, peer);
+                opt_str(w, local);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl UnixSocket {
+    /// A socket as [`Self::snap_state`] wrote it, made again: a connection's
+    /// directions shared with its far end through `cx`, a listener's and a
+    /// bound socket's name in the kernel's names again, its sockets not yet
+    /// accepted made whole.
+    pub fn unsnap_state(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<UnixSocket>, crate::snap::Refused> {
+        let stream = r.bool()?;
+        let s = UnixSocket::new(stream);
+        s.nonblocking.store(r.bool()?, Ordering::Relaxed);
+        s.passcred.store(r.bool()?, Ordering::Relaxed);
+        s.seqpacket.store(r.bool()?, Ordering::Relaxed);
+        s.gone.store(r.bool()?, Ordering::Relaxed);
+        let mut creds = [None, None];
+        for c in &mut creds {
+            if r.bool()? {
+                *c = Some(Cred { pid: r.i32()?, uid: r.u32()?, gid: r.u32()?, sid: r.u32()? });
+            }
+        }
+        *s.cred.lock().unwrap() = creds[0];
+        *s.peer_cred.lock().unwrap() = creds[1];
+        let mut addrs = [None, None];
+        for a in &mut addrs {
+            if r.bool()? {
+                *a = Some((r.u32()?, r.u16()?));
+            }
+        }
+        *s.addr.lock().unwrap() = addrs[0];
+        *s.peer_addr.lock().unwrap() = addrs[1];
+        let opt_str = |r: &mut crate::snap::R<'_>| -> Result<Option<String>, crate::snap::Refused> { Ok(if r.bool()? { Some(r.str()?.to_string()) } else { None }) };
+        let role = match r.u8()? {
+            0 => Role::Fresh,
+            1 => Role::Bound(r.str()?.to_string()),
+            2 => {
+                let path = r.str()?.to_string();
+                let n = r.len_of()?;
+                let mut backlog = VecDeque::with_capacity(n);
+                for _ in 0..n {
+                    backlog.push_back(UnixSocket::unsnap_state(r, cx)?);
+                }
+                Role::Listening { path, backlog: Mutex::new(backlog) }
+            }
+            3 => {
+                let mut dirs = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let id = r.u32()?;
+                    let p = if r.bool()? {
+                        let p = Arc::new(Pipe::unsnap(r, cx)?);
+                        cx.keep(id, Arc::clone(&p) as Arc<dyn std::any::Any + Send + Sync>);
+                        p
+                    } else {
+                        cx.shared(id)
+                            .and_then(|o| o.downcast::<Pipe>().ok())
+                            .ok_or_else(|| crate::snap::Refused::new(format!("a unix connection's direction {id} before it was written")))?
+                    };
+                    dirs.push(p);
+                }
+                let tx = dirs.pop().unwrap();
+                let rx = dirs.pop().unwrap();
+                Role::Connected { rx, tx, peer: opt_str(r)?, local: opt_str(r)? }
+            }
+            other => return Err(crate::snap::Refused::new(format!("a unix socket's role {other}"))),
+        };
+        let name = match &role {
+            Role::Bound(p) | Role::Listening { path: p, .. } => Some(p.clone()),
+            _ => None,
+        };
+        *s.role.lock().unwrap() = role;
+        let s = Arc::new(s);
+        if let Some(path) = name {
+            cx.socket_names().bind(&path, Arc::clone(&s)).map_err(|e| crate::snap::Refused::new(format!("a unix socket's name {path:?}: {e:?}")))?;
+        }
+        Ok(s)
+    }
+}
+
+impl Pipe {
+    /// A direction as [`Pipe::snap`] wrote it.
+    fn unsnap(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Pipe, crate::snap::Refused> {
+        let p = Pipe::default();
+        p.records.store(r.bool()?, Ordering::Relaxed);
+        let mut st = Stream::default();
+        let n = r.len_of()?;
+        st.bytes.reserve(n);
+        for _ in 0..n {
+            st.bytes.push_back(r.u8()?);
+        }
+        let n = r.len_of()?;
+        for _ in 0..n {
+            let (start, end) = (r.u64()?, r.u64()?);
+            st.fds.push_back((start, end, cx.desc(r)?));
+        }
+        st.written = r.u64()?;
+        st.read = r.u64()?;
+        st.closed = r.bool()?;
+        let n = r.len_of()?;
+        for _ in 0..n {
+            st.bounds.push_back(r.u64()?);
+        }
+        *p.state.lock().unwrap() = st;
+        Ok(p)
+    }
+}
+
+impl Pipe {
+    /// One direction of a connection as a snapshot keeps it: its bytes, the
+    /// descriptions in flight with the byte offsets they came with, its
+    /// counts and records. Refused when the host reads it.
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+        if self.host_reads.load(Ordering::Relaxed) {
+            return Err(crate::snap::Refused::new("a unix socket connection the host serves"));
+        }
+        w.bool(self.records.load(Ordering::Relaxed));
+        let s = self.state.lock().unwrap();
+        let (a, b) = s.bytes.as_slices();
+        w.len_of(a.len() + b.len());
+        for part in [a, b] {
+            for &c in part {
+                w.u8(c);
+            }
+        }
+        w.len_of(s.fds.len());
+        for (start, end, f) in &s.fds {
+            w.u64(*start);
+            w.u64(*end);
+            crate::file::snap_desc(f, w, ids)?;
+        }
+        w.u64(s.written);
+        w.u64(s.read);
+        w.bool(s.closed);
+        w.len_of(s.bounds.len());
+        for &e in &s.bounds {
+            w.u64(e);
+        }
+        Ok(())
+    }
+}
+
+impl UnixSocket {
     pub fn new(stream: bool) -> UnixSocket {
         UnixSocket {
             role: Mutex::new(Role::Fresh),
@@ -803,6 +1013,12 @@ impl Drop for UnixSocket {
 }
 
 impl FileHandle for UnixSocket {
+    /// The socket as a snapshot keeps it ([`UnixSocket::snap_state`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        self.snap_state(w, ids)?;
+        Ok(crate::snap::KIND_UNIX)
+    }
+
     /// A socket is in the sockets' filesystem.
     fn fs_dev(&self) -> u64 {
         crate::vfs::anon_dev(crate::vfs::DevKey::Kind("sockfs"))
@@ -1111,6 +1327,90 @@ pub struct UnixDgram {
 }
 
 impl UnixDgram {
+    /// A datagram socket as a snapshot names it: its number in `ids` (the
+    /// socket, not a description of it: a peer names the same socket), and
+    /// where first met, its state: its name, flags, the messages waiting in
+    /// it with who sent them, and its peer, named the same way.
+    pub fn snap_ref(me: &Arc<UnixDgram>, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
+        let (id, first) = ids.of(me);
+        w.u32(id);
+        w.bool(first);
+        if !first {
+            return Ok(());
+        }
+        let opt_str = |w: &mut crate::snap::W, v: &Option<String>| {
+            w.bool(v.is_some());
+            if let Some(v) = v {
+                w.str(v);
+            }
+        };
+        opt_str(w, &me.name.lock().unwrap().clone());
+        w.bool(me.nonblocking.load(Ordering::Relaxed));
+        w.bool(me.passcred.load(Ordering::Relaxed));
+        let inbox: Vec<_> = me.inbox.lock().unwrap().iter().cloned().collect();
+        w.len_of(inbox.len());
+        for (bytes, from, cred) in &inbox {
+            w.bytes(bytes);
+            opt_str(w, from);
+            w.bool(cred.is_some());
+            if let Some(c) = cred {
+                w.i32(c.pid);
+                w.u32(c.uid);
+                w.u32(c.gid);
+                w.u32(c.sid);
+            }
+        }
+        let peer = me.peer.lock().unwrap().clone();
+        match peer.and_then(|(p, name)| p.upgrade().map(|p| (p, name))) {
+            Some((p, name)) => {
+                w.bool(true);
+                opt_str(w, &name);
+                UnixDgram::snap_ref(&p, w, ids)?;
+            }
+            None => w.bool(false),
+        }
+        Ok(())
+    }
+
+    /// A datagram socket as [`Self::snap_ref`] named it: made the first
+    /// time, its name in the kernel's names again, and shared after.
+    pub fn unsnap_ref(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<UnixDgram>, crate::snap::Refused> {
+        use crate::snap::Refused;
+        let id = r.u32()?;
+        if !r.bool()? {
+            return cx
+                .shared(id)
+                .and_then(|o| o.downcast::<UnixDgram>().ok())
+                .ok_or_else(|| Refused::new(format!("unix datagram socket {id} before it was written")));
+        }
+        let opt_str = |r: &mut crate::snap::R<'_>| -> Result<Option<String>, Refused> { Ok(if r.bool()? { Some(r.str()?.to_string()) } else { None }) };
+        let s = UnixDgram::new(&cx.socket_names());
+        cx.keep(id, Arc::clone(&s) as Arc<dyn std::any::Any + Send + Sync>);
+        let name = opt_str(r)?;
+        s.nonblocking.store(r.bool()?, Ordering::Relaxed);
+        s.passcred.store(r.bool()?, Ordering::Relaxed);
+        let n = r.len_of()?;
+        let mut inbox = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            let bytes = r.bytes()?.to_vec();
+            let from = opt_str(r)?;
+            let cred = if r.bool()? { Some(Cred { pid: r.i32()?, uid: r.u32()?, gid: r.u32()?, sid: r.u32()? }) } else { None };
+            inbox.push_back((bytes, from, cred));
+        }
+        *s.inbox.lock().unwrap() = inbox;
+        if let Some(path) = name {
+            s.bind(&path).map_err(|e| Refused::new(format!("a unix datagram socket's name {path:?}: {e:?}")))?;
+        }
+        if r.bool()? {
+            let peer_name = opt_str(r)?;
+            let p = UnixDgram::unsnap_ref(r, cx)?;
+            *s.peer.lock().unwrap() = Some((Arc::downgrade(&p), peer_name));
+        }
+        Ok(s)
+    }
+}
+
+impl UnixDgram {
     pub fn new(names: &Arc<SocketNames>) -> Arc<UnixDgram> {
         Arc::new_cyclic(|me| UnixDgram {
             me: me.clone(),
@@ -1243,6 +1543,13 @@ impl Drop for UnixDgram {
 }
 
 impl FileHandle for UnixDgram {
+    /// The socket as a snapshot keeps it ([`UnixDgram::snap_ref`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let me = self.me.upgrade().ok_or_else(|| crate::snap::Refused::new("a unix datagram socket going away"))?;
+        UnixDgram::snap_ref(&me, w, ids)?;
+        Ok(crate::snap::KIND_UNIX_DGRAM)
+    }
+
     /// A socket is in the sockets' filesystem.
     fn fs_dev(&self) -> u64 {
         crate::vfs::anon_dev(crate::vfs::DevKey::Kind("sockfs"))
@@ -1351,6 +1658,107 @@ mod tests {
         assert!(!a.poll_hup() && !b.poll_hup(), "one half shut is not a hang-up");
         b.shutdown();
         assert!(a.poll_hup() && b.poll_hup());
+    }
+
+    /// A restore's side of a snapshot, as a test makes one: objects by
+    /// number, and descriptions of the two socket kinds.
+    struct TestRestore {
+        shared: std::collections::HashMap<u32, Arc<dyn std::any::Any + Send + Sync>>,
+        descs: std::collections::HashMap<u32, Arc<OpenFile>>,
+        names: Arc<SocketNames>,
+    }
+
+    impl crate::snap::Restore for TestRestore {
+        fn shared(&self, id: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            self.shared.get(&id).cloned()
+        }
+        fn keep(&mut self, id: u32, obj: Arc<dyn std::any::Any + Send + Sync>) {
+            self.shared.insert(id, obj);
+        }
+        fn desc(&mut self, r: &mut crate::snap::R<'_>) -> Result<Arc<OpenFile>, crate::snap::Refused> {
+            let id = r.u32()?;
+            if let Some(f) = self.descs.get(&id) {
+                return Ok(Arc::clone(f));
+            }
+            let path = r.str()?.to_string();
+            let (flags, _offset, readable, writable) = (r.u64()?, r.u64()?, r.bool()?, r.bool()?);
+            let kind = r.u16()?;
+            let mut ir = crate::snap::R::new(r.bytes()?);
+            let h: Arc<dyn FileHandle> = match kind {
+                crate::snap::KIND_UNIX => UnixSocket::unsnap_state(&mut ir, self)?,
+                crate::snap::KIND_UNIX_DGRAM => UnixDgram::unsnap_ref(&mut ir, self)?,
+                other => return Err(crate::snap::Refused::new(format!("kind {other}"))),
+            };
+            let f = OpenFile::new(h, path, flags, readable, writable);
+            self.descs.insert(id, Arc::clone(&f));
+            Ok(f)
+        }
+        fn socket_names(&self) -> Arc<SocketNames> {
+            Arc::clone(&self.names)
+        }
+    }
+
+    fn test_restore() -> TestRestore {
+        TestRestore { shared: Default::default(), descs: Default::default(), names: Arc::new(SocketNames::new()) }
+    }
+
+    /// A connected pair comes back from its snapshot as one connection
+    /// again: what was in flight each way, a socket passed in flight with
+    /// what was waiting in it, and the two ends sharing their directions.
+    #[test]
+    fn a_connection_comes_back_from_its_snapshot() {
+        let (a, b) = UnixSocket::pair();
+        let (c, d) = UnixSocket::pair();
+        d.send(b"inner").unwrap();
+        a.send(b"hello").unwrap();
+        a.send_with(b"X", vec![open_file(Arc::clone(&c) as Arc<dyn FileHandle>)]).unwrap();
+        drop(c);
+        let mut ids = crate::snap::Ids::new();
+        let (mut wa, mut wb) = (crate::snap::W::new(), crate::snap::W::new());
+        a.snap_state(&mut wa, &mut ids).unwrap();
+        b.snap_state(&mut wb, &mut ids).unwrap();
+        let (ba, bb) = (wa.into_bytes(), wb.into_bytes());
+        let mut cx = test_restore();
+        let a2 = UnixSocket::unsnap_state(&mut crate::snap::R::new(&ba), &mut cx).unwrap();
+        let b2 = UnixSocket::unsnap_state(&mut crate::snap::R::new(&bb), &mut cx).unwrap();
+        let mut buf = [0u8; 8];
+        // (Five bytes only: a read takes the next write's byte too, and
+        // with no room for its descriptor, closes it.)
+        assert_eq!(b2.recv(&mut buf[..5], 0, false).unwrap(), 5);
+        assert_eq!(&buf[..5], b"hello");
+        let (n, got) = b2.recv_with(&mut buf, 1, false).unwrap();
+        assert_eq!((n, got.len()), (1, 1));
+        let c2 = Arc::clone(&got[0].handle).as_unix_socket().expect("the passed socket");
+        assert_eq!(c2.recv(&mut buf, 0, false).unwrap(), 5);
+        assert_eq!(&buf[..5], b"inner");
+        b2.send(b"back").unwrap();
+        assert_eq!(a2.recv(&mut buf, 0, false).unwrap(), 4);
+        assert_eq!(&buf[..4], b"back");
+    }
+
+    /// A datagram pair comes back with what waited in it, its name, and
+    /// each end's peer the other end again.
+    #[test]
+    fn a_datagram_pair_comes_back_from_its_snapshot() {
+        let names = Arc::new(SocketNames::new());
+        let (a, b) = UnixDgram::pair(&names);
+        a.bind("\0snapdg").unwrap();
+        a.send_to(b"one", None, None).unwrap();
+        let mut ids = crate::snap::Ids::new();
+        let (mut wa, mut wb) = (crate::snap::W::new(), crate::snap::W::new());
+        UnixDgram::snap_ref(&a, &mut wa, &mut ids).unwrap();
+        UnixDgram::snap_ref(&b, &mut wb, &mut ids).unwrap();
+        let (ba, bb) = (wa.into_bytes(), wb.into_bytes());
+        let mut cx = test_restore();
+        let a2 = UnixDgram::unsnap_ref(&mut crate::snap::R::new(&ba), &mut cx).unwrap();
+        let b2 = UnixDgram::unsnap_ref(&mut crate::snap::R::new(&bb), &mut cx).unwrap();
+        assert!(cx.names.dgram.lock().unwrap().contains_key("\0snapdg"), "its name is not bound again");
+        let mut buf = [0u8; 8];
+        assert_eq!(b2.recv_from(&mut buf, false).unwrap().0, 3);
+        assert_eq!(&buf[..3], b"one");
+        b2.send_to(b"two", None, None).unwrap();
+        assert_eq!(a2.recv_from(&mut buf, false).unwrap().0, 3);
+        assert_eq!(&buf[..3], b"two");
     }
 
     #[test]
@@ -1612,6 +2020,20 @@ pub mod seal {
 }
 
 impl MemFd {
+    /// A memfd as its snapshot named it: made the first time, shared after.
+    pub fn unsnap_ref(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<Arc<MemFd>, crate::snap::Refused> {
+        let id = r.u32()?;
+        if !r.bool()? {
+            return cx.shared(id).and_then(|o| o.downcast::<MemFd>().ok()).ok_or_else(|| crate::snap::Refused::new(format!("memfd {id} before it was written")));
+        }
+        let m = MemFd::new(r.str()?);
+        *m.data.lock().unwrap() = r.bytes()?.to_vec();
+        *m.seals.lock().unwrap() = r.u32()?;
+        let m = Arc::new(m);
+        cx.keep(id, Arc::clone(&m) as Arc<dyn std::any::Any + Send + Sync>);
+        Ok(m)
+    }
+
     pub fn new(name: &str) -> MemFd {
         MemFd {
             name: name.to_string(),
@@ -1734,6 +2156,24 @@ fn grow_to(data: &mut Vec<u8>, len: usize) -> Result<(), Errno> {
 }
 
 impl FileHandle for MemFd {
+    /// The memfd by its own number in `ids`, and where first met its name,
+    /// bytes and seals ([`MemFd::unsnap_ref`]). Refused: one whose bytes
+    /// are another's file (the host's, or another process's buffer).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        if self.backing.get().is_some() {
+            return Err(crate::snap::Refused::new(format!("a memfd ({}) whose bytes are another file's", self.name)));
+        }
+        let (id, first) = ids.of_addr(self as *const MemFd as usize);
+        w.u32(id);
+        w.bool(first);
+        if first {
+            w.str(&self.name);
+            w.bytes(&self.data.lock().unwrap());
+            w.u32(*self.seals.lock().unwrap());
+        }
+        Ok(crate::snap::KIND_MEMFD)
+    }
+
     /// A memfd is a file of the kernel's own tmpfs, the one shared
     /// memory is in.
     fn fs_dev(&self) -> u64 {
