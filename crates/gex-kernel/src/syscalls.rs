@@ -7319,8 +7319,25 @@ fn netlink_setsockopt(io: &FdIo<'_>, m: &GuestMem<'_>, sock: &crate::netlink::So
     if level != SOL_SOCKET {
         return Err(Errno::ENOPROTOOPT);
     }
-    if !matches!(name, SO_SNDBUF | SO_RCVBUF | SO_PASSCRED | SO_SNDBUFFORCE | SO_RCVBUFFORCE) {
+    const SO_RCVTIMEO: u64 = 20;
+    const SO_SNDTIMEO: u64 = 21;
+    const SO_TIMESTAMP: u64 = 29;
+    const SO_RCVTIMEO_NEW: u64 = 66;
+    const SO_SNDTIMEO_NEW: u64 = 67;
+    if matches!(name, SO_RCVTIMEO | SO_SNDTIMEO | SO_TIMESTAMP | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW) {
+        let min_len = match name {
+            SO_TIMESTAMP => 4,
+            SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => 16,
+            _ if io.compat => 8,
+            _ => 16,
+        };
+        if len < min_len {
+            return Err(Errno::EINVAL);
+        }
         return Ok(0);
+    }
+    if !matches!(name, SO_SNDBUF | SO_RCVBUF | SO_PASSCRED | SO_SNDBUFFORCE | SO_RCVBUFFORCE) {
+        return Err(Errno::ENOPROTOOPT);
     }
     if len < 4 {
         return Err(Errno::EINVAL);
@@ -7426,12 +7443,16 @@ fn xt_family(io: &FdIo<'_>, fd: i32, level: u64) -> Option<crate::xtables::Famil
 
 /// `setsockopt` as the kernel itself answers it, with the value's bytes.
 fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]) -> SysResult {
+    const IPPROTO_IP: u64 = 0;
     const SOL_SOCKET: u64 = 1;
+    const IPPROTO_TCP: u64 = 6;
     const SO_PASSCRED: u64 = 16;
+    const IPPROTO_IPV6: u64 = 41;
+    let (family, ty) = socket_family_type(io, fd)?;
     let u32_of = |v: &[u8]| v.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    // An internet socket's mark (CAP_NET_RAW or CAP_NET_ADMIN) and
-    // priority (above 6, the same): kept.
-    if let (SOL_SOCKET, 36 | 12, Ok(sock)) = (level, name, io.socket_of(fd)) {
+    // An internet socket's mark (CAP_NET_RAW or CAP_NET_ADMIN),
+    // priority (above 6, the same), and bound interface: kept.
+    if let (SOL_SOCKET, 36 | 12 | 62, Ok(sock)) = (level, name, io.socket_of(fd)) {
         let v = u32_of(value).ok_or(Errno::EINVAL)?;
         let net = io.creds.capable(13) || io.creds.capable(12);
         let mut o = sock.opts.lock().unwrap_or_else(|e| e.into_inner());
@@ -7440,11 +7461,13 @@ fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]
                 return Err(Errno::EPERM);
             }
             o.mark = v;
-        } else {
+        } else if name == 12 {
             if v > 6 && !net {
                 return Err(Errno::EPERM);
             }
             o.priority = v;
+        } else {
+            o.bound_dev_if = v;
         }
         return Ok(0);
     }
@@ -7520,18 +7543,58 @@ fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]
         return Ok(0);
     }
     if level == SOL_SOCKET && name == SO_PASSCRED {
-        if let Some(v) = u32_of(value) {
-            let on = v != 0;
-            if let Ok(s) = io.unix_of(fd) {
-                s.set_passcred(on);
-            } else if let Ok(s) = io.remote_unix_of(fd) {
-                s.set_passcred(on);
-            } else if let Ok(s) = io.dgram_of(fd) {
-                s.set_passcred(on);
-            }
+        let v = u32_of(value).ok_or(Errno::EINVAL)?;
+        let on = v != 0;
+        if let Ok(s) = io.unix_of(fd) {
+            s.set_passcred(on);
+        } else if let Ok(s) = io.remote_unix_of(fd) {
+            s.set_passcred(on);
+        } else if let Ok(s) = io.dgram_of(fd) {
+            s.set_passcred(on);
         }
+        return Ok(0);
     }
-    Ok(0)
+    // Standard options whose defaults `getsockopt_kernel` reports: checked
+    // for value size and socket kind/family, with unsupported options refused
+    // as `ENOPROTOOPT`.
+    let ptr = if io.compat { 4 } else { 8 };
+    let need = match (level, name) {
+        (SOL_SOCKET, 1 | 2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 18 | 19 | 29 | 34 | 35) => Some(4),
+        (SOL_SOCKET, 32 | 33) => {
+            if !io.creds.capable(12) {
+                return Err(Errno::EPERM);
+            }
+            Some(4)
+        }
+        (SOL_SOCKET, 12 | 36) => {
+            let v = u32_of(value).ok_or(Errno::EINVAL)?;
+            let net = io.creds.capable(13) || io.creds.capable(12);
+            if !net && (name == 36 || v > 6) {
+                return Err(Errno::EPERM);
+            }
+            Some(4)
+        }
+        (SOL_SOCKET, 13) => Some(8),
+        (SOL_SOCKET, 20 | 21) => Some(2 * ptr),
+        (SOL_SOCKET, 66 | 67) => Some(16),
+        (IPPROTO_IP, 1 | 2 | 33 | 34) if family == 2 || family == 10 => Some(1),
+        (IPPROTO_IP, 3 | 8 | 10) if family == 2 || family == 10 => Some(4),
+        (IPPROTO_TCP, 1 | 2 | 4 | 5 | 6) if (family == 2 || family == 10) && ty == 1 => Some(4),
+        (IPPROTO_IPV6, 16 | 18 | 19) if family == 10 => Some(4),
+        _ => None,
+    };
+    if let Some(min_len) = need {
+        if value.len() < min_len {
+            return Err(Errno::EINVAL);
+        }
+        return Ok(0);
+    }
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u64, u64)>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if seen.lock().unwrap_or_else(|e| e.into_inner()).insert((level, name)) {
+        eprintln!("[gex] unsupported setsockopt(level={level}, name={name}, len={}) -> ENOPROTOOPT", value.len());
+    }
+    Err(Errno::ENOPROTOOPT)
 }
 
 /// What a socket is to a BPF program: family, type, protocol (`None` for
