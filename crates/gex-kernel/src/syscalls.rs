@@ -7581,8 +7581,29 @@ fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]
         // IP_TTL, IP_PKTINFO, IP_MTU_DISCOVER; and IP_MULTICAST_ALL (49),
         // checked and taken but not kept (a boot sets it on a socket).
         (IPPROTO_IP, 3 | 8 | 10 | 49) if family == 2 || family == 10 => Some(4),
+        // IP_MULTICAST_IF: an address, or an ip_mreqn (up to 12 bytes); and
+        // IP_RECVERR. Checked and taken, not kept.
+        (IPPROTO_IP, 32) if family == 2 || family == 10 => Some(4),
+        (IPPROTO_IP, 11) if family == 2 || family == 10 => Some(4),
         (IPPROTO_TCP, 1 | 2 | 4 | 5 | 6) if (family == 2 || family == 10) && ty == 1 => Some(4),
+        // TCP_CORK, TCP_DEFER_ACCEPT, TCP_QUICKACK, TCP_USER_TIMEOUT,
+        // TCP_FASTOPEN, TCP_FASTOPEN_CONNECT: checked and taken, not kept
+        // (the host's stack carries the connection).
+        (IPPROTO_TCP, 3 | 9 | 12 | 18 | 23 | 30) if (family == 2 || family == 10) && ty == 1 => Some(4),
+        // TCP_CONGESTION: an algorithm's name.
+        (IPPROTO_TCP, 13) if (family == 2 || family == 10) && ty == 1 => Some(1),
         (IPPROTO_IPV6, 16 | 18 | 19) if family == 10 => Some(4),
+        // IPV6_MULTICAST_IF, IPV6_RECVERR, IPV6_RECVPKTINFO, IPV6_TCLASS:
+        // checked and taken, not kept.
+        (IPPROTO_IPV6, 17 | 25 | 49 | 67) if family == 10 => Some(4),
+        // SO_BINDTODEVICE: an interface's name (none: unbound), checked and
+        // taken; this machine routes through the host either way.
+        (SOL_SOCKET, 25) if family == 2 || family == 10 => {
+            if value.len() > 16 {
+                return Err(Errno::EINVAL);
+            }
+            Some(0)
+        }
         _ => None,
     };
     if let Some(min_len) = need {
