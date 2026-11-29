@@ -30,8 +30,10 @@ status=0
 # it, which a run at the low base can exec). snapsix: the same pair over
 # unix sockets, a listener with a connection not yet accepted, bytes and a
 # passed pipe in flight. snapseven: the same pair sharing a mapping of a
-# file in a tmpfs (/dev/shm), carried with its mount.
-for p in snapone snaptwo snapthree snapfour snapfive snapsix snapseven; do
+# file in a tmpfs (/dev/shm), carried with its mount. snapeight: the pair
+# over binder, the parent the context manager answering its child's calls.
+# SNAPS="snapsix snapeight" runs only those.
+for p in ${SNAPS:-snapone snaptwo snapthree snapfour snapfive snapsix snapseven snapeight}; do
 case $p in
     snapone) set -- "$HERE/bin/$p" "$HERE/src/$p.c" ;;
     snapfive) set -- "$HERE/bin/low/$p" "$HERE/bin/$p" ;;
