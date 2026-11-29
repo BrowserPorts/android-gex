@@ -248,6 +248,32 @@ impl Drop for Blocked {
     }
 }
 
+/// A guest thread at a system call's entry, for as long as this lives (a
+/// hold may park it there, `freeze_point`): its context's PC is already past
+/// the call's instruction and nothing of the call is done, so a snapshot of
+/// it must make the call again, as one of a blocked thread does. Listed
+/// with the blocked threads, and not counted with them (a park counts it).
+pub(crate) struct AtEntry {
+    at: (usize, u64),
+}
+
+impl AtEntry {
+    pub(crate) fn enter(memory: &gex_mem::GuestMemory, ctx_addr: u64) -> AtEntry {
+        let at = (memory.bytes().as_ptr() as usize, ctx_addr);
+        BLOCKED_AT.lock().unwrap_or_else(|e| e.into_inner()).push(at);
+        AtEntry { at }
+    }
+}
+
+impl Drop for AtEntry {
+    fn drop(&mut self) {
+        let mut b = BLOCKED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = b.iter().position(|x| *x == self.at) {
+            b.swap_remove(i);
+        }
+    }
+}
+
 /// The contexts of `memory`'s threads that are in a host wait.
 fn blocked_in(memory: &gex_mem::GuestMemory) -> Vec<u64> {
     let key = memory.bytes().as_ptr() as usize;

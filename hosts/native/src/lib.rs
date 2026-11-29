@@ -2164,6 +2164,13 @@ fn note_quiescence(spawn: &Arc<SpawnContext>, pid: i32) {
     gex_kernel::cgroup::set_quiescent(pid, Arc::new(move || gate.upgrade().is_some_and(|g| g.quiet())));
 }
 
+/// Whether this thread's call made something the host has yet to finish:
+/// a fork's child, a new thread, an exec (`pending_fork`, `pending_spawn`,
+/// `pending_exec`). A snapshot does not hold it there.
+fn made_half(state: &HostState) -> bool {
+    state.pending_fork.is_some() || state.pending_spawn.is_some() || state.pending_exec.is_some()
+}
+
 /// Whether any process may have to be held: frozen, stopped, or with a
 /// stop to make.
 fn holds_any() -> bool {
@@ -2185,7 +2192,10 @@ fn freeze_point(state: &mut HostState) -> bool {
     let Some(spawn) = state.spawn.clone() else { return false };
     spawn.gate.leave();
     // A snapshot's hold first (`snapshot`), then the freezer's and a stop's.
-    let snapped = snapshot::park();
+    // Not with a fork, a new thread or an exec half made (its call returned,
+    // the host not yet done with it): a snapshot then had a parent told of
+    // a child it did not have.
+    let snapped = !made_half(state) && snapshot::park();
     let held = freeze_wait(state);
     spawn.gate.enter();
     snapped || held
@@ -2255,8 +2265,8 @@ fn freeze_wait(state: &mut HostState) -> bool {
         return false;
     }
     // Its blocking call ended during a snapshot's hold: still, before it
-    // writes its result.
-    if snapshot::park() {
+    // writes its result (unless something is half made, as above).
+    if !made_half(state) && snapshot::park() {
         return true;
     }
     let Some(spawn) = state.spawn.clone() else { return false };
@@ -5817,8 +5827,14 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
             if let Some(s) = &state.spawn {
                 s.gate.pause_point();
             }
-            // The process's group is frozen (`cgroup.freeze`).
-            freeze_point(state);
+            // The process's group is frozen (`cgroup.freeze`). Held here for
+            // a snapshot, the thread makes its call again when resumed: its
+            // PC is past the call, and nothing of it is done
+            // (`snapshot::AtEntry`).
+            {
+                let _at_entry = state.memory.as_ref().map(|m| snapshot::AtEntry::enter(m, state.thread.ctx_addr));
+                freeze_point(state);
+            }
             let mut gm = GuestMem::new(data);
             // /proc must reflect the state this syscall will see, so the
             // snapshot is refreshed before the call rather than after.
