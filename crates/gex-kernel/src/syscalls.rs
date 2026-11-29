@@ -12838,6 +12838,10 @@ impl SharedMaps {
             self.list.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold: MapHold::default() });
         }
         self.publish();
+        // Never caught up: the next system call takes in whatever the files
+        // have that the mappings do not, whichever process of a restore
+        // runs and writes back first.
+        self.view.seq.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
