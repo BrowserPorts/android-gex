@@ -122,6 +122,13 @@ impl File {
 }
 
 impl FileSystem for Cgroup1Fs {
+    /// The hierarchy's filesystem: its groups are carried with the
+    /// hierarchy (`crate::cgroup1::snap`, `crate::cgroup::snap`).
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        w.u32(self.hier);
+        Ok(crate::snap::FS_CGROUP1)
+    }
+
     fn fs_type(&self) -> &'static str {
         "cgroup"
     }

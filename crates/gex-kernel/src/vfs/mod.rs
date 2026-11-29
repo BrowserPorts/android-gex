@@ -160,6 +160,8 @@ pub fn unsnap_fs(kind: crate::snap::Kind, r: &mut crate::snap::R<'_>, cx: &mut d
         }
         crate::snap::FS_TMPFS => Arc::new(TmpFs::unsnap_tree(r, cx)?),
         crate::snap::FS_SYSFS => Arc::new(SysFs),
+        crate::snap::FS_CGROUP1 => cgroup1fs::instance(r.u32()?),
+        crate::snap::FS_CGROUP2 => cgroupfs::instance(),
         crate::snap::FS_DEVFS => Arc::new(DevFs::new()),
         crate::snap::FS_EXT4 => {
             let dev = crate::block::unsnap_block(&mut crate::snap::R::new(r.bytes()?))?;

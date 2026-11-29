@@ -262,6 +262,108 @@ impl Group {
 
 static TREE: OnceLock<Mutex<Tree>> = OnceLock::new();
 
+/// The v2 hierarchy as a snapshot keeps it: every group (its limits,
+/// files, events, freezing) and which group each process and thread is in.
+/// Refused while a group has BPF programs attached (not carried yet).
+pub fn snap(w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
+    let t = tree();
+    if let Some(g) = t.groups.values().find(|g| g.bpf.values().any(|v| !v.is_empty())) {
+        return Err(crate::snap::Refused::new(format!("cgroup {:?} has BPF programs attached", g.name)));
+    }
+    w.u64(t.next);
+    w.len_of(t.groups.len());
+    for (id, g) in &t.groups {
+        w.u64(*id);
+        w.bool(g.parent.is_some());
+        w.u64(g.parent.unwrap_or(0));
+        w.str(&g.name);
+        w.len_of(g.children.len());
+        for (n, c) in &g.children {
+            w.str(n);
+            w.u64(*c);
+        }
+        w.i32(g.max_depth);
+        w.i32(g.max_descendants);
+        w.bool(g.pressure);
+        w.u32(g.mode);
+        w.u32(g.owner.0);
+        w.u32(g.owner.1);
+        w.u32(g.made_by.0);
+        w.u32(g.made_by.1);
+        w.len_of(g.files.len());
+        for (n, (m, u, gid)) in &g.files {
+            w.str(n);
+            w.u32(*m);
+            w.u32(*u);
+            w.u32(*gid);
+        }
+        w.u64(g.events);
+        w.u64(g.gone_ns);
+        w.bool(g.freeze);
+        w.bool(g.frozen_shown);
+        w.len_of(g.bpf_flags.len());
+        for (k, v) in &g.bpf_flags {
+            w.u32(*k);
+            w.u32(*v);
+        }
+        w.len_of(g.bpf_revision.len());
+        for (k, v) in &g.bpf_revision {
+            w.u32(*k);
+            w.u64(*v);
+        }
+    }
+    w.len_of(t.members.len());
+    for (p, g) in &t.members {
+        w.i32(*p);
+        w.u64(*g);
+    }
+    w.len_of(t.threads.len());
+    for (a, b) in &t.threads {
+        w.i32(*a);
+        w.i32(*b);
+    }
+    Ok(())
+}
+
+/// The v2 hierarchy as [`snap`] wrote it, in place of this one.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    use crate::snap::Refused;
+    let next = r.u64()?;
+    let mut groups = BTreeMap::new();
+    for _ in 0..r.len_of()? {
+        let id = r.u64()?;
+        let has_parent = r.bool()?;
+        let parent = r.u64()?;
+        let name = r.str()?.to_string();
+        let children = (0..r.len_of()?).map(|_| Ok((r.str()?.to_string(), r.u64()?))).collect::<Result<BTreeMap<_, _>, Refused>>()?;
+        let (max_depth, max_descendants, pressure, mode) = (r.i32()?, r.i32()?, r.bool()?, r.u32()?);
+        let owner = (r.u32()?, r.u32()?);
+        let made_by = (r.u32()?, r.u32()?);
+        let files = (0..r.len_of()?).map(|_| Ok((r.str()?.to_string(), (r.u32()?, r.u32()?, r.u32()?)))).collect::<Result<HashMap<_, _>, Refused>>()?;
+        let (events, gone_ns, freeze, frozen_shown) = (r.u64()?, r.u64()?, r.bool()?, r.bool()?);
+        let bpf_flags = (0..r.len_of()?).map(|_| Ok((r.u32()?, r.u32()?))).collect::<Result<BTreeMap<_, _>, Refused>>()?;
+        let bpf_revision = (0..r.len_of()?).map(|_| Ok((r.u32()?, r.u64()?))).collect::<Result<BTreeMap<_, _>, Refused>>()?;
+        let mut g = Group::new(id, has_parent.then_some(parent), name, mode, made_by);
+        g.children = children;
+        g.max_depth = max_depth;
+        g.max_descendants = max_descendants;
+        g.pressure = pressure;
+        g.owner = owner;
+        g.files = files;
+        g.events = events;
+        g.gone_ns = gone_ns;
+        g.freeze = freeze;
+        g.frozen_shown = frozen_shown;
+        g.bpf_flags = bpf_flags;
+        g.bpf_revision = bpf_revision;
+        groups.insert(id, g);
+    }
+    let members = (0..r.len_of()?).map(|_| Ok((r.i32()?, r.u64()?))).collect::<Result<HashMap<_, _>, Refused>>()?;
+    let threads = (0..r.len_of()?).map(|_| Ok((r.i32()?, r.i32()?))).collect::<Result<HashMap<_, _>, Refused>>()?;
+    *tree() = Tree { groups, members, threads, next };
+    Ok(())
+}
+
 /// The hierarchy, locked.
 pub fn tree() -> std::sync::MutexGuard<'static, Tree> {
     TREE.get_or_init(|| Mutex::new(Tree::new())).lock().unwrap_or_else(|e| e.into_inner())

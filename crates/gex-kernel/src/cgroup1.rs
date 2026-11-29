@@ -168,6 +168,103 @@ pub fn hierarchies() -> std::sync::MutexGuard<'static, Hierarchies> {
     ALL.get_or_init(|| Mutex::new(Hierarchies::default())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A name of this module's, as the `&'static str` it keeps: a controller,
+/// or a file of one.
+fn static_name(name: &str) -> Option<&'static str> {
+    CONTROLLERS.iter().copied().find(|c| *c == name).or_else(|| CONTROLLERS.iter().flat_map(|c| controller_files(c).iter()).map(|f| f.0).find(|f| *f == name))
+}
+
+/// Every v1 hierarchy as a snapshot keeps it: its controllers and name,
+/// its groups (their files' owners and modes, their settings) and which
+/// group each task is in.
+pub fn snap(w: &mut crate::snap::W) {
+    let all = hierarchies();
+    w.len_of(all.all.len());
+    for h in &all.all {
+        w.u32(h.id);
+        w.len_of(h.controllers.len());
+        for c in &h.controllers {
+            w.str(c);
+        }
+        w.bool(h.name.is_some());
+        w.str(h.name.as_deref().unwrap_or(""));
+        w.bool(h.noprefix);
+        w.str(&h.release_agent);
+        w.u64(h.next);
+        w.len_of(h.groups.len());
+        for (id, g) in &h.groups {
+            w.u64(*id);
+            w.bool(g.parent.is_some());
+            w.u64(g.parent.unwrap_or(0));
+            w.str(&g.name);
+            w.len_of(g.children.len());
+            for (n, c) in &g.children {
+                w.str(n);
+                w.u64(*c);
+            }
+            w.u32(g.mode);
+            w.u32(g.owner.0);
+            w.u32(g.owner.1);
+            w.u32(g.made_by.0);
+            w.u32(g.made_by.1);
+            w.len_of(g.files.len());
+            for (n, (m, u, gid)) in &g.files {
+                w.str(n);
+                w.u32(*m);
+                w.u32(*u);
+                w.u32(*gid);
+            }
+            w.len_of(g.values.len());
+            for (k, v) in &g.values {
+                w.str(k);
+                w.str(v);
+            }
+            w.bool(g.notify_on_release);
+            w.bool(g.clone_children);
+        }
+        w.len_of(h.tasks.len());
+        for (t, g) in &h.tasks {
+            w.i32(*t);
+            w.u64(*g);
+        }
+    }
+}
+
+/// The hierarchies as [`snap`] wrote them, in place of these.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    use crate::snap::Refused;
+    let known = |n: &str| static_name(n).ok_or_else(|| Refused::new(format!("a cgroup v1 name this build does not know: {n}")));
+    let mut out = Vec::new();
+    for _ in 0..r.len_of()? {
+        let id = r.u32()?;
+        let controllers = (0..r.len_of()?).map(|_| known(r.str()?)).collect::<Result<Vec<_>, _>>()?;
+        let has_name = r.bool()?;
+        let name = r.str()?.to_string();
+        let noprefix = r.bool()?;
+        let release_agent = r.str()?.to_string();
+        let next = r.u64()?;
+        let mut groups = BTreeMap::new();
+        for _ in 0..r.len_of()? {
+            let gid = r.u64()?;
+            let has_parent = r.bool()?;
+            let parent = r.u64()?;
+            let gname = r.str()?.to_string();
+            let children = (0..r.len_of()?).map(|_| Ok((r.str()?.to_string(), r.u64()?))).collect::<Result<BTreeMap<_, _>, Refused>>()?;
+            let mode = r.u32()?;
+            let owner = (r.u32()?, r.u32()?);
+            let made_by = (r.u32()?, r.u32()?);
+            let files = (0..r.len_of()?).map(|_| Ok((r.str()?.to_string(), (r.u32()?, r.u32()?, r.u32()?)))).collect::<Result<HashMap<_, _>, Refused>>()?;
+            let values = (0..r.len_of()?).map(|_| Ok((known(r.str()?)?, r.str()?.to_string()))).collect::<Result<HashMap<_, _>, Refused>>()?;
+            let (notify_on_release, clone_children) = (r.bool()?, r.bool()?);
+            groups.insert(gid, Group { parent: has_parent.then_some(parent), name: gname, children, mode, owner, made_by, files, values, notify_on_release, clone_children });
+        }
+        let tasks = (0..r.len_of()?).map(|_| Ok((r.i32()?, r.u64()?))).collect::<Result<HashMap<_, _>, Refused>>()?;
+        out.push(Hierarchy { id, controllers, name: has_name.then_some(name), noprefix, release_agent, groups, tasks, next });
+    }
+    hierarchies().all = out;
+    Ok(())
+}
+
 fn said() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| eprintln!("[gex] cgroup v1: the controllers' settings are kept and not applied: this kernel schedules nothing and throttles no I/O"));

@@ -212,7 +212,10 @@ impl Context {
         let mut st = lock();
         let id = st.id();
         st.ctxs.insert(id, Ctx::default());
-        Arc::new(Context { name: name.to_string(), id })
+        drop(st);
+        let c = Arc::new(Context { name: name.to_string(), id });
+        CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_string(), Arc::downgrade(&c)));
+        c
     }
 
     pub fn name(&self) -> &str {
@@ -2345,11 +2348,519 @@ impl Drop for BinderFile {
     }
 }
 
+/// The live contexts by name, for a restore: a snapshot's processes name
+/// their context by the number it had, and are given the context of the
+/// same name the restoring system has (its binderfs's own).
+static CONTEXTS: Mutex<Vec<(String, std::sync::Weak<Context>)>> = Mutex::new(Vec::new());
+
+/// The live context named `name`, the newest of that name.
+pub fn context_named(name: &str) -> Option<Arc<Context>> {
+    let mut c = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    c.retain(|(_, w)| w.strong_count() > 0);
+    c.iter().rev().find(|(n, _)| n == name).and_then(|(_, w)| w.upgrade())
+}
+
+type SnapW = crate::snap::W;
+type SnapR<'a> = crate::snap::R<'a>;
+type Refused = crate::snap::Refused;
+
+fn w_death(w: &mut SnapW, d: &Death) {
+    w.u64(d.id);
+    w.u64(d.cookie);
+    w.bool(d.clear);
+}
+
+fn r_death(r: &mut SnapR<'_>) -> Result<Death, Refused> {
+    Ok(Death { id: r.u64()?, cookie: r.u64()?, clear: r.bool()? })
+}
+
+fn w_work(w: &mut SnapW, x: &Work) {
+    match x {
+        Work::Txn(id) => {
+            w.u8(0);
+            w.u64(*id);
+        }
+        Work::Complete => w.u8(1),
+        Work::Pending => w.u8(2),
+        Work::SpamSuspect => w.u8(3),
+        Work::Freeze(id) => {
+            w.u8(4);
+            w.u64(*id);
+        }
+        Work::Error(e) => {
+            w.u8(5);
+            w.u32(*e);
+        }
+        Work::Node(id) => {
+            w.u8(6);
+            w.u64(*id);
+        }
+        Work::DeadBinder(d) => {
+            w.u8(7);
+            w_death(w, d);
+        }
+        Work::ClearDeathDone(c) => {
+            w.u8(8);
+            w.u64(*c);
+        }
+    }
+}
+
+fn r_work(r: &mut SnapR<'_>) -> Result<Work, Refused> {
+    Ok(match r.u8()? {
+        0 => Work::Txn(r.u64()?),
+        1 => Work::Complete,
+        2 => Work::Pending,
+        3 => Work::SpamSuspect,
+        4 => Work::Freeze(r.u64()?),
+        5 => Work::Error(r.u32()?),
+        6 => Work::Node(r.u64()?),
+        7 => Work::DeadBinder(r_death(r)?),
+        8 => Work::ClearDeathDone(r.u64()?),
+        other => return Err(Refused::new(format!("a binder work item of kind {other}"))),
+    })
+}
+
+fn w_works(w: &mut SnapW, q: &VecDeque<Work>) {
+    w.len_of(q.len());
+    for x in q {
+        w_work(w, x);
+    }
+}
+
+fn r_works(r: &mut SnapR<'_>) -> Result<VecDeque<Work>, Refused> {
+    (0..r.len_of()?).map(|_| r_work(r)).collect()
+}
+
+fn w_opt_u64(w: &mut SnapW, v: Option<u64>) {
+    w.bool(v.is_some());
+    w.u64(v.unwrap_or(0));
+}
+
+fn r_opt_u64(r: &mut SnapR<'_>) -> Result<Option<u64>, Refused> {
+    let some = r.bool()?;
+    let v = r.u64()?;
+    Ok(some.then_some(v))
+}
+
+fn w_object(w: &mut SnapW, o: &Object) {
+    match *o {
+        Object::Binder(n, strong) => {
+            w.u8(0);
+            w.u64(n);
+            w.bool(strong);
+        }
+        Object::Handle(h, strong) => {
+            w.u8(1);
+            w.u32(h);
+            w.bool(strong);
+        }
+        Object::ArrayFd(fd) => {
+            w.u8(2);
+            w.i32(fd);
+        }
+    }
+}
+
+fn r_object(r: &mut SnapR<'_>) -> Result<Object, Refused> {
+    Ok(match r.u8()? {
+        0 => Object::Binder(r.u64()?, r.bool()?),
+        1 => Object::Handle(r.u32()?, r.bool()?),
+        2 => Object::ArrayFd(r.i32()?),
+        other => return Err(Refused::new(format!("a binder object of kind {other}"))),
+    })
+}
+
+/// The whole driver as a snapshot keeps it: every context (by its number
+/// and name), process (its threads and their work, its references,
+/// buffers and the objects in them, its mapping), node, transaction (the
+/// descriptions it carries by their numbers in `ids`) and freeze, and the
+/// numbering they come from.
+pub fn snap(w: &mut SnapW, ids: &mut crate::snap::Ids) -> Result<(), Refused> {
+    let st = lock();
+    let names: HashMap<u64, String> = {
+        let c = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+        c.iter().filter_map(|(n, wk)| wk.upgrade().map(|ctx| (ctx.id, n.clone()))).collect()
+    };
+    w.u64(st.next_id);
+    w.len_of(st.ctxs.len());
+    for (id, c) in &st.ctxs {
+        w.u64(*id);
+        w.str(names.get(id).map_or("", String::as_str));
+        w_opt_u64(w, c.mgr);
+        w.bool(c.mgr_uid.is_some());
+        w.u32(c.mgr_uid.unwrap_or(0));
+    }
+    w.len_of(st.procs.len());
+    for (id, p) in &st.procs {
+        w.u64(*id);
+        w.u64(p.ctx);
+        w.i32(p.pid);
+        w.u32(p.euid);
+        w.bool(p.secid.is_some());
+        w.u32(p.secid.unwrap_or(0));
+        for b in [p.dead, p.is_frozen, p.sync_recv, p.async_recv, p.spam_detection, p.spam_detected] {
+            w.bool(b);
+        }
+        w.i64(p.outstanding);
+        w.len_of(p.threads.len());
+        for (tid, t) in &p.threads {
+            w.i32(*tid);
+            w_works(w, &t.todo);
+            w.bool(t.process_todo);
+            w.u32(t.looper);
+            w.bool(t.need_return);
+            w_opt_u64(w, t.stack);
+            w.u32(t.ee.0);
+            w.u32(t.ee.1);
+            w.i32(t.ee.2);
+            w.bool(t.freezing.is_some());
+            let (fid, fd) = t.freezing.unwrap_or((0, 0));
+            w.u64(fid);
+            w.u64(fd as u64);
+            w.u64((fd >> 64) as u64);
+        }
+        w_works(w, &p.todo);
+        w.len_of(p.waiting.len());
+        for &t in &p.waiting {
+            w.i32(t);
+        }
+        w.len_of(p.refs.len());
+        for (h, rf) in &p.refs {
+            w.u32(*h);
+            w.u64(rf.node);
+            w.u32(rf.strong);
+            w.u32(rf.weak);
+            w.bool(rf.death.is_some());
+            if let Some(d) = &rf.death {
+                w_death(w, d);
+            }
+            w_opt_u64(w, rf.freeze);
+        }
+        w.len_of(p.ref_of_node.len());
+        for (n, h) in &p.ref_of_node {
+            w.u64(*n);
+            w.u32(*h);
+        }
+        w.len_of(p.node_of_ptr.len());
+        for (ptr, n) in &p.node_of_ptr {
+            w.u64(*ptr);
+            w.u64(*n);
+        }
+        w.bool(p.map.is_some());
+        let (ma, mb) = p.map.unwrap_or((0, 0));
+        w.u64(ma);
+        w.u64(mb);
+        w.len_of(p.buffers.len());
+        for (at, b) in &p.buffers {
+            w.u64(*at);
+            w.u64(b.size);
+            w.bool(b.free);
+            w.i32(b.pid);
+            w.bool(b.spam_suspect);
+            w.bool(b.allow_user_free);
+            w_opt_u64(w, b.txn);
+            w_opt_u64(w, b.target_node);
+            w.bool(b.is_async);
+            w.len_of(b.objects.len());
+            for o in &b.objects {
+                w_object(w, o);
+            }
+        }
+        w.u64(p.free_async);
+        w.u32(p.max_threads);
+        w.u32(p.requested_threads);
+        w.u32(p.requested_threads_started);
+        w.len_of(p.delivered_death.len());
+        for d in &p.delivered_death {
+            w_death(w, d);
+        }
+        w.len_of(p.delivered_freeze.len());
+        for &f in &p.delivered_freeze {
+            w.u64(f);
+        }
+    }
+    w.len_of(st.nodes.len());
+    for (id, n) in &st.nodes {
+        w.u64(*id);
+        w_opt_u64(w, n.owner);
+        w.u64(n.ptr);
+        w.u64(n.cookie);
+        for b in [n.accept_fds, n.sec_ctx, n.has_strong, n.pending_strong, n.has_weak, n.pending_weak, n.has_async, n.queued] {
+            w.bool(b);
+        }
+        for v in [n.internal_strong, n.local_strong, n.local_weak] {
+            w.u32(v);
+        }
+        w_works(w, &n.async_todo);
+        w.len_of(n.refs.len());
+        for &(p, h) in &n.refs {
+            w.u64(p);
+            w.u32(h);
+        }
+    }
+    w.len_of(st.txns.len());
+    for (id, t) in &st.txns {
+        w.u64(*id);
+        w.bool(t.from.is_some());
+        let (fp, ft) = t.from.unwrap_or((0, 0));
+        w.u64(fp);
+        w.i32(ft);
+        w_opt_u64(w, t.from_parent);
+        w_opt_u64(w, t.to_proc);
+        w.bool(t.to_thread.is_some());
+        w.i32(t.to_thread.unwrap_or(0));
+        w_opt_u64(w, t.to_parent);
+        w.u32(t.code);
+        w.u32(t.flags);
+        w.i32(t.sender_pid);
+        w.u32(t.sender_euid);
+        w.bool(t.is_reply);
+        w_opt_u64(w, t.security_ctx);
+        w.bool(t.counted);
+        w_opt_u64(w, t.buffer);
+        w_opt_u64(w, t.target_node);
+        w.bytes(&t.bytes);
+        w.u64(t.data_size);
+        w.u64(t.offsets_size);
+        w.len_of(t.fds.len());
+        for (at, f, close) in &t.fds {
+            w.u64(*at as u64);
+            w.bool(*close);
+            crate::file::snap_desc(f, w, ids)?;
+        }
+    }
+    w.len_of(st.freezes.len());
+    for (id, f) in &st.freezes {
+        w.u64(*id);
+        w.u64(f.proc);
+        w.u64(f.cookie);
+        for b in [f.is_frozen, f.sent, f.resend, f.clear, f.listed] {
+            w.bool(b);
+        }
+    }
+    Ok(())
+}
+
+/// The driver as [`snap`] wrote it, in place of this one's: each saved
+/// context taken to be this system's context of the same name (its
+/// processes moved onto it), the descriptions its transactions carry made
+/// through `cx`. Refused when a saved context has no live one of its name.
+pub fn unsnap(r: &mut SnapR<'_>, cx: &mut dyn crate::snap::Restore) -> Result<(), Refused> {
+    let mut st = State { next_id: r.u64()?, ..State::default() };
+    let mut moved: HashMap<u64, u64> = HashMap::new();
+    let mut keep = Vec::new();
+    for _ in 0..r.len_of()? {
+        let old = r.u64()?;
+        let name = r.str()?.to_string();
+        let mgr = r_opt_u64(r)?;
+        let has_uid = r.bool()?;
+        let uid = r.u32()?;
+        let live = context_named(&name).ok_or_else(|| Refused::new(format!("binder context {name:?}: this system has none of that name")))?;
+        moved.insert(old, live.id);
+        st.ctxs.insert(live.id, Ctx { mgr, mgr_uid: has_uid.then_some(uid) });
+        keep.push(live);
+    }
+    let ctx_of = |old: u64| moved.get(&old).copied().ok_or_else(|| Refused::new(format!("binder context {old} not in the snapshot")));
+    for _ in 0..r.len_of()? {
+        let id = r.u64()?;
+        let mut p = Proc { ctx: ctx_of(r.u64()?)?, pid: r.i32()?, euid: r.u32()?, ..Proc::default() };
+        let has_sec = r.bool()?;
+        let sec = r.u32()?;
+        p.secid = has_sec.then_some(sec);
+        p.dead = r.bool()?;
+        p.is_frozen = r.bool()?;
+        p.sync_recv = r.bool()?;
+        p.async_recv = r.bool()?;
+        p.spam_detection = r.bool()?;
+        p.spam_detected = r.bool()?;
+        p.outstanding = r.i64()?;
+        for _ in 0..r.len_of()? {
+            let tid = r.i32()?;
+            let mut t = Thread { todo: r_works(r)?, ..Thread::default() };
+            t.process_todo = r.bool()?;
+            t.looper = r.u32()?;
+            t.need_return = r.bool()?;
+            t.stack = r_opt_u64(r)?;
+            t.ee = (r.u32()?, r.u32()?, r.i32()?);
+            let has_f = r.bool()?;
+            let fid = r.u64()?;
+            let lo = r.u64()? as u128;
+            let hi = r.u64()? as u128;
+            t.freezing = has_f.then_some((fid, lo | hi << 64));
+            p.threads.insert(tid, t);
+        }
+        p.todo = r_works(r)?;
+        p.waiting = (0..r.len_of()?).map(|_| r.i32()).collect::<Result<_, _>>()?;
+        for _ in 0..r.len_of()? {
+            let h = r.u32()?;
+            let (node, strong, weak) = (r.u64()?, r.u32()?, r.u32()?);
+            let death = if r.bool()? { Some(r_death(r)?) } else { None };
+            let freeze = r_opt_u64(r)?;
+            p.refs.insert(h, Ref { node, strong, weak, death, freeze });
+        }
+        for _ in 0..r.len_of()? {
+            let n = r.u64()?;
+            p.ref_of_node.insert(n, r.u32()?);
+        }
+        for _ in 0..r.len_of()? {
+            let ptr = r.u64()?;
+            p.node_of_ptr.insert(ptr, r.u64()?);
+        }
+        let has_map = r.bool()?;
+        let m = (r.u64()?, r.u64()?);
+        p.map = has_map.then_some(m);
+        for _ in 0..r.len_of()? {
+            let at = r.u64()?;
+            let mut b = Buffer { size: r.u64()?, free: r.bool()?, pid: r.i32()?, ..Buffer::default() };
+            b.spam_suspect = r.bool()?;
+            b.allow_user_free = r.bool()?;
+            b.txn = r_opt_u64(r)?;
+            b.target_node = r_opt_u64(r)?;
+            b.is_async = r.bool()?;
+            b.objects = (0..r.len_of()?).map(|_| r_object(r)).collect::<Result<_, _>>()?;
+            p.buffers.insert(at, b);
+        }
+        p.free_async = r.u64()?;
+        p.max_threads = r.u32()?;
+        p.requested_threads = r.u32()?;
+        p.requested_threads_started = r.u32()?;
+        p.delivered_death = (0..r.len_of()?).map(|_| r_death(r)).collect::<Result<_, _>>()?;
+        p.delivered_freeze = (0..r.len_of()?).map(|_| r.u64()).collect::<Result<_, _>>()?;
+        st.procs.insert(id, p);
+    }
+    for _ in 0..r.len_of()? {
+        let id = r.u64()?;
+        let owner = r_opt_u64(r)?;
+        let (ptr, cookie) = (r.u64()?, r.u64()?);
+        let mut b = [false; 8];
+        for x in &mut b {
+            *x = r.bool()?;
+        }
+        let (internal_strong, local_strong, local_weak) = (r.u32()?, r.u32()?, r.u32()?);
+        let async_todo = r_works(r)?;
+        let refs = (0..r.len_of()?).map(|_| Ok((r.u64()?, r.u32()?))).collect::<Result<_, Refused>>()?;
+        st.nodes.insert(
+            id,
+            Node {
+                owner,
+                ptr,
+                cookie,
+                accept_fds: b[0],
+                sec_ctx: b[1],
+                has_strong: b[2],
+                pending_strong: b[3],
+                has_weak: b[4],
+                pending_weak: b[5],
+                has_async: b[6],
+                queued: b[7],
+                internal_strong,
+                local_strong,
+                local_weak,
+                async_todo,
+                refs,
+            },
+        );
+    }
+    for _ in 0..r.len_of()? {
+        let id = r.u64()?;
+        let has_from = r.bool()?;
+        let from = (r.u64()?, r.i32()?);
+        let from_parent = r_opt_u64(r)?;
+        let to_proc = r_opt_u64(r)?;
+        let has_tt = r.bool()?;
+        let tt = r.i32()?;
+        let to_parent = r_opt_u64(r)?;
+        let (code, flags, sender_pid, sender_euid, is_reply) = (r.u32()?, r.u32()?, r.i32()?, r.u32()?, r.bool()?);
+        let security_ctx = r_opt_u64(r)?;
+        let counted = r.bool()?;
+        let buffer = r_opt_u64(r)?;
+        let target_node = r_opt_u64(r)?;
+        let bytes = r.bytes()?.to_vec();
+        let (data_size, offsets_size) = (r.u64()?, r.u64()?);
+        let mut fds = Vec::new();
+        for _ in 0..r.len_of()? {
+            let at = r.u64()? as usize;
+            let close = r.bool()?;
+            fds.push((at, cx.desc(r)?, close));
+        }
+        st.txns.insert(
+            id,
+            Txn {
+                from: has_from.then_some(from),
+                from_parent,
+                to_proc,
+                to_thread: has_tt.then_some(tt),
+                to_parent,
+                code,
+                flags,
+                sender_pid,
+                sender_euid,
+                is_reply,
+                security_ctx,
+                counted,
+                buffer,
+                target_node,
+                bytes,
+                data_size,
+                offsets_size,
+                fds,
+            },
+        );
+    }
+    for _ in 0..r.len_of()? {
+        let id = r.u64()?;
+        let (proc, cookie) = (r.u64()?, r.u64()?);
+        let mut b = [false; 5];
+        for x in &mut b {
+            *x = r.bool()?;
+        }
+        st.freezes.insert(id, Freeze { proc, cookie, is_frozen: b[0], sent: b[1], resend: b[2], clear: b[3], listed: b[4] });
+    }
+    let mut live = lock();
+    // The live contexts' numbers stay below what is handed out next.
+    st.next_id = st.next_id.max(live.next_id);
+    *live = st;
+    drop(live);
+    // (The live contexts are held by their binderfs: `keep` only keeps them
+    // here until the driver names them.)
+    drop(keep);
+    Ok(())
+}
+
+/// A binder descriptor as its snapshot wrote it: its process (in the
+/// driver restored before any descriptor) on this system's context of its
+/// device's name.
+pub fn unsnap_file(r: &mut SnapR<'_>) -> Result<Arc<dyn FileHandle>, Refused> {
+    let name = r.str()?.to_string();
+    let id = r.u64()?;
+    let meta = if r.bool()? { Some(Metadata::unsnap(r)?) } else { None };
+    let ctx = context_named(&name).ok_or_else(|| Refused::new(format!("binder context {name:?}: this system has none of that name")))?;
+    if !lock().procs.contains_key(&id) {
+        return Err(Refused::new(format!("binder process {id} not in the restored driver")));
+    }
+    let node: Option<Arc<dyn Fn() -> Metadata + Send + Sync>> = meta.map(|m| Arc::new(move || m.clone()) as Arc<dyn Fn() -> Metadata + Send + Sync>);
+    Ok(Arc::new(BinderFile { ctx, id, node }))
+}
+
 fn device_metadata() -> Metadata {
     Metadata { file_type: FileType::CharDevice, size: 0, mode: 0o600, ino: 1, mtime: 0, nlink: 1, rdev: 0, dev: 0, times: Default::default(), owner: None }
 }
 
 impl FileHandle for BinderFile {
+    /// Its device's name, its process's number in the driver (written whole
+    /// before any descriptor, `snap`), and its node as it is
+    /// ([`unsnap_file`]).
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        w.str(&self.ctx.name);
+        w.u64(self.id);
+        w.bool(self.node.is_some());
+        if let Some(n) = &self.node {
+            n().snap(w);
+        }
+        Ok(crate::snap::KIND_BINDER)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
         Err(Errno::EINVAL)
     }

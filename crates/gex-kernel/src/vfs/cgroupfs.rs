@@ -145,6 +145,12 @@ impl FileHandle for File {
 }
 
 impl FileSystem for CgroupFs {
+    /// The hierarchy's filesystem: its groups are carried with the
+    /// hierarchy (`crate::cgroup1::snap`, `crate::cgroup::snap`).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::FS_CGROUP2)
+    }
+
     fn fs_type(&self) -> &'static str {
         "cgroup2"
     }
