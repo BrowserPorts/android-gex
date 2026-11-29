@@ -1217,6 +1217,11 @@ impl Drop for File {
 }
 
 impl FileHandle for File {
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         match &self.node {
             Node::File(_, "trace") | Node::CpuFile(_, _, "trace") => {
@@ -1592,6 +1597,11 @@ fn may(meta: &Metadata, flags: u64) -> bool {
 }
 
 impl FileSystem for TraceFs {
+    /// The one tree: made again as it starts (what was traced is not kept).
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::FS_TRACEFS)
+    }
+
     fn fs_type(&self) -> &'static str {
         "tracefs"
     }

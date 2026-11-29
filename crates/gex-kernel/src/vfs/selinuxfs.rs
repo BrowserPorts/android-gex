@@ -282,6 +282,15 @@ impl SelinuxFs {
 }
 
 impl FileSystem for SelinuxFs {
+    /// Over the kernel's server (carried apart): nothing of its own. One
+    /// over a server of its own (a test's) is refused.
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        if !Arc::ptr_eq(&self.server, &crate::selinux::kernel_server()) {
+            return Err(crate::snap::Refused::new("a selinuxfs over a server other than the kernel's"));
+        }
+        Ok(crate::snap::FS_SELINUXFS)
+    }
+
     fn fs_type(&self) -> &'static str {
         "selinuxfs"
     }

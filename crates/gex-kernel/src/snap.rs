@@ -89,6 +89,10 @@ pub const FS_CGROUP1: Kind = 106;
 pub const FS_CGROUP2: Kind = 107;
 /// bpffs: its pins (directories, links, and objects by their numbers).
 pub const FS_BPF: Kind = 108;
+/// tracefs (its one tree; what it traced is not kept) and selinuxfs (over
+/// the kernel's security server, carried apart).
+pub const FS_TRACEFS: Kind = 109;
+pub const FS_SELINUXFS: Kind = 110;
 
 /// Why a snapshot could not be taken or read: what stopped it, as a
 /// person reading the error needs it ("a binder thread with a reply
