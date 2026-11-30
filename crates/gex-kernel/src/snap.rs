@@ -79,6 +79,9 @@ pub const KIND_INET: Kind = 21;
 /// An inotify instance: its watches (their filesystems by the mounts'
 /// numbers) and unread events.
 pub const KIND_INOTIFY: Kind = 22;
+/// A TUN or TAP queue: its device by index (the device table is carried
+/// apart).
+pub const KIND_TUN: Kind = 23;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;

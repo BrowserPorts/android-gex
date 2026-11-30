@@ -949,6 +949,10 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let h = gex_kernel::vsock::unsnap(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_TUN => {
+            let h = gex_kernel::tun::TunFile::unsnap(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
         gex_kernel::snap::KIND_INOTIFY => {
             let h = gex_kernel::inotify::Inotify::unsnap_ref(ir, cx).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)

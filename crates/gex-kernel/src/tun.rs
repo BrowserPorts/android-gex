@@ -114,6 +114,22 @@ impl TunFile {
         Arc::new(TunFile { st: Mutex::new(State { dev: None, ifindex: None, sndbuf: i32::MAX, vnet_hdr_sz: 10 }), queue: crate::wait::Queue::new(), node })
     }
 
+    /// A queue as a snapshot wrote it ([`FileHandle::snap`]): its device
+    /// by index (the device table, carried apart, counts it among its
+    /// queues), and the node it was opened through as it was then.
+    pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+        let dev = if r.bool()? { Some(r.u32()?) } else { None };
+        let ifindex = if r.bool()? { Some(r.u32()?) } else { None };
+        let (sndbuf, vnet_hdr_sz) = (r.i32()?, r.i32()?);
+        let node: Option<crate::vfs::devices::NodeMeta> = if r.bool()? {
+            let meta = Metadata::unsnap(r)?;
+            Some(Arc::new(move || meta.clone()))
+        } else {
+            None
+        };
+        Ok(Arc::new(TunFile { st: Mutex::new(State { dev, ifindex, sndbuf, vnet_hdr_sz }), queue: crate::wait::Queue::new(), node }))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -568,6 +584,24 @@ impl Drop for TunFile {
 }
 
 impl FileHandle for TunFile {
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let st = self.lock();
+        for v in [st.dev, st.ifindex] {
+            w.bool(v.is_some());
+            if let Some(v) = v {
+                w.u32(v);
+            }
+        }
+        w.i32(st.sndbuf);
+        w.i32(st.vnet_hdr_sz);
+        drop(st);
+        w.bool(self.node.is_some());
+        if let Some(node) = &self.node {
+            node().snap(w);
+        }
+        Ok(crate::snap::KIND_TUN)
+    }
+
     /// `tun_do_read`: one packet a read. None ever comes here (see the
     /// module's notes): `EAGAIN`, which a blocking read waits on.
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
