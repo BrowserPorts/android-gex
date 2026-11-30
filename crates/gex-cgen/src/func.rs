@@ -1520,9 +1520,6 @@ impl FnUnit {
                         e.forget_flags();
                     }
                     e.flush();
-                    if exp("NORETPOLL") {
-                        e.safepoint(&format!("0x{t:x}ull"));
-                    }
                     // A tail call does not pass through a loop back-edge or
                     // the root, so it polls (returns no longer do).
                     e.safepoint(&format!("0x{t:x}ull"));
