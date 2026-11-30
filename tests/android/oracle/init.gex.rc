@@ -37,15 +37,6 @@ on early-init
     # the image's build properties set neither): the emulator's 420 for a
     # 1080-wide phone, as GEX_VIRTIO_GPU=1080x1920 makes the display.
     setprop qemu.sf.lcd_density 420
-    # No compiling at first boot. Its dexopt of every package (116, by
-    # dex2oat64 run translated, on system_server's main thread in
-    # UpdatePackagesIfNeeded) outlasted boot b121's two hours, and with /data
-    # in memory (boot.sh without DATA) every boot is a first boot. `skip` is
-    # ArtService's compiler filter for none (pm.dexopt.<reason>); the
-    # packages run from their dex, and are compiled later as a device
-    # configured so would compile them: with /data kept (DATA), what is
-    # compiled then is there at the next boot.
-    setprop pm.dexopt.first-boot skip
 
 # With guest rendering (bootconfig.swiftshader: minigbm's buffers, the
 # composer drawing them itself) the composer finds its displays through
