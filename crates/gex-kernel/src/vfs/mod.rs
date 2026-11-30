@@ -1248,6 +1248,13 @@ impl Moved {
 
 /// A mounted filesystem.
 pub trait FileSystem: Send + Sync {
+    /// Whether it keeps POSIX ACLs (`IS_POSIXACL`): stored by it as the
+    /// attributes [`crate::posix_acl::ACCESS`] and `DEFAULT`, with the
+    /// VFS's rules above it.
+    fn posix_acl(&self) -> bool {
+        false
+    }
+
     /// The address its inotify keys name it by ([`crate::inotify::Key::fs`]),
     /// for a filesystem whose changes are watched; a snapshot numbers it
     /// through its mounts, and a restore says the restored one's.
@@ -3048,6 +3055,17 @@ impl Namespace {
         }
         let (fs, rel) = self.resolve(&abs)?;
         fs.xattr(&rel, op)
+    }
+
+    /// Whether the filesystem `path` is in keeps POSIX ACLs, a final
+    /// symlink followed with `follow`.
+    pub fn posix_acl(&self, path: &str, follow: bool) -> bool {
+        let abs = normalize(path, &self.cwd);
+        match self.resolve_walked(&abs, follow) {
+            Ok(Some((fs, _))) => fs.posix_acl(),
+            Ok(None) => self.resolve(&abs).is_ok_and(|(fs, _)| fs.posix_acl()),
+            Err(_) => false,
+        }
     }
 
     /// [`FileSystem::chown`] of `path`, a final symlink followed with

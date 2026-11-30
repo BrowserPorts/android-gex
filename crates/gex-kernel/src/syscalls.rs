@@ -4115,18 +4115,16 @@ impl PathIo<'_> {
             // killed with the descriptor open, from a process that had this
             // pid (pids repeat from run to run). The next number, then.
             let mut tries = 0;
+            let (cmode, lists) = self.create_mode(&format!("{}/f", p.trim_end_matches('/')), mode & 0o7777, false);
             let (tmp, (h, dev)) = loop {
                 let n = self.tmpfiles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let tmp = format!("{}/.gex-tmpfile-{}-{}", p.trim_end_matches('/'), self.pid, n);
-                match self.ns.open_mode_on(
-                    &tmp,
-                    oflags::O_RDWR | oflags::O_CREAT | oflags::O_EXCL,
-                    mode & 0o7777 & !self.fs.umask(),
-                ) {
+                match self.ns.open_mode_on(&tmp, oflags::O_RDWR | oflags::O_CREAT | oflags::O_EXCL, cmode) {
                     Err(Errno::EEXIST) if tries < 256 => tries += 1,
                     r => break (tmp, r?),
                 }
             };
+            self.acl_new(&tmp, lists);
             on = dev;
             // Kept named (not unlinked here) so `/proc/self/fd/N` resolves to the
             // file and the `linkat(..., AT_SYMLINK_FOLLOW)` idiom can hardlink it
@@ -4159,12 +4157,17 @@ impl PathIo<'_> {
             // O_CREAT's mode, less the umask, as Linux makes the file.
             // (Whether it makes one is looked at only where a new file
             // will want a label.)
-            let makes = flags & oflags::O_CREAT != 0 && crate::selinux::loaded() && self.ns.metadata_nofollow(&p).is_err();
+            // A new file's mode: less the umask, or held to its directory's
+            // default ACL, which it then takes ([`Self::create_mode`]).
+            let creating = flags & oflags::O_CREAT != 0 && self.ns.metadata_nofollow(&p).is_err();
+            let makes = creating && crate::selinux::loaded();
+            let (cmode, lists) = if creating { self.create_mode(&p, mode & 0o7777, false) } else { (mode & 0o7777 & !self.fs.umask(), None) };
             let h;
-            (h, on) = self.ns.open_mode_on(&p, flags, mode & 0o7777 & !self.fs.umask())?;
+            (h, on) = self.ns.open_mode_on(&p, flags, cmode)?;
             if makes {
                 self.label_new(&p);
             }
+            self.acl_new(&p, lists);
             // O_DIRECTORY on what is not one: ENOTDIR (mv's and find's test
             // of whether a name is a directory)
             if flags & oflags::O_DIRECTORY != 0 && h.metadata()?.file_type != FileType::Directory {
@@ -4527,16 +4530,20 @@ impl PathIo<'_> {
             let ask = if uid == 0 { mode & X } else { mode };
             return self.ns.access(&p, ask).map(|_| 0);
         };
-        // `acl_permission_check`.
+        // `acl_permission_check`: the owner's bits; for anyone else, an
+        // access ACL where the group class grants something (`check_acl`),
+        // else the group's or others' bits.
         let perm = md.mode & 0o7777;
-        let bits = if uid == owner {
-            perm >> 6
-        } else if gid == group || self.creds.groups().contains(&group) {
-            perm >> 3
+        let in_group = |g: u32| gid == g || self.creds.groups().contains(&g);
+        let granted = if uid == owner {
+            mode & !((perm >> 6) & 7) == 0
+        } else if let Some(l) = (perm & 0o070 != 0).then(|| self.acl_of(&p, crate::posix_acl::ACCESS)).flatten() {
+            l.permits(uid, &in_group, owner, group, mode)
         } else {
-            perm
-        } & 7;
-        if mode & !bits == 0 {
+            let bits = if in_group(group) { perm >> 3 } else { perm } & 7;
+            mode & !bits == 0
+        };
+        if granted {
             return Ok(0);
         }
         let has = |c: u64| caps & c != 0;
@@ -4710,8 +4717,10 @@ impl PathIo<'_> {
         if self.ns.metadata_nofollow(&p).is_ok() {
             return Err(Errno::EEXIST);
         }
-        self.ns.mkdir(&p, mode & !self.fs.umask())?;
+        let (cmode, lists) = self.create_mode(&p, mode & 0o7777, true);
+        self.ns.mkdir(&p, cmode)?;
         self.label_new(&p);
+        self.acl_new(&p, lists);
         Ok(0)
     }
 
@@ -4727,12 +4736,13 @@ impl PathIo<'_> {
         if self.ns.metadata_nofollow(&p).is_ok() {
             return Err(Errno::EEXIST);
         }
-        let perm = mode & 0o7777 & !self.fs.umask();
+        let (perm, lists) = self.create_mode(&p, mode & 0o7777, false);
         match mode & 0o170000 {
             // S_IFREG, or no type at all: an empty file.
             0 | 0o100000 => {
                 self.ns.open_mode(&p, oflags::O_CREAT | oflags::O_EXCL | oflags::O_WRONLY, perm)?;
                 self.label_new(&p);
+                self.acl_new(&p, lists);
                 Ok(0)
             }
             // S_IFCHR, S_IFBLK
@@ -4742,6 +4752,7 @@ impl PathIo<'_> {
                 }
                 self.ns.mknod(&p, perm | (kind & 0o060000), dev & 0xffff_ffff)?;
                 self.label_new(&p);
+                self.acl_new(&p, lists);
                 Ok(0)
             }
             // S_IFDIR: mkdir's to make.
@@ -5008,6 +5019,14 @@ impl PathIo<'_> {
                     self.ns.xattr(&f.path, true, op)
                 }
             };
+            if crate::posix_acl::is_acl_name(&name) {
+                let supports = !f.path.is_empty() && self.ns.posix_acl(&f.path, true);
+                let chmod = |mode: u32| match f.handle.chmod(mode) {
+                    Some(r) => r,
+                    None => self.ns.chmod(&f.path, mode),
+                };
+                return self.acl_xattr(m, &x, supports, f.handle.metadata(), &call, &chmod);
+            }
             if selinux {
                 let at = if f.path.is_empty() { None } else { self.ns.located(&f.path, true).ok() };
                 let unnamed = f.handle.metadata().ok();
@@ -5022,11 +5041,140 @@ impl PathIo<'_> {
             user_rules(md, &|mode| self.ns.access(&path, mode))?;
         }
         let call = |op: crate::vfs::XattrOp<'_>| self.ns.xattr(&path, form == 0, op);
+        if crate::posix_acl::is_acl_name(&name) {
+            let md = if form == 0 { self.ns.metadata(&path) } else { self.ns.metadata_nofollow(&path) };
+            let supports = self.ns.posix_acl(&path, form == 0);
+            return self.acl_xattr(m, &x, supports, md, &call, &|mode| self.ns.chmod(&path, mode));
+        }
         if selinux {
             let at = self.ns.located(&path, form == 0)?;
             return x.run(m, |op| Some(self.label_xattr(Some(at), None, op, &call))).unwrap_or(Err(Errno::EOPNOTSUPP));
         }
         x.run(m, |op| Some(call(op))).unwrap_or(Err(Errno::EOPNOTSUPP))
+    }
+
+    /// `system.posix_acl_access` and `system.posix_acl_default`, as Linux's
+    /// VFS answers them above a filesystem that keeps them (`do_set_acl`,
+    /// `vfs_get_acl`, `vfs_remove_acl`, `set_posix_acl`): a list read whole
+    /// and held to `posix_acl_valid`; set or removed by the file's owner or
+    /// with `CAP_FOWNER`; a default list on a directory alone; an access
+    /// list that the mode can say kept as the mode only, and the mode made
+    /// what it says (its set-group-id bit cleared for a caller outside the
+    /// file's group without `CAP_FSETID`). A symlink has none.
+    fn acl_xattr(
+        &self,
+        m: &mut GuestMem<'_>,
+        x: &Xattr<'_>,
+        supports: bool,
+        md: Result<crate::vfs::Metadata, Errno>,
+        call: &dyn Fn(crate::vfs::XattrOp<'_>) -> Result<usize, Errno>,
+        chmod: &dyn Fn(u32) -> Result<(), Errno>,
+    ) -> SysResult {
+        use crate::posix_acl::{self as acl, Acl};
+        use crate::vfs::XattrOp;
+        const CAP_FOWNER: u64 = 3;
+        const CAP_FSETID: u64 = 4;
+        let r = x.run(m, |op| {
+            Some((|| -> Result<usize, Errno> {
+                let (name, value) = match op {
+                    XattrOp::Get { .. } => {
+                        if md.as_ref().is_ok_and(|md| md.file_type == FileType::Symlink) || !supports {
+                            return Err(Errno::EOPNOTSUPP);
+                        }
+                        return call(op);
+                    }
+                    XattrOp::Set { name, value, .. } => (name, Some(value)),
+                    XattrOp::Remove { name } => (name, None),
+                    XattrOp::List { .. } => return call(op),
+                };
+                let list = match value {
+                    Some(v) if !v.is_empty() => Acl::from_xattr(v)?,
+                    _ => None,
+                };
+                let md = md.clone()?;
+                if md.file_type == FileType::Symlink || !supports {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                if name == acl::DEFAULT && md.file_type != FileType::Directory {
+                    return if list.is_some() { Err(Errno::EACCES) } else { Ok(0) };
+                }
+                let (owner, group) = md.owner.unwrap_or((self.creds.uid(), self.creds.gid()));
+                if self.creds.uid() != owner && !self.creds.capable(CAP_FOWNER) {
+                    return Err(Errno::EPERM);
+                }
+                if let Some(l) = &list {
+                    l.valid()?;
+                }
+                // Removing what is not there is no error (a filesystem's
+                // `set_acl` of none).
+                let remove = || match call(XattrOp::Remove { name }) {
+                    Err(Errno::ENODATA) => Ok(0),
+                    r => r,
+                };
+                let Some(l) = list else { return remove() };
+                if name == acl::ACCESS {
+                    let (mut mode, more) = l.equiv_mode(md.mode);
+                    let in_group = self.creds.gid() == group || self.creds.groups().contains(&group);
+                    if !in_group && !self.creds.capable(CAP_FSETID) {
+                        mode &= !0o2000;
+                    }
+                    if mode & 0o7777 != md.mode & 0o7777 {
+                        chmod(mode & 0o7777)?;
+                    }
+                    if !more {
+                        return remove();
+                    }
+                }
+                call(XattrOp::Set { name, value: &l.to_xattr(), flags: 0 })
+            })())
+        });
+        r.unwrap_or(Err(Errno::EOPNOTSUPP))
+    }
+
+    /// The list of kind `name` (access or default) the file at `path` has,
+    /// where its filesystem keeps them.
+    fn acl_of(&self, path: &str, name: &str) -> Option<crate::posix_acl::Acl> {
+        if !self.ns.posix_acl(path, true) {
+            return None;
+        }
+        let size = self.ns.xattr(path, true, crate::vfs::XattrOp::Get { name, buf: &mut [] }).ok()?;
+        let mut buf = vec![0u8; size];
+        let n = self.ns.xattr(path, true, crate::vfs::XattrOp::Get { name, buf: &mut buf }).ok()?;
+        crate::posix_acl::Acl::from_xattr(&buf[..n]).ok().flatten()
+    }
+
+    /// `posix_acl_create`: the mode a file made at `path` with permission
+    /// bits `mode` has, and the lists it is to be given, from its
+    /// directory's default list; with none, the mode less the umask.
+    fn create_mode(&self, path: &str, mode: u32, dir: bool) -> (u32, Option<(Option<crate::posix_acl::Acl>, Option<crate::posix_acl::Acl>)>) {
+        let plain = (mode & !self.fs.umask(), None);
+        let parent = match path.trim_end_matches('/').rsplit_once('/') {
+            Some(("", _)) => "/",
+            Some((p, _)) => p,
+            None => ".",
+        };
+        let Some(def) = self.acl_of(parent, crate::posix_acl::DEFAULT) else { return plain };
+        let mut access = def.clone();
+        let (mode, more) = access.create_masq(mode);
+        (mode, Some((more.then_some(access), dir.then_some(def))))
+    }
+
+    /// Give a file just made the lists [`Self::create_mode`] said.
+    fn acl_new(&self, path: &str, lists: Option<(Option<crate::posix_acl::Acl>, Option<crate::posix_acl::Acl>)>) {
+        let Some((access, default)) = lists else { return };
+        for (name, l) in [(crate::posix_acl::ACCESS, access), (crate::posix_acl::DEFAULT, default)] {
+            if let Some(l) = l {
+                let _ = self.ns.xattr(path, false, crate::vfs::XattrOp::Set { name, value: &l.to_xattr(), flags: 0 });
+            }
+        }
+    }
+
+    /// `posix_acl_chmod`: a file's access list made its new mode's.
+    fn acl_chmod(&self, path: &str, mode: u32) {
+        if let Some(mut l) = self.acl_of(path, crate::posix_acl::ACCESS) {
+            l.chmod(mode);
+            let _ = self.ns.xattr(path, true, crate::vfs::XattrOp::Set { name: crate::posix_acl::ACCESS, value: &l.to_xattr(), flags: 0 });
+        }
     }
 
     /// The SID of the file at `path` as the policy now loaded labels it
@@ -5162,7 +5310,11 @@ impl PathIo<'_> {
             // The handle, when it can: no walk of the name it kept, and
             // what it is open on is not a symlink.
             if let Some(r) = f.handle.chmod(a[1] as u32) {
-                return r.map(|_| 0);
+                r?;
+                if !f.path.is_empty() {
+                    self.acl_chmod(&f.path, a[1] as u32);
+                }
+                return Ok(0);
             }
             (f.path.clone(), a[1] as u32, 0)
         } else {
@@ -5180,7 +5332,9 @@ impl PathIo<'_> {
         {
             return Err(Errno::EOPNOTSUPP);
         }
-        self.ns.chmod(&path, mode).map(|_| 0)
+        self.ns.chmod(&path, mode)?;
+        self.acl_chmod(&path, mode);
+        Ok(0)
     }
 
     /// `mount` or `umount2` ([`is_mount`]): the mount table, through its

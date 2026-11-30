@@ -148,6 +148,10 @@ impl Mount {
 }
 
 impl FileSystem for Mount {
+    fn posix_acl(&self) -> bool {
+        self.fs.posix_acl()
+    }
+
     fn watch_fs(&self) -> Option<usize> {
         self.fs.watch_fs()
     }

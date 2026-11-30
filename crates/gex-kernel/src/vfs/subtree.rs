@@ -33,6 +33,10 @@ impl Subtree {
 }
 
 impl FileSystem for Subtree {
+    fn posix_acl(&self) -> bool {
+        self.inner.posix_acl()
+    }
+
     fn watch_fs(&self) -> Option<usize> {
         self.inner.watch_fs()
     }

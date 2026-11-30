@@ -527,6 +527,12 @@ mod hostflag {
 }
 
 impl FileSystem for HostFs {
+    /// A host tree stands for a device's own filesystems (`/data`'s ext4
+    /// or f2fs), which keep POSIX ACLs: in the host's attributes of its own.
+    fn posix_acl(&self) -> bool {
+        true
+    }
+
     fn watch_fs(&self) -> Option<usize> {
         Some(HostFs::watch_fs(self))
     }
@@ -1078,16 +1084,26 @@ pub mod host_xattr {
     /// labelled as the image was.
     const LABEL: &str = "security.selinux";
     const HOST_LABEL: &str = "user.gex.selinux";
+    /// Where a file's POSIX ACLs are kept (`system.` names the host does
+    /// not take from a program).
+    const HOST_ACL_ACCESS: &str = "user.gex.posix_acl_access";
+    const HOST_ACL_DEFAULT: &str = "user.gex.posix_acl_default";
 
     /// The host's name for the guest's attribute `name`.
     fn host_name(name: &str) -> Result<&str, Errno> {
         if name == LABEL {
             return Ok(HOST_LABEL);
         }
+        if name == crate::posix_acl::ACCESS {
+            return Ok(HOST_ACL_ACCESS);
+        }
+        if name == crate::posix_acl::DEFAULT {
+            return Ok(HOST_ACL_DEFAULT);
+        }
         xattr_name(name)?;
-        // The label's and the owner's own keeping are not the guest's
-        // to touch.
-        if name == HOST_LABEL || name == super::OWNER_ATTR {
+        // The label's, the lists' and the owner's own keeping are not the
+        // guest's to touch.
+        if name == HOST_LABEL || name == HOST_ACL_ACCESS || name == HOST_ACL_DEFAULT || name == super::OWNER_ATTR {
             return Err(Errno::EOPNOTSUPP);
         }
         Ok(name)
@@ -1146,7 +1162,15 @@ pub mod host_xattr {
                     mine.extend_from_slice(LABEL.as_bytes());
                     mine.push(0);
                 }
-                for name in all.split(|&c| c == 0).filter(|n| n.starts_with(b"user.") && *n != HOST_LABEL.as_bytes() && *n != super::OWNER_ATTR.as_bytes()) {
+                // Its lists by their own names.
+                for (host, acl) in [(HOST_ACL_ACCESS, crate::posix_acl::ACCESS), (HOST_ACL_DEFAULT, crate::posix_acl::DEFAULT)] {
+                    if all.split(|&c| c == 0).any(|n| n == host.as_bytes()) {
+                        mine.extend_from_slice(acl.as_bytes());
+                        mine.push(0);
+                    }
+                }
+                let ours = [HOST_LABEL, HOST_ACL_ACCESS, HOST_ACL_DEFAULT, super::OWNER_ATTR];
+                for name in all.split(|&c| c == 0).filter(|n| n.starts_with(b"user.") && !ours.iter().any(|o| o.as_bytes() == *n)) {
                     mine.extend_from_slice(name);
                     mine.push(0);
                 }
