@@ -3,6 +3,7 @@
 // listens on the unix socket SOCKET; gex connects the guest's virtio
 // "modem" port there, and each connection is the radio HAL's AT channel.
 // Copyright (C) 2026 Ryan Wilson, AGPL-3.0-only.
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -20,6 +21,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: gex-modem SOCKET\n");
     return 2;
   }
+  // A client that goes (the guest closing the port) must not end the
+  // modem when it next writes there: the emulator, which runs it in its
+  // own process, ignores SIGPIPE, as Cuttlefish's main means to.
+  std::signal(SIGPIPE, SIG_IGN);
   int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
   sockaddr_un a{};
   a.sun_family = AF_UNIX;

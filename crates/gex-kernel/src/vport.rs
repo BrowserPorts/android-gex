@@ -78,7 +78,7 @@ pub fn open(minor: u32, node: crate::vfs::devices::NodeMeta) -> Result<Arc<dyn F
     }
     let link = BACKEND.get().and_then(|b| b.connect(name));
     if link.is_none() {
-        crate::bpf::say_once(&format!("virtio port {name}: nothing on the host's end"));
+        eprintln!("[gex] virtio port {name}: nothing on the host's end (reads are end of file)");
     }
     Ok(Arc::new(Port {
         minor,

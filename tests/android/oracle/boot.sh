@@ -46,6 +46,13 @@
 # the image modules' alone (worth more of a small disk: an evicted image
 # is a whole program compiled again).
 #
+# GEX_MODEM, if set, is modem.sh's output: its modem simulator runs beside
+# gexc (in the boot's process group), behind the guest's virtio port named
+# "modem", for the image's radio HAL; its state (NVRAM, the SIM's files)
+# is kept in GEX_MODEM_STATE (OUT/modem-state) from boot to boot. Without
+# it the radio HAL finds no modem port and exits, and the phone app waits
+# for its service.
+#
 # DATA, if set, is a host directory that is the image's /data from boot to
 # boot (fstab.gex-keep), made the first time with the owner and mode
 # Android's /data has; it keeps POSIX ACLs, as a device's /data does. Remove
@@ -140,6 +147,16 @@ export GEX_EMULATOR_HOST=${GEX_EMULATOR_HOST:-1}
 # numbers every boot, so that libraries load where the cache has them.
 export GEX_DENSE=${GEX_DENSE:-1} GEX_LAZY_CATCH_UP=1 GEX_TIME_SCALE=${GEX_TIME_SCALE:-8} GEX_FIXED_RANDOM=1
 export GEX_CACHE_MAX_BYTES=${GEX_CACHE_MAX_BYTES:-10737418240}
+MODEM=
+if [ -n "${GEX_MODEM:-}" ]; then
+    GEX_MODEM=$(CDPATH='' cd -- "$GEX_MODEM" && pwd)
+    export GEX_MODEM_ARTIFACTS="$GEX_MODEM/artifacts"
+    export GEX_MODEM_STATE=${GEX_MODEM_STATE:-$OUT/modem-state}
+    mkdir -p "$GEX_MODEM_STATE"
+    # A unix socket's path is short on macOS (104 bytes).
+    MODEM=$(mktemp -d /tmp/gexmodem.XXXXXX)/s
+    export GEX_EMULATOR_MODEM="$MODEM"
+fi
 if [ -z "${GEX_CACHE_BUILD:-}" ] && name=$(sh "$HERE/cache-id.sh" "$GEXC" 2>/dev/null); then
     export GEX_CACHE_BUILD="$name"
 fi
@@ -149,8 +166,9 @@ fi
 # A shell without a terminal gives a background job no group of its own
 # (dash's `set -m` does nothing then), so on Linux setsid makes one.
 cd "$ROOT" || exit 1
-export GEXC CONFIG FIRST HERE LOGDIR ROOT LOG FSTAB DATA
-BODY='sleep 1000000 | exec "$GEXC" run --argv0 /firststage --uid 0 --mem64 --selinuxfs --bootconfig "$CONFIG" \
+export GEXC CONFIG FIRST HERE LOGDIR ROOT LOG FSTAB DATA GEX_MODEM MODEM OUT NAME
+BODY='if [ -n "$MODEM" ]; then "$GEX_MODEM/gex-modem" "$MODEM" 2>"$OUT/modem-$NAME.txt" & fi
+sleep 1000000 | exec "$GEXC" run --argv0 /firststage --uid 0 --mem64 --selinuxfs --bootconfig "$CONFIG" \
     --bind "$FIRST=/firststage" --bind "$FSTAB=/vendor/etc/fstab.ranchu" \
     --bind "$HERE/init.gex.rc=/init.ranchu.rc" --bind "$LOGDIR=/gexlog" ${DATA:+--bind "$DATA=/gexdata"} \
     --sysroot "$ROOT" "$FIRST" 2>"$LOG"'
@@ -205,4 +223,5 @@ while kill -0 "$GROUP" 2>/dev/null; do
     if [ -z "$pid" ] && [ "$t" -ge 30 ]; then stop "gexc is not running"; break; fi
 done
 wait "$GROUP" 2>/dev/null
+[ -n "$MODEM" ] && rm -rf "$(dirname "$MODEM")"
 echo "boot $NAME ended after $(($(date +%s) - start))s" | tee -a "$WATCH"
