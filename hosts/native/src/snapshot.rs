@@ -995,6 +995,8 @@ fn restore_into(k: &mut gex_kernel::syscalls::Kernel, memory: &gex_mem::GuestMem
     drop(mm);
     let f = std::fs::File::open(mem_file).with_context(|| mem_file.display().to_string())?;
     read_memory(memory, &mut std::io::BufReader::with_capacity(1 << 20, f)).with_context(|| mem_file.display().to_string())?;
+    // Two views of one memory, one again now that the bytes are back.
+    k.mem.lock().realias();
 
     // Descriptors: the host's streams it has already; host files
     // opened again by path, at their offsets; what another process made

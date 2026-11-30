@@ -625,6 +625,11 @@ impl std::fmt::Debug for HostPages {
 struct Aliases {
     host: Option<HostAlias>,
     ranges: Vec<(u64, u64)>,
+    /// The same, as pairs: each range made one with another (its start,
+    /// the other's, the length), for a snapshot to make them one again.
+    pairs: Vec<(u64, u64, u64)>,
+    /// Pairs a restore has yet to make one ([`MemoryMap::realias`]).
+    pending: Vec<(u64, u64, u64)>,
 }
 
 impl Clone for Aliases {
@@ -642,6 +647,8 @@ impl std::fmt::Debug for Aliases {
 /// The process's address space.
 /// The snapshot section of a memory map ([`MemoryMap::snap`]).
 const SNAP_MAP: u32 = 0x4d41_5000;
+/// The ranges of a map made one with another ([`Aliases::pairs`]).
+const SNAP_ALIASES: u32 = 0x414c_4900;
 
 #[derive(Debug, Clone)]
 pub struct MemoryMap {
@@ -1005,9 +1012,6 @@ impl MemoryMap {
         if !self.uffd.regs.is_empty() || !self.uffd.missing.all().is_empty() {
             return Err(Refused::new("a memory map with userfaultfd ranges"));
         }
-        if !self.aliases.ranges.is_empty() {
-            return Err(Refused::new("a memory map with two views of one memory"));
-        }
         if !self.host_data.is_empty() || !self.host_live.is_empty() {
             return Err(Refused::new("a memory map with the host's data views"));
         }
@@ -1067,6 +1071,17 @@ impl MemoryMap {
             ranges(w, &self.fixed_only);
             w.u64(self.take_end);
             Ok(())
+        })?;
+        // Two views of one memory: which ranges are one with which, made
+        // one again once the memory is back ([`MemoryMap::realias`]).
+        w.section(SNAP_ALIASES, 1, |w| {
+            w.len_of(self.aliases.pairs.len());
+            for &(d, s, n) in &self.aliases.pairs {
+                w.u64(d);
+                w.u64(s);
+                w.u64(n);
+            }
+            Ok(())
         })
     }
 
@@ -1119,6 +1134,10 @@ impl MemoryMap {
         self.fixed_only = ranges(&mut b)?;
         self.take_end = b.u64()?;
         b.end("memory map")?;
+        // Which ranges were one, made one again once the memory is back.
+        let mut a = r.expect(SNAP_ALIASES, 1, "two views of one memory")?;
+        let n = a.len_of()?;
+        self.aliases.pending = (0..n).map(|_| Ok((a.u64()?, a.u64()?, a.u64()?))).collect::<Result<_, crate::snap::Refused>>()?;
         self.publish();
         Ok(())
     }
@@ -1139,8 +1158,12 @@ impl MemoryMap {
         if let Some(p) = &mut fresh.perms {
             p.at = None;
         }
-        // The same memory: the host's answer for it holds.
+        // The same memory: the host's answer for it holds, and so do its
+        // ways of giving pages back and mapping them twice (a restore's
+        // map is renewed after the host set them).
         fresh.resident = self.resident.take();
+        fresh.pages = std::mem::take(&mut self.pages);
+        fresh.aliases.host = self.aliases.host.take();
         *self = fresh;
         self.publish();
     }
@@ -2978,7 +3001,18 @@ impl MemoryMap {
         }
         self.aliases.ranges.push((lo, hi));
         self.aliases.ranges.push((from, from + (hi - lo)));
+        self.aliases.pairs.push((lo, from, hi - lo));
         hi - lo
+    }
+
+    /// Make one again what a snapshot said was one ([`Self::unsnap`]), once
+    /// the memory is back: each pair's destination takes its source's
+    /// pages, which hold the same bytes. What the host cannot make one
+    /// stays two copies, kept in step at system calls as before.
+    pub fn realias(&mut self) {
+        for (d, s, n) in std::mem::take(&mut self.aliases.pending) {
+            self.alias_pages(d, s, n);
+        }
     }
 
     /// Give every host page of `[start, end)` that is one with another
@@ -3010,6 +3044,25 @@ impl MemoryMap {
             }
         }
         self.aliases.ranges = keep;
+        // The pairs, less what either side lost: of each, the offsets at
+        // which neither side is in [lo, hi).
+        let mut pairs = Vec::with_capacity(self.aliases.pairs.len());
+        for &(d, s, n) in &self.aliases.pairs {
+            let cut = |base: u64| (lo.saturating_sub(base).min(n), hi.saturating_sub(base).min(n));
+            let mut gone = [cut(d), cut(s)];
+            gone.sort_unstable();
+            let mut at = 0;
+            for (a, b) in gone {
+                if a > at {
+                    pairs.push((d + at, s + at, a - at));
+                }
+                at = at.max(b);
+            }
+            if at < n {
+                pairs.push((d + at, s + at, n - at));
+            }
+        }
+        self.aliases.pairs = pairs;
     }
 
     /// What the map holds, for a debug line on a memory's growth: its
@@ -4035,6 +4088,30 @@ mod tests {
         let mut c = m.clone();
         assert_eq!(c.alias_page(), None);
         assert_eq!(c.alias_pages(0x3000_0000, 0x4000_0000, 0x4000), 0);
+    }
+
+    /// The pairs a snapshot keeps follow what is broken of either side:
+    /// a host page of the destination given back takes its pair's page out,
+    /// and so does one of the source; a snapshot's restore makes the rest
+    /// one again, pair by pair.
+    #[test]
+    fn alias_pairs_follow_what_is_broken() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut m = MemoryMap::new(0x40_1000);
+        m.set_host_alias(alias_host(&log));
+        assert_eq!(m.alias_pages(0x1000_0000, 0x2000_0000, 0x10000), 0x10000);
+        assert_eq!(m.aliases.pairs, [(0x1000_0000, 0x2000_0000, 0x10000)]);
+        // The destination's second host page, and the source's fourth.
+        m.insert(0x1000_0000, 0x1001_0000, prot::READ, "a");
+        m.insert(0x2000_0000, 0x2001_0000, prot::READ, "b");
+        m.unmap(0x1000_4000, 0x4000).unwrap();
+        m.unmap(0x2000_c000, 0x4000).unwrap();
+        assert_eq!(m.aliases.pairs, [(0x1000_0000, 0x2000_0000, 0x4000), (0x1000_8000, 0x2000_8000, 0x4000)]);
+        // What a snapshot's restore makes one again.
+        log.lock().unwrap().clear();
+        m.aliases.pending = m.aliases.pairs.clone();
+        m.realias();
+        assert_eq!(*log.lock().unwrap(), ["alias 0x10000000 0x20000000 0x4000", "alias 0x10008000 0x20008000 0x4000"]);
     }
 
     #[test]
