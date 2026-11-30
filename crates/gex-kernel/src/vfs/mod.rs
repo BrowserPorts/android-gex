@@ -1248,6 +1248,13 @@ impl Moved {
 
 /// A mounted filesystem.
 pub trait FileSystem: Send + Sync {
+    /// The address its inotify keys name it by ([`crate::inotify::Key::fs`]),
+    /// for a filesystem whose changes are watched; a snapshot numbers it
+    /// through its mounts, and a restore says the restored one's.
+    fn watch_fs(&self) -> Option<usize> {
+        None
+    }
+
     /// This filesystem as a snapshot keeps it, and the kind it was written
     /// as (`crate::snap::FS_*`): refused for a kind snapshots do not carry
     /// yet.
@@ -2343,9 +2350,13 @@ impl Vfs {
         let n = r.len_of()?;
         for _ in 0..n {
             let at = r.str()?.to_string();
+            let watch = if r.bool()? { Some(r.u32()?) } else { None };
             if r.bool()? {
                 let kind = r.u16()?;
                 let fs = unsnap_fs(kind, &mut crate::snap::R::new(r.bytes()?), cx).map_err(|e| Refused::new(format!("the mount at {at}: {}", e.0)))?;
+                if let (Some(id), Some(a)) = (watch, fs.watch_fs()) {
+                    cx.note_watch_fs(id, a);
+                }
                 self.mount(&at, fs);
             } else {
                 let fs_type = r.str()?.to_string();
@@ -2353,6 +2364,10 @@ impl Vfs {
                 let here = self.mount_table().into_iter().any(|m| m.at == at && m.fs_type == fs_type);
                 if !here {
                     return Err(Refused::new(format!("the mount at {at} ({fs_type}): not carried ({why}), and this run has none of its own there")));
+                }
+                // The run's own filesystem there is the one its watches name.
+                if let (Some(id), Some(a)) = (watch, self.mounted_at(&at).and_then(|fs| fs.watch_fs())) {
+                    cx.note_watch_fs(id, a);
                 }
             }
         }
@@ -2491,6 +2506,14 @@ impl Namespace {
         w.len_of(self.mounts.len());
         for (at, fs) in &self.mounts {
             w.str(at);
+            // The number its inotify watches name it by.
+            match fs.watch_fs() {
+                Some(a) => {
+                    w.bool(true);
+                    w.u32(ids.of_addr(crate::inotify::watch_fs_slot(a)).0);
+                }
+                None => w.bool(false),
+            }
             let mut inner = crate::snap::W::new();
             match fs.snap(&mut inner, ids) {
                 Ok(kind) => {

@@ -148,6 +148,10 @@ impl Mount {
 }
 
 impl FileSystem for Mount {
+    fn watch_fs(&self) -> Option<usize> {
+        self.fs.watch_fs()
+    }
+
     /// Its source and flags, and the filesystem it holds by its number in
     /// `ids` (one mounted in two places is one filesystem again), written
     /// once with its own kind.

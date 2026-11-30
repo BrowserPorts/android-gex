@@ -2709,6 +2709,10 @@ impl TmpFs {
 }
 
 impl FileSystem for TmpFs {
+    fn watch_fs(&self) -> Option<usize> {
+        Some(fs_key(&self.inner))
+    }
+
     /// The tree ([`TmpFs::snap_tree`]).
     fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
         self.snap_tree(w, ids)?;

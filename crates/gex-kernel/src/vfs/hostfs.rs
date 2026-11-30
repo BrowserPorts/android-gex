@@ -517,6 +517,10 @@ mod hostflag {
 }
 
 impl FileSystem for HostFs {
+    fn watch_fs(&self) -> Option<usize> {
+        Some(HostFs::watch_fs(self))
+    }
+
     /// Its root on the host and whether it is read-only: what it holds is
     /// the host's files, which are still there for a restore on this host.
     fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {

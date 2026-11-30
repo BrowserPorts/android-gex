@@ -76,6 +76,9 @@ pub const KIND_VSOCK: Kind = 19;
 pub const KIND_UFFD: Kind = 20;
 /// An inet socket (TCP or UDP): a live connection comes back reset.
 pub const KIND_INET: Kind = 21;
+/// An inotify instance: its watches (their filesystems by the mounts'
+/// numbers) and unread events.
+pub const KIND_INOTIFY: Kind = 22;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;
@@ -616,4 +619,10 @@ pub trait Restore {
     fn desc(&mut self, r: &mut R<'_>) -> Result<std::sync::Arc<crate::file::OpenFile>, Refused>;
     /// The socket names of the kernel being restored.
     fn socket_names(&self) -> std::sync::Arc<crate::unix::SocketNames>;
+    /// A restored filesystem's inotify key address, by the number the
+    /// snapshot's mounts gave it ([`crate::vfs::FileSystem::watch_fs`]).
+    fn note_watch_fs(&mut self, _id: u32, _addr: usize) {}
+    fn watch_fs(&self, _id: u32) -> Option<usize> {
+        None
+    }
 }

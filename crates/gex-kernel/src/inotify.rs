@@ -240,6 +240,77 @@ pub fn create() -> i32 {
     id
 }
 
+/// Instance `id` as a snapshot keeps it: its next watch number, its watches
+/// (each inode's filesystem by `fs_id`, the snapshot's number for it, which
+/// refuses a filesystem not among the mounts), and its unread events.
+pub fn snap_instance(id: i32, w: &mut crate::snap::W, fs_id: &mut dyn FnMut(usize) -> Option<u32>) -> Result<(), crate::snap::Refused> {
+    let reg = registry();
+    let inst = reg.instances.get(&id).ok_or_else(|| crate::snap::Refused::new(format!("inotify instance {id} gone")))?;
+    w.i32(inst.next_wd);
+    w.len_of(inst.watches.len());
+    for (&wd, watch) in &inst.watches {
+        w.i32(wd);
+        w.u32(watch.mask);
+        w.bool(watch.key.is_some());
+        if let Some(k) = watch.key {
+            let fsid = fs_id(k.fs).ok_or_else(|| crate::snap::Refused::new("an inotify watch on a filesystem no mount holds"))?;
+            w.u32(fsid);
+            w.u64(k.ino);
+        }
+    }
+    w.len_of(inst.events.len());
+    for e in &inst.events {
+        w.i32(e.wd);
+        w.u32(e.mask);
+        w.u32(e.cookie);
+        w.bool(e.name.is_some());
+        if let Some(n) = &e.name {
+            w.str(n);
+        }
+    }
+    w.bool(inst.overflowed);
+    Ok(())
+}
+
+/// A new instance as [`snap_instance`] wrote one, each watch's filesystem
+/// by `fs_key` (the restored filesystem's key address by its number).
+pub fn unsnap_instance(r: &mut crate::snap::R<'_>, fs_key: &dyn Fn(u32) -> Option<usize>) -> Result<i32, crate::snap::Refused> {
+    let next_wd = r.i32()?;
+    let mut watches = BTreeMap::new();
+    for _ in 0..r.len_of()? {
+        let (wd, m) = (r.i32()?, r.u32()?);
+        let key = if r.bool()? {
+            let fsid = r.u32()?;
+            let ino = r.u64()?;
+            Some(Key { fs: fs_key(fsid).ok_or_else(|| crate::snap::Refused::new(format!("an inotify watch on filesystem {fsid}, not restored")))?, ino })
+        } else {
+            None
+        };
+        watches.insert(wd, Watch { key, mask: m });
+    }
+    let mut events = VecDeque::new();
+    let mut bytes = 0;
+    for _ in 0..r.len_of()? {
+        let (wd, m, cookie) = (r.i32()?, r.u32()?, r.u32()?);
+        let name = if r.bool()? { Some(r.str()?.to_string()) } else { None };
+        let e = Event { wd, mask: m, cookie, name };
+        bytes += e.len();
+        events.push_back(e);
+    }
+    let overflowed = r.bool()?;
+    let mut reg = registry();
+    reg.next_id += 1;
+    let id = reg.next_id;
+    for (&wd, w) in &watches {
+        if let Some(k) = w.key {
+            reg.by_key.entry(k).or_default().push((id, wd));
+            WATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    reg.instances.insert(id, Instance { refs: 1, next_wd, watches, events, bytes, overflowed, queue: crate::wait::Queue::new() });
+    Ok(id)
+}
+
 /// One more holder of instance `id` (a descriptor handed to another process).
 pub fn dup(id: i32) -> SysResult {
     let mut reg = registry();
@@ -401,7 +472,35 @@ pub struct Inotify {
     pub remote: bool,
 }
 
+/// What a snapshot's [`crate::snap::Ids`] numbers a watched filesystem by:
+/// its key address made odd, so that it is no object's own (a tmpfs's key
+/// is its tree's address, which the tree's own snapshot numbers too).
+pub fn watch_fs_slot(addr: usize) -> usize {
+    addr | 1
+}
+
+/// What it numbers an instance by: its id, odd and below any address a
+/// filesystem's key is.
+fn instance_slot(id: i32) -> usize {
+    (id as usize) << 1 | 1
+}
+
 impl Inotify {
+    /// The instance a snapshot wrote ([`unsnap_instance`]), shared by its
+    /// number among the descriptions that held it.
+    pub fn unsnap_ref(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<std::sync::Arc<Inotify>, crate::snap::Refused> {
+        let n = r.u32()?;
+        if !r.bool()? {
+            let first = cx.shared(n).and_then(|o| o.downcast::<Inotify>().ok()).ok_or_else(|| crate::snap::Refused::new(format!("inotify instance {n} before it was written")))?;
+            dup(first.id).map_err(|e| crate::snap::Refused::new(format!("inotify instance {n}: {e:?}")))?;
+            return Ok(std::sync::Arc::new(Inotify { id: first.id, remote: false }));
+        }
+        let id = unsnap_instance(r, &|fsid| cx.watch_fs(fsid))?;
+        let i = std::sync::Arc::new(Inotify { id, remote: false });
+        cx.keep(n, i.clone());
+        Ok(i)
+    }
+
     /// A new instance where this module keeps them.
     pub fn new() -> Result<Inotify, Errno> {
         match remote() {
@@ -468,6 +567,24 @@ impl Drop for Inotify {
 }
 
 impl FileHandle for Inotify {
+    /// Its instance, the watches' filesystems by the numbers the mounts
+    /// gave them ([`crate::vfs::FileSystem::watch_fs`]).
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        if self.remote {
+            return Err(crate::snap::Refused::new("an inotify instance the global kernel holds"));
+        }
+        let (id, first) = ids.of_addr(instance_slot(self.id));
+        w.u32(id);
+        w.bool(first);
+        if first {
+            snap_instance(self.id, w, &mut |fs| match ids.of_addr(watch_fs_slot(fs)) {
+                (n, false) => Some(n),
+                _ => None,
+            })?;
+        }
+        Ok(crate::snap::KIND_INOTIFY)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         match (self.remote, remote()) {
             (true, Some(r)) => ret((r.read)(self.id, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32)),
@@ -545,6 +662,30 @@ mod tests {
             at += HEADER + len;
         }
         out
+    }
+
+    /// A snapshot carries an instance's watches, their filesystems
+    /// renumbered, and its unread events: the restored instance reads what
+    /// was queued, then hears the restored filesystem's changes, and the
+    /// old filesystem's are no longer its.
+    #[test]
+    fn an_instance_comes_back_from_its_snapshot() {
+        let id = create();
+        let (old_fs, new_fs) = (0x7000, 0x9000);
+        let dir = Key { fs: old_fs, ino: 3 };
+        let wd = add_watch(id, Some(dir), true, mask::CREATE).unwrap() as i32;
+        entry_event(dir, "before", None, mask::CREATE, 0, false);
+        let mut w = crate::snap::W::new();
+        snap_instance(id, &mut w, &mut |fs| (fs == old_fs).then_some(7)).unwrap();
+        let bytes = w.into_bytes();
+        let back = unsnap_instance(&mut crate::snap::R::new(&bytes), &|n| (n == 7).then_some(new_fs)).unwrap();
+        close(id);
+        entry_event(dir, "old", None, mask::CREATE, 0, false);
+        entry_event(Key { fs: new_fs, ino: 3 }, "after", None, mask::CREATE, 0, false);
+        assert_eq!(events(back), vec![(wd, mask::CREATE, 0, "before".into()), (wd, mask::CREATE, 0, "after".into())]);
+        // The next watch takes the next number, as it would have.
+        assert_eq!(add_watch(back, Some(Key { fs: new_fs, ino: 4 }), false, mask::MODIFY).unwrap() as i32, wd + 1);
+        close(back);
     }
 
     #[test]

@@ -33,6 +33,10 @@ impl Subtree {
 }
 
 impl FileSystem for Subtree {
+    fn watch_fs(&self) -> Option<usize> {
+        self.inner.watch_fs()
+    }
+
     /// Its directory, and the filesystem it is in by its number in `ids`
     /// (written once, with its kind, where first met).
     fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {

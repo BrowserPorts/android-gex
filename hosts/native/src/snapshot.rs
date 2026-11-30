@@ -762,6 +762,8 @@ struct Objects {
     /// Other objects handles share (a unix connection's directions), kept
     /// by the handles' own code ([`gex_kernel::snap::Restore`]).
     shared: std::collections::HashMap<u32, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Restored filesystems' inotify key addresses, by the mounts' numbers.
+    watch_fs: std::collections::HashMap<u32, usize>,
 }
 
 /// What a restore makes descriptions with: the kernel being restored and
@@ -804,6 +806,14 @@ impl gex_kernel::snap::Restore for DescCx<'_> {
     fn socket_names(&self) -> std::sync::Arc<gex_kernel::unix::SocketNames> {
         std::sync::Arc::clone(&self.k.socket_names)
     }
+
+    fn note_watch_fs(&mut self, id: u32, addr: usize) {
+        self.objs.watch_fs.insert(id, addr);
+    }
+
+    fn watch_fs(&self, id: u32) -> Option<usize> {
+        self.objs.watch_fs.get(&id).copied()
+    }
 }
 
 /// [`gex_kernel::snap::Restore`] over the objects alone: for what names no
@@ -828,6 +838,14 @@ impl gex_kernel::snap::Restore for ObjCx<'_> {
 
     fn socket_names(&self) -> std::sync::Arc<gex_kernel::unix::SocketNames> {
         std::sync::Arc::clone(&self.names)
+    }
+
+    fn note_watch_fs(&mut self, id: u32, addr: usize) {
+        self.objs.watch_fs.insert(id, addr);
+    }
+
+    fn watch_fs(&self, id: u32) -> Option<usize> {
+        self.objs.watch_fs.get(&id).copied()
     }
 }
 
@@ -921,6 +939,10 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
         }
         gex_kernel::snap::KIND_VSOCK => {
             let h = gex_kernel::vsock::unsnap(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
+        gex_kernel::snap::KIND_INOTIFY => {
+            let h = gex_kernel::inotify::Inotify::unsnap_ref(ir, cx).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
         gex_kernel::snap::KIND_INET => {
