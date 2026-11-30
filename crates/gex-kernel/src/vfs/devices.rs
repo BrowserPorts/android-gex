@@ -56,6 +56,9 @@ pub fn open_char(dev: u64, node: NodeMeta, flags: u64) -> Result<Arc<dyn FileHan
         return crate::goldfishpipe::open(node);
     }
     // A DMA-BUF heap's.
+    if major(dev) == crate::vport::MAJOR {
+        return crate::vport::open(minor(dev), node);
+    }
     if major(dev) == crate::dmaheap::MAJOR {
         return crate::dmaheap::open(minor(dev), node);
     }

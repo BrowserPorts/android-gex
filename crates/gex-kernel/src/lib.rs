@@ -52,6 +52,7 @@ pub mod goldfishas;
 pub mod goldfishpipe;
 pub mod goldfishsync;
 pub mod hwrng;
+pub mod vport;
 pub mod dmaheap;
 pub mod routes;
 pub mod block;

@@ -339,6 +339,11 @@ fn registry() -> &'static Mutex<Vec<Arc<Device>>> {
                 all.push(Arc::new(Device { subsystem: "tty".to_string(), name: format!("hvc{n}"), major: super::devfs::HVC_MAJOR, minor: n, mode: None, attrs: None }));
             }
         }
+        // The emulator's virtio-serial ports, when the host has some
+        // ([`crate::vport`]): `virtio-ports` devices with their names.
+        for (minor, node, name) in crate::vport::ports() {
+            all.push(Arc::new(Device { subsystem: "virtio-ports".to_string(), name: node, major: crate::vport::MAJOR, minor, mode: None, attrs: Some(Arc::new(crate::vport::Attrs(name))) }));
+        }
         // A virtio-gpu's minors, when there is one ([`crate::drm`]): the
         // render node first, as `drm_dev_register` adds them.
         for (name, minor) in crate::drm::minors() {
