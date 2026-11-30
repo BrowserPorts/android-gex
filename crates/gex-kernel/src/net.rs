@@ -921,6 +921,125 @@ impl Socket {
         Ok(())
     }
 
+    /// What a snapshot keeps of it ([`Self::unsnap_ref`]): its kind,
+    /// options, names, memberships, queued datagrams, ids, and whether it
+    /// listens. A connection's other end (the host's stack, or another
+    /// guest socket's transport) is not this kernel's to carry: a connected
+    /// TCP socket comes back reset (ECONNRESET once, then end of file and
+    /// EPIPE), as one whose peer went away, and a listener comes back with
+    /// no connections waiting. A socket the page's global kernel holds is
+    /// refused.
+    fn snap_state(&self, w: &mut crate::snap::W) -> Result<(), crate::snap::Refused> {
+        if self.remote.is_some() || self.moved().is_some() {
+            return Err(crate::snap::Refused::new("an inet socket the global kernel holds"));
+        }
+        let addr = |w: &mut crate::snap::W, a: Option<(u32, u16)>| {
+            w.bool(a.is_some());
+            if let Some((ip, port)) = a {
+                w.u32(ip);
+                w.u16(port);
+            }
+        };
+        w.bool(self.kind == Kind::Tcp);
+        let o = *self.opts.lock().unwrap_or_else(|e| e.into_inner());
+        w.u32(o.mark);
+        w.u32(o.priority);
+        w.u32(o.bound_dev_if);
+        w.bool(self.v6.load(Ordering::Relaxed));
+        w.bool(self.v6only.load(Ordering::Relaxed));
+        let mcast = self.mcast.lock().unwrap_or_else(|e| e.into_inner());
+        w.len_of(mcast.len());
+        for (v6, group, ifindex, local) in mcast.iter() {
+            w.bool(*v6);
+            w.bytes(group);
+            w.u32(*ifindex);
+            w.bytes(local);
+        }
+        drop(mcast);
+        addr(w, *self.peer.lock().unwrap());
+        addr(w, *self.local.lock().unwrap());
+        addr(w, *self.last_from.lock().unwrap());
+        let dgrams = self.dgrams.lock().unwrap();
+        w.len_of(dgrams.len());
+        for (d, from) in dgrams.iter() {
+            w.bytes(d);
+            addr(w, Some(*from));
+        }
+        drop(dgrams);
+        w.bool(self.nonblocking.load(Ordering::Relaxed));
+        w.bool(self.backlog.lock().unwrap().is_some());
+        let connected = self.transport.lock().unwrap().is_some();
+        w.bool(connected || self.aborted());
+        // Whether it holds its UDP port in the table.
+        let me = self.me.lock().unwrap().clone();
+        let port = self.local.lock().unwrap().map_or(0, |l| l.1);
+        w.bool(self.kind == Kind::Udp && self.ports.udp.lock().unwrap().get(&port).is_some_and(|p| p.ptr_eq(&me)));
+        w.u32(self.uid.load(Ordering::Relaxed));
+        w.u64(self.cgroup.load(Ordering::Relaxed));
+        w.bool(self.udp_connected.load(Ordering::Relaxed));
+        w.bool(self.bound_explicit.load(Ordering::Relaxed));
+        let pending = *self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        w.i32(pending.map_or(0, |e| e.0));
+        Ok(())
+    }
+
+    /// A socket as [`Self::snap_state`] wrote it, under this kernel's stack,
+    /// resolver and ports, by the snapshot's number for it.
+    pub fn unsnap_ref(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore, net: Arc<dyn NetStack>, resolver: Arc<Resolver>, ports: Arc<Ports>) -> Result<Arc<Socket>, crate::snap::Refused> {
+        let id = r.u32()?;
+        if !r.bool()? {
+            return cx.shared(id).and_then(|o| o.downcast::<Socket>().ok()).ok_or_else(|| crate::snap::Refused::new(format!("inet socket {id} before it was written")));
+        }
+        let addr = |r: &mut crate::snap::R<'_>| -> Result<Option<(u32, u16)>, crate::snap::Refused> { Ok(if r.bool()? { Some((r.u32()?, r.u16()?)) } else { None }) };
+        let kind = if r.bool()? { Kind::Tcp } else { Kind::Udp };
+        let s = Arc::new(Socket::new(kind, net, resolver, ports, None));
+        s.set_self();
+        *s.opts.lock().unwrap() = crate::bpfsock::SockOpts { mark: r.u32()?, priority: r.u32()?, bound_dev_if: r.u32()? };
+        s.v6.store(r.bool()?, Ordering::Relaxed);
+        s.v6only.store(r.bool()?, Ordering::Relaxed);
+        for _ in 0..r.len_of()? {
+            let v6 = r.bool()?;
+            let group: [u8; 16] = r.bytes()?.try_into().map_err(|_| crate::snap::Refused::new("a multicast group's length"))?;
+            let ifindex = r.u32()?;
+            let local: [u8; 4] = r.bytes()?.try_into().map_err(|_| crate::snap::Refused::new("a multicast address's length"))?;
+            s.mcast.lock().unwrap().push((v6, group, ifindex, local));
+        }
+        *s.peer.lock().unwrap() = addr(r)?;
+        let local = addr(r)?;
+        *s.last_from.lock().unwrap() = addr(r)?;
+        for _ in 0..r.len_of()? {
+            let d = r.bytes()?.to_vec();
+            let from = addr(r)?.unwrap_or((0, 0));
+            s.dgrams.lock().unwrap().push_back((d, from));
+        }
+        s.nonblocking.store(r.bool()?, Ordering::Relaxed);
+        let listening = r.bool()?;
+        let connected = r.bool()?;
+        let udp_port = r.bool()?;
+        s.uid.store(r.u32()?, Ordering::Relaxed);
+        s.cgroup.store(r.u64()?, Ordering::Relaxed);
+        s.udp_connected.store(r.bool()?, Ordering::Relaxed);
+        s.bound_explicit.store(r.bool()?, Ordering::Relaxed);
+        let pending = r.i32()?;
+        let taken = |e: Errno| crate::snap::Refused::new(format!("inet socket {id}: its port again: {e:?}"));
+        match local {
+            Some((ip, port)) if udp_port => s.udp_take(ip, port).map_err(taken)?,
+            Some((ip, port)) if listening => {
+                *s.local.lock().unwrap() = Some((ip, port));
+                s.listen().map_err(taken)?;
+            }
+            l => *s.local.lock().unwrap() = l,
+        }
+        if connected {
+            s.aborted.store(true, Ordering::Release);
+            *s.pending.lock().unwrap() = Some(Errno::ECONNRESET);
+        } else if pending != 0 {
+            *s.pending.lock().unwrap() = Some(Errno(pending));
+        }
+        cx.keep(id, s.clone());
+        Ok(s)
+    }
+
     /// Whether sock_diag destroyed it (TCP).
     pub fn aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
@@ -2231,6 +2350,16 @@ impl Socket {
 }
 
 impl FileHandle for Socket {
+    fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let (id, first) = ids.of_addr(self as *const Socket as usize);
+        w.u32(id);
+        w.bool(first);
+        if first {
+            self.snap_state(w)?;
+        }
+        Ok(crate::snap::KIND_INET)
+    }
+
     /// A socket is in the sockets' filesystem.
     fn fs_dev(&self) -> u64 {
         crate::vfs::anon_dev(crate::vfs::DevKey::Kind("sockfs"))

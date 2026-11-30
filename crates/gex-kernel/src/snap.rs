@@ -74,6 +74,8 @@ pub const KIND_BPF_PROG: Kind = 18;
 pub const KIND_VSOCK: Kind = 19;
 /// A userfaultfd: its features (its ranges are its map's).
 pub const KIND_UFFD: Kind = 20;
+/// An inet socket (TCP or UDP): a live connection comes back reset.
+pub const KIND_INET: Kind = 21;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;

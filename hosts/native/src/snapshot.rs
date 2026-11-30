@@ -923,6 +923,12 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let h = gex_kernel::vsock::unsnap(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_INET => {
+            let net = cx.k.net.clone().ok_or_else(|| anyhow!("{path}: an inet socket, and this run has no network"))?;
+            let (resolver, ports) = (cx.k.resolver.clone(), cx.k.ports.clone());
+            let h = gex_kernel::net::Socket::unsnap_ref(ir, cx, net, resolver, ports).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
         gex_kernel::snap::KIND_UFFD => {
             let u = gex_kernel::uffd::Uffd::unsnap(ir, cx.k.mem.shared()).map_err(re)?;
             gex_kernel::file::OpenFile::new(std::sync::Arc::new(u), path.to_string(), flags, readable, writable)
