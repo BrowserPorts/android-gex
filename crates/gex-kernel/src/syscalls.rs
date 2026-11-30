@@ -288,9 +288,9 @@ pub fn flush_perms(mem: &crate::mem::Mm, m: &mut GuestMem<'_>, pid: i32) {
         return;
     }
     let table = gex_abi::perm_table();
-    let t0 = std::time::Instant::now();
+    let t0 = perm_stats_on().then(std::time::Instant::now);
     let writes = mm.take_perm_writes();
-    if !writes.is_empty() {
+    if let Some(t0) = t0.filter(|_| !writes.is_empty()) {
         use std::sync::atomic::Ordering::Relaxed;
         PERM_STATS[0].fetch_add(1, Relaxed);
         PERM_STATS[1].fetch_add(writes.iter().map(|(_, b)| b.len() as u64).sum(), Relaxed);
@@ -312,6 +312,13 @@ pub fn flush_perms(mem: &crate::mem::Mm, m: &mut GuestMem<'_>, pid: i32) {
 /// it, their bytes, the nanoseconds working them out, and failed checks
 /// the host was asked about.
 pub static PERM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether `GEX_PERM_STATS` asks for [`PERM_STATS`] (read once): kept only
+/// then, as the timing is on the system-call path.
+pub fn perm_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GEX_PERM_STATS").is_some())
+}
 
 /// What a failed access check comes to ([`Kernel::access_fault`]).
 #[derive(Debug)]

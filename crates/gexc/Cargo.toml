@@ -34,4 +34,4 @@ big64 = ["gex-abi/big64"]
 # A diagnostic allocator: live heap bytes by what allocated them
 # (`gex_mem::alloc_tag`), said with GEX_HEAP_STATS. Every block costs a
 # header.
-alloc-tags = []
+alloc-tags = ["gex-mem/alloc-tags"]

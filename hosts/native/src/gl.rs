@@ -335,6 +335,9 @@ impl GlDevice {
 
     /// Run one batch, reading it out of guest memory and writing the reply back.
     fn submit(&self, m: &mut GuestMem<'_>, ring: u64) -> SysResult {
+        if !wait_meter_on() {
+            return self.submit_inner(m, ring);
+        }
         let t0 = std::time::Instant::now();
         let r = self.submit_inner(m, ring);
         wait_meter(t0.elapsed(), self.first_op.load(std::sync::atomic::Ordering::Relaxed));

@@ -2918,7 +2918,7 @@ fn run_thread_loop(
                 if let Some(signo) = other {
                     let detail = e.downcast_ref::<wasmtime::Trap>().map(|t| t.to_string()).unwrap_or_default();
                     let at = store.data().memory.clone().map(|m| read_u64(m.bytes(), (ctx_addr + ctx::PC as u64) as usize)).unwrap_or(0);
-                    if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+                    if trace_on::guest_fault() {
                         // A trap's signal goes to the handler at the PC last
                         // written back (a block's start), with no address:
                         // say which trap, and where in the wasm.
@@ -2945,7 +2945,7 @@ fn run_thread_loop(
                 if matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::MemoryOutOfBounds)) {
                     let action = store.data_mut().with_kernel(|k| k.signals.action(signal::SIGSEGV as u32));
                     // GEX_TRACE_SEGV=1: where (with GEX_WASM_BACKTRACE=1, the wasm frames).
-                    if std::env::var_os("GEX_TRACE_SEGV").is_some() {
+                    if trace_on::segv() > 0 {
                         eprintln!("gex: guest memory access out of bounds: {e:?}");
                         // The context's PC is the last one stored: the faulting block's entry, or near it.
                         if let Some(memory) = store.data().memory.clone() {
@@ -2953,7 +2953,7 @@ fn run_thread_loop(
                             eprintln!("gex: thread {} context pc {at:#x}", store.data().thread.tid);
                             let maps = store.data_mut().with_kernel(|k| k.mem.lock().proc_maps());
                             // GEX_TRACE_SEGV=2: the whole map, to place the registers.
-                            if std::env::var("GEX_TRACE_SEGV").as_deref() == Ok("2") {
+                            if trace_on::segv() == 2 {
                                 eprintln!("gex: guest maps:\n{maps}");
                                 // And the first words at each register that points into memory.
                                 let bytes = memory.bytes();
@@ -3260,6 +3260,42 @@ pub(crate) fn wasm_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("GEX_WASM_TRACE").is_some())
 }
 
+/// The trace switches, each read once: several are asked at every guest
+/// fault (ART's collector takes thousands a second) or translation miss,
+/// where reading the environment each time took its lock and copied.
+pub(crate) mod trace_on {
+    fn set(name: &str) -> bool {
+        std::env::var_os(name).is_some()
+    }
+
+    macro_rules! switch {
+        ($f:ident, $name:literal) => {
+            pub(crate) fn $f() -> bool {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| set($name))
+            }
+        };
+    }
+
+    switch!(guest_fault, "GEX_TRACE_GUEST_FAULT");
+    switch!(exit, "GEX_TRACE_EXIT");
+    switch!(guard, "GEX_TRACE_GUARD");
+    switch!(misses, "GEX_TRACE_MISSES");
+    switch!(oob, "GEX_TRACE_OOB");
+    switch!(wine32, "GEX_WINE32_TRACE");
+    switch!(verbose_objects, "GEX_VERBOSE_OBJECTS");
+
+    /// `GEX_TRACE_SEGV`: 0 unset, 2 for `2`, else 1.
+    pub(crate) fn segv() -> u8 {
+        static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *L.get_or_init(|| match std::env::var("GEX_TRACE_SEGV") {
+            Ok(v) if v == "2" => 2,
+            Ok(_) => 1,
+            Err(_) => 0,
+        })
+    }
+}
+
 /// A process's memory as another process's `process_vm_readv` and
 /// `process_vm_writev` reach it.
 struct PeerMemory(gex_mem::GuestMemory);
@@ -3477,7 +3513,7 @@ fn fork_process(store: &impl wasmtime::AsContext<Data = HostState>, req: ForkReq
     // The child's protection table, before it runs: its memory is new.
     child_kernel.flush_perms(&mut GuestMem::new(child_mem.bytes()));
 
-    if std::env::var_os("GEX_WASM_TRACE").is_some() {
+    if wasm_trace() {
         eprintln!(
             "gex: fork {pid}: copied {} MiB of the parent's memory and shared {} MiB copy-on-write in {:.2}s",
             copied >> 20,
@@ -3637,7 +3673,7 @@ fn run_child_thread(
             // process drops closes nothing), and whoever waits for them.
             locks.release_pid(pid, None);
             ready::notify();
-            if std::env::var_os("GEX_TRACE_EXIT").is_some() {
+            if trace_on::exit() {
                 eprintln!("[gex:{pid}] process finished: code {code}, wait status {wstatus:#x}");
             }
             // Through the table, so this process's own children -- if any are
@@ -5566,7 +5602,7 @@ fn trace_accerr(state: &mut HostState, what: &str, addr: u64, pc: u64, write: bo
 /// instruction runs again, its handler runs, or the process ends.
 fn access_fault(caller: &mut Caller<'_, HostState>, addr: u64, pc: u64, size: u32, write: bool) -> Result<()> {
     let memory = caller.data().memory.clone().ok_or_else(|| anyhow!("guest memory unavailable"))?;
-    if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+    if trace_on::guest_fault() {
         // What the translation of `pc` was made against and what is there
         // now: a fault in code changed since (a JIT's reused cache) shows
         // as an instruction that cannot make it, or a page whose directory
@@ -5621,7 +5657,7 @@ fn access_fault(caller: &mut Caller<'_, HostState>, addr: u64, pc: u64, size: u3
             state.resume_at = Some(pc);
         }
         gex_kernel::syscalls::AccessFault::Raised(gex_kernel::signal::Delivery::Resume(target)) => {
-            if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+            if trace_on::guest_fault() {
                 eprintln!("gex: {what} at {addr:#x} its page does not allow, at pc {pc:#x}: SIGSEGV to the handler at {target:#x}");
             }
             trace_accerr(state, what, addr, pc, write, "to the handler");
@@ -5646,7 +5682,7 @@ fn access_fault(caller: &mut Caller<'_, HostState>, addr: u64, pc: u64, size: u3
 /// A far transfer to a selector that is no code segment: #GP, which the
 /// guest sees as an access violation (Wine's hook) or SIGSEGV.
 fn far_fault(caller: &mut Caller<'_, HostState>, sel: u16, pc: u64) -> Result<()> {
-    if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+    if trace_on::guest_fault() {
         eprintln!("gex: far transfer to selector {sel:#x} in block {pc:#x}: #GP");
     }
     gp_fault(caller, pc, format!("a far transfer to selector {sel:#x}, which is no code segment"))
@@ -6286,7 +6322,7 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
             let raw = raw as u32;
             // `GEX_TRACE_GUEST_FAULT`: which instruction it was, said before
             // a handler of the guest's takes it and says less.
-            if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+            if trace_on::guest_fault() {
                 eprintln!("gex: illegal instruction {raw:#010x} at {pc:#x}");
             }
             // Code that ran on into a page that may not be run, or into
@@ -6853,7 +6889,7 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                 return Ok(());
             }
             if op == gex_abi::cache_op::FTAB_TIER1 {
-                if std::env::var_os("GEX_WASM_TRACE").is_some() {
+                if wasm_trace() {
                     let memory = caller.data().memory.clone();
                     let c = caller.data().thread.ctx_addr;
                     let sp = memory.map(|m| GuestMem::new(m.bytes()).read_u64(c + ctx::x(4) as u64).unwrap_or(0)).unwrap_or(0);
@@ -6889,7 +6925,7 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                 // A guard names its block in `pc` (and its module in `addr`);
                 // the native host retires the page either way.
                 let addr = if op == gex_abi::cache_op::GUARD_HIT { pc as u64 } else { addr as u64 };
-                if std::env::var_os("GEX_TRACE_GUARD").is_some() {
+                if trace_on::guard() {
                     eprintln!("[guard] {addr:#x} changed (block {:#x})", pc as u64);
                 }
                 let page = addr / gex_abi::DISPATCH_PAGE;
@@ -7354,7 +7390,7 @@ fn translate_once(caller: &mut Caller<'_, HostState>, pc: u64) -> Result<Option<
         };
         eprintln!("[gex] kuser: {folds} KUSER_SHARED_DATA access(es) folded translating {pc:#x} in {name}");
     }
-    if std::env::var_os("GEX_TRACE_MISSES").is_some() {
+    if trace_on::misses() {
         let (name, start) = caller
             .data_mut()
             .with_kernel(|k| k.mem.lock().vma_at(pc).map(|v| (v.name.clone(), v.start)).unwrap_or_default());
@@ -8585,7 +8621,7 @@ pub(crate) fn deliver_guest_fault_kind(caller: &mut Caller<'_, HostState>, code:
     let ctx_addr = caller.data().thread.ctx_addr;
     // GEX_TRACE_GUEST_FAULT: each fault the hook is given, with the
     // thread's mode and stack, and the wasm frames that raised it.
-    if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+    if trace_on::guest_fault() {
         let gm = GuestMem::new(memory.bytes());
         let cs = gm.read_u32(ctx_addr + ctx::CS as u64).unwrap_or(0);
         let sp = gm.read_u64(ctx_addr + ctx::SP as u64).unwrap_or(0);
@@ -8659,7 +8695,7 @@ fn drop_dead_teb_frames(caller: &Caller<'_, HostState>, memory: &gex_mem::GuestM
     let rsp = gm.read_u64(ctx_addr + ctx::SP as u64).unwrap_or(0);
     let (Ok(head), true) = (gm.read_u64(teb), teb != 0 && rsp != 0) else { return };
     if let Some(live) = gex_kernel::win::first_live_teb_frame(head, rsp, |f| gm.read_u64(f).ok()) {
-        if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+        if trace_on::guest_fault() {
             eprintln!("gex: guest fault: TEB exception frames {head:#x}..{live:#x} below rsp {rsp:#x} unlinked");
         }
         let _ = gm.write_u64(teb, live);
@@ -8672,7 +8708,7 @@ fn drop_dead_teb_frames(caller: &Caller<'_, HostState>, memory: &gex_mem::GuestM
 pub(crate) fn branch_not_executable(caller: &mut Caller<'_, HostState>, pc: u64) -> Result<i32> {
     // The process's own fault hook (Wine's ntdll.so, 32-bit Wine):
     // an access violation, executing (DEP).
-    if std::env::var_os("GEX_WINE32_TRACE").is_some() {
+    if trace_on::wine32() {
         if let Some(memory) = caller.data().memory.clone() {
             let gm = GuestMem::new(memory.bytes());
             let base = caller.data().thread.ctx_addr;
@@ -8686,7 +8722,7 @@ pub(crate) fn branch_not_executable(caller: &mut Caller<'_, HostState>, pc: u64)
             }
         }
     }
-    if std::env::var_os("GEX_TRACE_GUEST_FAULT").is_some() {
+    if trace_on::guest_fault() {
         // Where the branch came from: the block of the last indirect branch,
         // what is there now, and whether its translation still matches its
         // page (a JIT's code cache reused under an old translation).
@@ -8869,7 +8905,7 @@ fn call_out(caller: &mut Caller<'_, HostState>, ctx_i: i32, target: u64, ret: u6
         };
         if page < gex_abi::dispatch_max_pages() && entry(&memory) == 0 {
             translate_and_install(caller, ret)?;
-            if entry(&memory) == 0 && std::env::var_os("GEX_WINE32_TRACE").is_some() {
+            if entry(&memory) == 0 && trace_on::wine32() {
                 eprintln!("gex-wine32: call-out return {ret:#x}: its page has still no dispatch entry");
             }
         }
@@ -8954,7 +8990,7 @@ fn call_out(caller: &mut Caller<'_, HostState>, ctx_i: i32, target: u64, ret: u6
         // the context last had it (the block's start, at best).
         if matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::MemoryOutOfBounds)) {
             let at = GuestMem::new(memory.bytes()).read_u64(ctx_addr + ctx::PC as u64).unwrap_or(pc);
-            if std::env::var_os("GEX_TRACE_OOB").is_some() {
+            if trace_on::oob() {
                 eprintln!("gex: memory out of bounds at guest pc {at:#x}: {e:?}");
             }
             if deliver_guest_fault(caller, fault_code::ACCESS_VIOLATION, at, 0)? {
@@ -9225,7 +9261,7 @@ fn retire_translations(
     ftab::on_retire(&mut sh, memory.bytes(), ranges, &gone);
     drop(sh);
     refresh_callouts(caller)?;
-    if pages > 0 && std::env::var_os("GEX_VERBOSE_OBJECTS").is_some() {
+    if pages > 0 && trace_on::verbose_objects() {
         eprintln!("[gex] retired {pages} dispatch pages the guest unmapped");
     }
     Ok(())
@@ -9416,7 +9452,7 @@ fn recompile_object(
         install_unit(caller.as_context_mut(), &unit)?;
         caller.as_context_mut().data_mut().jit.as_mut().unwrap().replayed += 1;
     }
-    if std::env::var("GEX_VERBOSE_OBJECTS").is_ok() {
+    if trace_on::verbose_objects() {
         eprintln!(
             "[gex] recompiled {} [{:#x}..{:#x}): {} blocks in {:.2}s \
              ({:.2}s to wasm, {:.2}s in cranelift), {:.1} MB of wasm{}",

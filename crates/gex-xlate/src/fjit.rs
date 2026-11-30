@@ -257,7 +257,7 @@ impl Jit {
         }
         let _mode = crate::compat_scope(class32);
         let started = now_us();
-        if std::env::var("GEX_FJIT_STATS").as_deref() == Ok("2") {
+        if stats_level() == 2 {
             eprintln!("[fjit] translate {addr:#x}: bytes {:02x?}", &mem[addr as usize..addr as usize + 16]);
         }
         // Under the lock: recovery (it reads and extends what was learned).
@@ -309,7 +309,7 @@ impl Jit {
                 }
             }
             if let Err(e) = f.verify().and_then(|_| block_local(&f)) {
-                if std::env::var_os("GEX_FJIT_STATS").is_some() {
+                if stats_level() > 0 {
                     eprintln!("[fjit] {a:#x}: recovered malformed ({e}); left to the fallback");
                 }
                 if a == addr {
@@ -324,7 +324,7 @@ impl Jit {
             // direct jump reached when it was translated -- in a JIT's
             // fresh area, often bytes not yet written. It stays tier-1.
             if f.blocks.iter().any(|b| !b.synthetic && (volatile(b.start) || volatile(b.end.max(b.start + 1) - 1))) {
-                if std::env::var_os("GEX_FJIT_STATS").is_some() {
+                if stats_level() > 0 {
                     eprintln!("[fjit] {a:#x}: code in writable memory; left to the fallback");
                 }
                 if a == addr {
@@ -356,7 +356,7 @@ impl Jit {
                     }
                 }
             }
-            if std::env::var("GEX_FJIT_STATS").as_deref() == Ok("2") {
+            if stats_level() == 2 {
                 eprintln!("[fjit]   {a:#x}: {} blocks", f.blocks.len());
                 for b in &f.blocks {
                     if let gex_ir::func::FTerm::Switch { cases, table, .. } = &b.term {
@@ -405,7 +405,7 @@ impl Jit {
                 None
             }
             Ok(Ok((wasm, entries, es))) if entries.contains(&addr) => {
-                if std::env::var("GEX_FJIT_STATS").as_deref() == Ok("2") {
+                if stats_level() == 2 {
                     eprintln!("[fjit] {addr:#x}: {es:?}");
                 }
                 done = entries;
@@ -416,7 +416,7 @@ impl Jit {
                 Some(wasm)
             }
             Ok(Ok(_)) => {
-                if std::env::var_os("GEX_FJIT_STATS").is_some() {
+                if stats_level() > 0 {
                     eprintln!("[fjit] {addr:#x}: the module does not hold it; left to the fallback");
                 }
                 None
@@ -442,7 +442,7 @@ impl Jit {
         *recover_us += recovered;
         *emit_us += now_us().saturating_sub(started).saturating_sub(recovered);
         *bytes += out.as_ref().map_or(0, |w| w.len() as u64);
-        if std::env::var_os("GEX_FJIT_STATS").is_some() && modules.is_power_of_two() {
+        if stats_level() > 0 && modules.is_power_of_two() {
             eprintln!("[fjit] {}; {}", stats_line(*modules, *n_functions, *recover_us, *emit_us, *bytes), self.lock_line());
         }
         out
@@ -584,6 +584,17 @@ fn stats_line(modules: u64, functions: u64, recover_us: u64, emit_us: u64, bytes
 /// Microseconds since the first call, for the translation statistics. 0 on
 /// wasm32/wasm64-unknown-unknown, where `std::time::Instant` panics (the browser's
 /// function JIT); its stats then report no time.
+/// `GEX_FJIT_STATS`: 0 unset, 2 for `2` (each translation's lines too),
+/// else 1. Read once: it was asked several times a translation.
+fn stats_level() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *L.get_or_init(|| match std::env::var("GEX_FJIT_STATS") {
+        Ok(v) if v == "2" => 2,
+        Ok(_) => 1,
+        Err(_) => 0,
+    })
+}
+
 fn now_us() -> u64 {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     {

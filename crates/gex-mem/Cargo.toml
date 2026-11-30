@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Access to the guest's shared linear memory"
 
+[features]
+# The tagging allocator's bookkeeping (`alloc_tag::enter` keeps a thread's
+# tag); without it `enter` is nothing. gexc's `alloc-tags` turns it on.
+alloc-tags = []
+
 [dependencies]
 wasmtime = { version = "49", default-features = false, features = ["runtime", "std", "threads", "gc", "gc-null", "anyhow"] }

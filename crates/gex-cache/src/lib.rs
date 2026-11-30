@@ -853,12 +853,14 @@ fn new_module(engine: &Engine, wasm: &[u8]) -> Result<Module> {
 fn compile_here(engine: &Engine, wasm: &[u8]) -> Result<Module> {
     // `GEX_COMPILE_TRACE`: every compile here, its size and time, and who
     // asked (the first few frames of ours).
-    let t0 = std::time::Instant::now();
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| std::env::var_os("GEX_COMPILE_TRACE").is_some());
+    let t0 = trace.then(std::time::Instant::now);
     let m = {
         let _slot = CompileSlot::take();
         new_module(engine, wasm)
     };
-    if std::env::var_os("GEX_COMPILE_TRACE").is_some() {
+    if let Some(t0) = t0 {
         let bt = std::backtrace::Backtrace::force_capture().to_string();
         let who: Vec<&str> = bt
             .lines()

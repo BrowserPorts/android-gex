@@ -5,9 +5,9 @@
 //! [`live`] is what each tag holds now.
 //!
 //! Installed only by a gexc built with the `alloc-tags` feature
-//! (`#[global_allocator]` there), since every block then costs a header of
-//! at least 16 bytes. Elsewhere [`enter`] costs a thread-local write and
-//! nothing counts.
+//! (`#[global_allocator]` there, with this crate's `alloc-tags`), since
+//! every block then costs a header of at least 16 bytes. Elsewhere
+//! [`enter`] is nothing and nothing counts.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -45,17 +45,30 @@ thread_local! {
 }
 
 /// This thread is doing `tag`'s work until the guard goes (and then what it
-/// was doing before).
+/// was doing before). Nothing without the `alloc-tags` feature, which a
+/// gexc that installs [`Tagged`] turns on: it is on every system call.
+#[cfg(feature = "alloc-tags")]
 pub struct Enter(u8);
 
+#[cfg(feature = "alloc-tags")]
 pub fn enter(tag: u8) -> Enter {
     Enter(TAG.try_with(|c| c.replace(tag)).unwrap_or(0))
 }
 
+#[cfg(feature = "alloc-tags")]
 impl Drop for Enter {
     fn drop(&mut self) {
         let _ = TAG.try_with(|c| c.set(self.0));
     }
+}
+
+#[cfg(not(feature = "alloc-tags"))]
+pub struct Enter;
+
+#[cfg(not(feature = "alloc-tags"))]
+#[inline(always)]
+pub fn enter(_tag: u8) -> Enter {
+    Enter
 }
 
 /// The bytes each tag's blocks hold now (0 without the allocator).
