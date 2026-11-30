@@ -396,6 +396,9 @@ impl<'a> R<'a> {
 #[derive(Default, Debug)]
 pub struct Ids {
     by_addr: HashMap<usize, u32>,
+    /// Numbered by [`Ids::name`] and not yet written: the first
+    /// [`Ids::of_addr`] of one is still its writer's.
+    named: std::collections::HashSet<usize>,
 }
 
 impl Ids {
@@ -408,12 +411,26 @@ impl Ids {
     pub fn of_addr(&mut self, addr: usize) -> (u32, bool) {
         let next = self.by_addr.len() as u32;
         match self.by_addr.entry(addr) {
-            std::collections::hash_map::Entry::Occupied(e) => (*e.get(), false),
+            std::collections::hash_map::Entry::Occupied(e) => (*e.get(), self.named.remove(&addr)),
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(next);
                 (next, true)
             }
         }
+    }
+
+    /// The number the object at `addr` has or will have, without its being
+    /// written here: for a reference written before the object is (a BPF
+    /// socket-storage map's entries, written with the mounts, before the
+    /// sockets' descriptors). Its first [`Ids::of_addr`] still writes it.
+    pub fn name(&mut self, addr: usize) -> u32 {
+        if let Some(&n) = self.by_addr.get(&addr) {
+            return n;
+        }
+        let n = self.by_addr.len() as u32;
+        self.by_addr.insert(addr, n);
+        self.named.insert(addr);
+        n
     }
 
     /// [`Ids::of_addr`] of what an `Arc` points to (a `dyn` one's data, not
@@ -478,6 +495,22 @@ impl<T: Clone> Found<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A number given before the object is written leaves the writing to
+    /// the object's own first meeting, and is the number it is written
+    /// under; an object met first keeps its number when named after.
+    #[test]
+    fn a_name_given_first_leaves_the_writing_to_the_object() {
+        let mut ids = Ids::new();
+        let n = ids.name(0x1000);
+        assert_eq!(ids.name(0x1000), n);
+        assert_eq!(ids.of_addr(0x1000), (n, true));
+        assert_eq!(ids.of_addr(0x1000), (n, false));
+        let (m, first) = ids.of_addr(0x2000);
+        assert!(first && m != n);
+        assert_eq!(ids.name(0x2000), m);
+        assert_eq!(ids.of_addr(0x2000), (m, false));
+    }
     use std::sync::Arc;
 
     #[test]

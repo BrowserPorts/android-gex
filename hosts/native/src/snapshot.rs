@@ -1377,6 +1377,10 @@ pub(crate) fn restore_children(cx: &std::sync::Arc<crate::SpawnContext>) -> anyh
         }
         eprintln!("[gex] restored pid {pid} ({}) with {} threads, at {entry:#x}", head.exe, threads.len());
     }
+    // Every socket made: the socket-storage maps' values onto them.
+    let names = std::sync::Arc::clone(&cx.kernel.lock().unwrap_or_else(|e| e.into_inner()).socket_names);
+    let mut o = objs.lock().unwrap_or_else(|e| e.into_inner());
+    gex_kernel::bpf::resolve_sk_storage(&ObjCx { objs: &mut o, names });
     Ok(())
 }
 

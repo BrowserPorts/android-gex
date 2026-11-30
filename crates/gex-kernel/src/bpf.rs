@@ -421,10 +421,16 @@ pub fn snap_map(m: &Arc<Map>, w: &mut crate::snap::W, ids: &mut crate::snap::Ids
             }
         }
         Data::SkStorage(s) => {
-            if s.values().any(|(sk, _)| sk.strong_count() > 0) {
-                return Err(crate::snap::Refused::new("a BPF socket-storage map that holds sockets"));
-            }
+            // Each live socket's value, the socket by the number its
+            // descriptor will be written under ([`crate::snap::Ids::name`]):
+            // the map is written with the mounts, before any socket.
             w.u8(4);
+            let live: Vec<_> = s.iter().filter(|(_, (sk, _))| sk.strong_count() > 0).collect();
+            w.len_of(live.len());
+            for (&at, (_, v)) in live {
+                w.u32(ids.name(at));
+                w.bytes(v);
+            }
         }
         Data::Ringbuf(ring) => {
             w.u8(5);
@@ -450,6 +456,7 @@ pub fn unsnap_map(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore)
     let mut m = Map::create(ty, key_size, value_size, max_entries, flags, name).map_err(|e| Refused::new(format!("BPF map {name:?}: {e:?}")))?;
     m.id = num;
     m.hashrnd = hashrnd;
+    let mut sk_pending = Vec::new();
     if r.bool()? {
         let b = unsnap_btf(r, cx)?;
         m.btf = Some((b, r.u32()?, r.u32()?));
@@ -470,15 +477,42 @@ pub fn unsnap_map(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore)
             Data::Hash(h)
         }
         3 => Data::Lpm((0..r.len_of()?).map(|_| Ok((r.u32()?, r.bytes()?.to_vec(), r.bytes()?.to_vec()))).collect::<Result<_, Refused>>()?),
-        4 => Data::SkStorage(Default::default()),
+        4 => {
+            // Put on their sockets once those are made ([`resolve_sk_storage`]).
+            let entries = (0..r.len_of()?).map(|_| Ok((r.u32()?, r.bytes()?.to_vec()))).collect::<Result<Vec<_>, Refused>>()?;
+            sk_pending = entries;
+            Data::SkStorage(Default::default())
+        }
         5 => Data::Ringbuf(Ring { consumer: r.bytes()?.to_vec(), producer: r.bytes()?.to_vec(), data: r.bytes()?.to_vec(), changes: r.u64()? }),
         other => return Err(Refused::new(format!("a BPF map's contents of kind {other}"))),
     };
     *m.data.lock().unwrap_or_else(|e| e.into_inner()) = data;
     let m = Arc::new(m);
     register(&m);
+    if !sk_pending.is_empty() {
+        SK_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::clone(&m), sk_pending));
+    }
     cx.keep(id, Arc::clone(&m) as Arc<dyn std::any::Any + Send + Sync>);
     Ok(m)
+}
+
+/// Socket-storage maps restored with entries for sockets not made yet.
+#[allow(clippy::type_complexity)]
+static SK_PENDING: std::sync::Mutex<Vec<(Arc<Map>, Vec<(u32, Vec<u8>)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Put the restored socket-storage maps' values on their sockets, now
+/// that a restore has made every process's: each by its socket's number
+/// in the snapshot. A socket no description held (gone before the
+/// snapshot was written) loses its value, as its going would have.
+pub fn resolve_sk_storage(cx: &dyn crate::snap::Restore) {
+    for (m, entries) in std::mem::take(&mut *SK_PENDING.lock().unwrap_or_else(|e| e.into_inner())) {
+        let Data::SkStorage(t) = &mut *m.lock() else { continue };
+        for (n, v) in entries {
+            let Some(sock) = cx.shared(n).and_then(|o| o.downcast::<crate::net::Socket>().ok()) else { continue };
+            let h: Arc<dyn FileHandle> = sock;
+            t.insert(Arc::as_ptr(&h) as *const () as usize, (Arc::downgrade(&h), v));
+        }
+    }
 }
 
 /// A program by its own number in `ids`, and where first met what loading
