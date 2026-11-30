@@ -183,6 +183,18 @@ pub(crate) const OWNER_ATTR: &str = "user.gex.owner";
 /// Where a file's inode flags and project id are kept ([`crate::fileattr`]).
 const FILEATTR_ATTR: &str = "user.gex.fileattr";
 
+/// Where a file's fs-verity descriptor is kept ([`crate::fsverity`]).
+const VERITY_ATTR: &str = "user.gex.fsverity";
+
+/// The fs-verity descriptor a host file was given, if any.
+fn verity_of(host: &Path) -> Option<Vec<u8>> {
+    let n = host_xattr::raw(host_xattr::On::Path(host), super::XattrOp::Get { name: VERITY_ATTR, buf: &mut [] }).ok()?;
+    let mut b = vec![0u8; n];
+    let got = host_xattr::raw(host_xattr::On::Path(host), super::XattrOp::Get { name: VERITY_ATTR, buf: &mut b }).ok()?;
+    b.truncate(got);
+    Some(b)
+}
+
 /// The owner kept in [`OWNER_ATTR`], where the host is not root.
 fn kept_owner(on: host_xattr::On<'_>) -> Option<(u32, u32)> {
     if host_is_root() {
@@ -530,6 +542,21 @@ mod hostflag {
 }
 
 impl FileSystem for HostFs {
+    /// As ext4 keeps it (CONFIG_FS_VERITY), in a host attribute of its own.
+    fn verity_get(&self, path: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        Some(self.host_path(path).map(|host| verity_of(&host)))
+    }
+
+    fn verity_set(&self, path: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        Some((|| {
+            if self.read_only {
+                return Err(Errno::EROFS);
+            }
+            let host = self.host_path(path)?;
+            host_xattr::raw(host_xattr::On::Path(&host), super::XattrOp::Set { name: VERITY_ATTR, value: desc, flags: 0 }).map(|_| ())
+        })())
+    }
+
     /// As ext4 keeps them, in a host attribute of its own; a file and a
     /// directory say ext4's extents flag, as every inode ext4 makes does.
     fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
@@ -542,7 +569,8 @@ impl FileSystem for HostFs {
                 Err(_) => (0, 0),
             };
             let extents = if md.is_file() || md.is_dir() { 0x0008_0000 } else { 0 };
-            Ok((flags | extents, projid))
+            let verity = if md.is_file() && verity_of(&host).is_some() { crate::fileattr::VERITY } else { 0 };
+            Ok((flags | extents | verity, projid))
         })())
     }
 
@@ -552,7 +580,7 @@ impl FileSystem for HostFs {
                 return Err(Errno::EROFS);
             }
             let host = self.host_path(path)?;
-            let v = (v.0 & !0x0008_0000, v.1);
+            let v = (v.0 & !(0x0008_0000 | crate::fileattr::VERITY), v.1);
             host_xattr::raw(host_xattr::On::Path(&host), super::XattrOp::Set { name: FILEATTR_ATTR, value: &crate::fileattr::encode(v), flags: 0 }).map(|_| ())
         })())
     }
@@ -675,6 +703,11 @@ impl FileSystem for HostFs {
         let want_write = acc == oflags::O_WRONLY || acc == oflags::O_RDWR;
         if want_write && self.read_only {
             return Err(Errno::EROFS);
+        }
+        // A file with fs-verity is never opened for writing
+        // (`fsverity_file_open`).
+        if (want_write || flags & oflags::O_TRUNC != 0) && md.as_ref().is_ok_and(|m| m.is_file()) && verity_of(&host).is_some() {
+            return Err(Errno::EPERM);
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(acc == oflags::O_RDONLY || acc == oflags::O_RDWR)
@@ -1133,7 +1166,7 @@ pub mod host_xattr {
         xattr_name(name)?;
         // The label's, the lists' and the owner's own keeping are not the
         // guest's to touch.
-        if name == HOST_LABEL || name == HOST_ACL_ACCESS || name == HOST_ACL_DEFAULT || name == super::OWNER_ATTR || name == super::FILEATTR_ATTR {
+        if name == HOST_LABEL || name == HOST_ACL_ACCESS || name == HOST_ACL_DEFAULT || name == super::OWNER_ATTR || name == super::FILEATTR_ATTR || name == super::VERITY_ATTR {
             return Err(Errno::EOPNOTSUPP);
         }
         Ok(name)
@@ -1199,7 +1232,7 @@ pub mod host_xattr {
                         mine.push(0);
                     }
                 }
-                let ours = [HOST_LABEL, HOST_ACL_ACCESS, HOST_ACL_DEFAULT, super::OWNER_ATTR, super::FILEATTR_ATTR];
+                let ours = [HOST_LABEL, HOST_ACL_ACCESS, HOST_ACL_DEFAULT, super::OWNER_ATTR, super::FILEATTR_ATTR, super::VERITY_ATTR];
                 for name in all.split(|&c| c == 0).filter(|n| n.starts_with(b"user.") && !ours.iter().any(|o| o.as_bytes() == *n)) {
                     mine.extend_from_slice(name);
                     mine.push(0);

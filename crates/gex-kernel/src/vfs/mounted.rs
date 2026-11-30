@@ -148,6 +148,14 @@ impl Mount {
 }
 
 impl FileSystem for Mount {
+    fn verity_get(&self, path: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        self.fs.verity_get(path)
+    }
+
+    fn verity_set(&self, path: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        self.fs.verity_set(path, desc)
+    }
+
     fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
         self.fs.fileattr_get(path)
     }

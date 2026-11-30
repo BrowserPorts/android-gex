@@ -1248,6 +1248,20 @@ impl Moved {
 
 /// A mounted filesystem.
 pub trait FileSystem: Send + Sync {
+    /// The fs-verity descriptor a file was given ([`crate::fsverity`]),
+    /// with its signature after it, for a filesystem that keeps them:
+    /// `Some(Ok(None))` for a file without; `None` for a filesystem that
+    /// has no fs-verity.
+    fn verity_get(&self, path: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        let _ = path;
+        None
+    }
+
+    fn verity_set(&self, path: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        let _ = (path, desc);
+        None
+    }
+
     /// A file's inode flags and project id ([`crate::fileattr`]), for a
     /// filesystem that keeps them; `None` for one that has none, whose
     /// files' ioctls answer for themselves (`ENOTTY`).
@@ -3072,6 +3086,25 @@ impl Namespace {
         }
         let (fs, rel) = self.resolve(&abs)?;
         fs.xattr(&rel, op)
+    }
+
+    /// [`FileSystem::verity_get`] of `path`, a final symlink followed.
+    pub fn verity_get(&self, path: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        let abs = normalize(path, &self.cwd);
+        match self.resolve_walked(&abs, true) {
+            Ok(Some((fs, rel))) => fs.verity_get(&rel),
+            Ok(None) => self.resolve(&abs).ok().and_then(|(fs, rel)| fs.verity_get(&rel)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    pub fn verity_set(&self, path: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        let abs = normalize(path, &self.cwd);
+        match self.resolve_walked(&abs, true) {
+            Ok(Some((fs, rel))) => fs.verity_set(&rel, desc),
+            Ok(None) => self.resolve(&abs).ok().and_then(|(fs, rel)| fs.verity_set(&rel, desc)),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// [`FileSystem::fileattr_get`] of `path`, a final symlink followed.

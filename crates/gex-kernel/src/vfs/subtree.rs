@@ -33,6 +33,14 @@ impl Subtree {
 }
 
 impl FileSystem for Subtree {
+    fn verity_get(&self, path: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        self.inner.verity_get(&self.at(path))
+    }
+
+    fn verity_set(&self, path: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        self.inner.verity_set(&self.at(path), desc)
+    }
+
     fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
         self.inner.fileattr_get(&self.at(path))
     }

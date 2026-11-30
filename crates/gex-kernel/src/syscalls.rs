@@ -16369,6 +16369,151 @@ impl FdIo<'_> {
         })())
     }
 
+    /// fs-verity's ioctls on a file whose filesystem has it ([`crate::fsverity`]):
+    /// `FS_IOC_ENABLE_VERITY` with `fsverity_ioctl_enable`'s checks in their
+    /// order (the argument's version and reserved fields, a power of two
+    /// block, a salt of 32 bytes at most, write permission on the file and
+    /// a descriptor open for reading, a regular file, the tree's
+    /// parameters, not already verity), the tree built and the descriptor
+    /// kept (a signature kept too, and not checked, as GKI builds it
+    /// without CONFIG_FS_VERITY_BUILTIN_SIGNATURES); `FS_IOC_MEASURE_VERITY`;
+    /// `FS_IOC_READ_VERITY_METADATA` (the tree, root level first; the
+    /// descriptor without its signature; the signature). Not checked: other
+    /// writers open (`deny_write_access`'s ETXTBSY), and reads are not held
+    /// to the tree.
+    fn verity_ioctl(&self, m: &mut GuestMem<'_>, file: &Arc<OpenFile>, req: u64, arg: u64) -> Option<SysResult> {
+        const ENABLE: u64 = 0x4080_6685;
+        const MEASURE: u64 = 0xc004_6686;
+        const READ_METADATA: u64 = 0xc028_6687;
+        if !matches!(req, ENABLE | MEASURE | READ_METADATA) || file.path.is_empty() {
+            return None;
+        }
+        let path = file.path.as_str();
+        let state = match self.ns.verity_get(path)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        // The file's contents, whole (the tree is built over them).
+        let contents = |size: u64| -> Result<Vec<u8>, Errno> {
+            let mut data = vec![0u8; size as usize];
+            let mut at = 0usize;
+            while at < data.len() {
+                let n = file.handle.read_at(at as u64, &mut data[at..])? as usize;
+                if n == 0 {
+                    data.truncate(at);
+                    break;
+                }
+                at += n;
+            }
+            Ok(data)
+        };
+        Some((|| -> SysResult {
+            match req {
+                ENABLE => {
+                    let a = m.read(arg, 128)?.to_vec();
+                    let (version, alg, block_size, salt_size) = (u32_at(&a, 0), u32_at(&a, 4), u32_at(&a, 8), u32_at(&a, 12));
+                    let (salt_ptr, sig_size, sig_ptr) = (u64_at(&a, 16), u32_at(&a, 24), u64_at(&a, 32));
+                    if version != 1 {
+                        return Err(Errno::EINVAL);
+                    }
+                    if u32_at(&a, 28) != 0 || a[40..].iter().any(|&b| b != 0) {
+                        return Err(Errno::EINVAL);
+                    }
+                    if !block_size.is_power_of_two() {
+                        return Err(Errno::EINVAL);
+                    }
+                    if salt_size > 32 || sig_size > 16128 {
+                        return Err(Errno::EMSGSIZE);
+                    }
+                    // `file_permission(MAY_WRITE)`.
+                    let md = file.handle.metadata()?;
+                    const CAP_DAC_OVERRIDE: u64 = 1;
+                    if let Some((owner, group)) = md.owner {
+                        let uid = self.creds.uid();
+                        let bits = if uid == owner { md.mode >> 6 } else if self.creds.gid() == group || self.creds.groups().contains(&group) { md.mode >> 3 } else { md.mode };
+                        if bits & 2 == 0 && !self.creds.capable(CAP_DAC_OVERRIDE) {
+                            return Err(Errno::EACCES);
+                        }
+                    }
+                    if !file.readable {
+                        return Err(Errno::EBADF);
+                    }
+                    if md.file_type == FileType::Directory {
+                        return Err(Errno::EISDIR);
+                    }
+                    if md.file_type != FileType::Regular {
+                        return Err(Errno::EINVAL);
+                    }
+                    let log = block_size.trailing_zeros();
+                    crate::fsverity::check(alg, log, salt_size as usize)?;
+                    if state.is_some() {
+                        return Err(Errno::EEXIST);
+                    }
+                    let salt = m.read(salt_ptr, salt_size as usize)?.to_vec();
+                    let sig = m.read(sig_ptr, sig_size as usize)?.to_vec();
+                    let data = contents(md.size)?;
+                    let (_, root) = crate::fsverity::tree(&data, log, &salt);
+                    let mut kept = crate::fsverity::descriptor(log, data.len() as u64, &root, &salt).to_vec();
+                    kept[4..8].copy_from_slice(&sig_size.to_le_bytes());
+                    kept.extend_from_slice(&sig);
+                    self.ns.verity_set(path, &kept).unwrap_or(Err(Errno::ENOTTY))?;
+                    Ok(0)
+                }
+                MEASURE => {
+                    let Some(kept) = state else { return Err(Errno::ENODATA) };
+                    let size = u16::from_le_bytes(m.read(arg + 2, 2)?.try_into().map_err(|_| Errno::EFAULT)?);
+                    if (size as usize) < 32 {
+                        return Err(Errno::EOVERFLOW);
+                    }
+                    let mut desc: [u8; crate::fsverity::DESCRIPTOR_SIZE] = kept[..crate::fsverity::DESCRIPTOR_SIZE].try_into().map_err(|_| Errno::EIO)?;
+                    desc[4..8].fill(0);
+                    let mut out = Vec::with_capacity(36);
+                    out.extend_from_slice(&(crate::fsverity::HASH_ALG_SHA256 as u16).to_le_bytes());
+                    out.extend_from_slice(&32u16.to_le_bytes());
+                    out.extend_from_slice(&crate::fsverity::digest(&desc));
+                    m.write(arg, &out)?;
+                    Ok(0)
+                }
+                _ => {
+                    let a = m.read(arg, 40)?.to_vec();
+                    let (ty, offset, length, buf) = (u64_at(&a, 0), u64_at(&a, 8), u64_at(&a, 16), u64_at(&a, 24));
+                    if u64_at(&a, 32) != 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let Some(kept) = state else { return Err(Errno::ENODATA) };
+                    let n = crate::fsverity::DESCRIPTOR_SIZE.min(kept.len());
+                    let whole: Vec<u8> = match ty {
+                        1 => {
+                            let log = kept[2] as u32;
+                            let salt = &kept[80..80 + kept[3] as usize];
+                            let data = contents(u64::from_le_bytes(kept[8..16].try_into().unwrap()))?;
+                            let (levels, _) = crate::fsverity::tree(&data, log, salt);
+                            levels.into_iter().rev().flatten().collect()
+                        }
+                        2 => {
+                            let mut d = kept[..n].to_vec();
+                            d[4..8].fill(0);
+                            d
+                        }
+                        3 => {
+                            if kept.len() <= n {
+                                return Err(Errno::ENODATA);
+                            }
+                            kept[n..].to_vec()
+                        }
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    let from = (offset as usize).min(whole.len());
+                    let to = from.saturating_add(length as usize).min(whole.len());
+                    m.write(buf, &whole[from..to])?;
+                    Ok((to - from) as u64)
+                }
+            }
+        })())
+    }
+
     /// `ioctl`: the device's own requests, the descriptor's, and the
     /// terminal's. No kernel lock: the table, the process table, the
     /// terminal and every device synchronise themselves.
@@ -16514,6 +16659,9 @@ impl FdIo<'_> {
             file.handle.claim_session(sid);
         }
         if let Some(r) = self.fileattr_ioctl(m, &file, req, arg) {
+            return r;
+        }
+        if let Some(r) = self.verity_ioctl(m, &file, req, arg) {
             return r;
         }
         if let Some(r) = file.handle.ioctl(m, req, arg) {
