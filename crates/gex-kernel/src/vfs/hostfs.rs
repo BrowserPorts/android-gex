@@ -228,6 +228,16 @@ fn host_is_root() -> bool {
 /// ([`super::Maker`]). The host made it its own process's; where that is
 /// the host's root, and owners are said, it is given over here. Its group
 /// is left as the host made it in a directory that hands its group down.
+/// Give a file gex just made the mode `want`, where the host's umask took
+/// bits from it.
+fn exact_mode(file: &std::fs::File, want: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let want = want & 0o7777;
+    if file.metadata().is_ok_and(|m| m.permissions().mode() & 0o7777 != want) {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(want));
+    }
+}
+
 fn made(host: &Path) -> Result<(), Errno> {
     let Some((uid, gid)) = super::Maker::current() else {
         return Ok(());
@@ -675,6 +685,10 @@ impl FileSystem for HostFs {
         let file = opts.open(&host).map_err(|e| Errno::from_io(&e))?;
         if md.is_err() && flags & oflags::O_CREAT != 0 {
             made(&host)?;
+            // The mode the guest asked, which the host's own umask (gex's
+            // process's) would otherwise have cut again: the guest's umask
+            // was applied already, or a default ACL held it instead.
+            exact_mode(&file, mode | 0o600);
         }
         // A FIFO, socket or device has no offset: read and write it as is.
         let stream = file.metadata().is_ok_and(|m| !m.is_file());
@@ -768,6 +782,9 @@ impl FileSystem for HostFs {
             .create(&host)
             .map_err(|e| Errno::from_io(&e))?;
         made(&host)?;
+        if let Ok(d) = std::fs::File::open(&host) {
+            exact_mode(&d, (mode & 0o7777) | 0o700);
+        }
         hnote(self.watch_fs(), &host, host_ino(&host), crate::inotify::mask::CREATE, 0);
         Ok(())
     }
