@@ -72,6 +72,8 @@ pub const KIND_BPF_MAP: Kind = 17;
 pub const KIND_BPF_PROG: Kind = 18;
 /// A vsock socket, with the emulator host's end of its connection.
 pub const KIND_VSOCK: Kind = 19;
+/// A userfaultfd: its features (its ranges are its map's).
+pub const KIND_UFFD: Kind = 20;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;

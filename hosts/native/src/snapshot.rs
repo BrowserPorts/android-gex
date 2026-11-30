@@ -923,6 +923,10 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let h = gex_kernel::vsock::unsnap(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_UFFD => {
+            let u = gex_kernel::uffd::Uffd::unsnap(ir, cx.k.mem.shared()).map_err(re)?;
+            gex_kernel::file::OpenFile::new(std::sync::Arc::new(u), path.to_string(), flags, readable, writable)
+        }
         other => bail!("{path}: a kind of file ({other}) this build does not restore here"),
     })
 }

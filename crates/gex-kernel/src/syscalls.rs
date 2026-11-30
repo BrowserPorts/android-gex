@@ -12846,14 +12846,14 @@ impl SharedMaps {
     /// offset, holders and page hashes, and its description by its number
     /// in `ids` (shared with the descriptor tables). Their bytes are the
     /// memory's, written with it; the file has them too, written back
-    /// before the snapshot ([`MapIo::flush_all_shared`]). Refused: a mapping
-    /// that holds the host's objects (a graphics buffer's).
+    /// before the snapshot ([`MapIo::flush_all_shared`]). What a mapping
+    /// holds of its file (a memfd's count of writable mappings, a BPF map's
+    /// write activity) is taken again at the restore; a file whose holds
+    /// are the host's objects (a graphics buffer) refuses its own snapshot.
     pub fn snap(&self, w: &mut crate::snap::W, ids: &mut crate::snap::Ids) -> Result<(), crate::snap::Refused> {
         w.len_of(self.list.len());
         for m in &self.list {
-            if !m.hold.0.is_empty() {
-                return Err(crate::snap::Refused::new(format!("a shared mapping of {} that holds the host's objects", m.file.path)));
-            }
+            w.bool(!m.hold.0.is_empty());
             w.u64(m.start);
             w.u64(m.len);
             w.u64(m.offset);
@@ -12877,11 +12877,19 @@ impl SharedMaps {
     pub fn unsnap(&mut self, r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> Result<(), crate::snap::Refused> {
         let n = r.len_of()?;
         for _ in 0..n {
+            let held = r.bool()?;
             let (start, len, offset) = (r.u64()?, r.u64()?, r.u64()?);
             let holders = (0..r.len_of()?).map(|_| Ok((r.u64()?, r.u64()?))).collect::<Result<Vec<_>, crate::snap::Refused>>()?;
             let pages = (0..r.len_of()?).map(|_| Ok(std::sync::atomic::AtomicU64::new(r.u64()?))).collect::<Result<Arc<[_]>, crate::snap::Refused>>()?;
             let file = cx.desc(r)?;
-            self.list.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold: MapHold::default() });
+            // A mapping that held its file held it as a writable shared one.
+            let hold = if held {
+                let p = crate::mem::prot::READ | crate::mem::prot::WRITE;
+                MapHold(file.handle.map_hold(p, true).map_err(|e| crate::snap::Refused::new(format!("{}: its mapping's hold: {e:?}", file.path)))?.into_iter().collect())
+            } else {
+                MapHold::default()
+            };
+            self.list.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold });
         }
         self.publish();
         // Never caught up: the next system call takes in whatever the files

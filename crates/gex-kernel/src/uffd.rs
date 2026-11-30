@@ -242,6 +242,14 @@ impl std::fmt::Debug for Uffd {
 impl Uffd {
     /// A descriptor for the map `mm` (the caller's, which it stays with
     /// whoever later holds it).
+    /// A userfaultfd as its snapshot wrote it, over `mm` (its process's map,
+    /// restored), under a number of its own.
+    pub fn unsnap(r: &mut crate::snap::R<'_>, mm: crate::mem::Mm) -> Result<Uffd, crate::snap::Refused> {
+        let u = Uffd::new(mm);
+        u.features.store(r.u64()?, std::sync::atomic::Ordering::Release);
+        Ok(u)
+    }
+
     pub fn new(mm: crate::mem::Mm) -> Uffd {
         Uffd { id: next_id(), mm, features: std::sync::atomic::AtomicU64::new(0) }
     }
@@ -440,6 +448,13 @@ fn unimplemented(what: &str) {
 }
 
 impl FileHandle for Uffd {
+    /// Its features: in the SIGBUS mode this offers, it queues no events,
+    /// and its ranges are its map's (a map with any refuses a snapshot).
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        w.u64(self.features.load(std::sync::atomic::Ordering::Acquire));
+        Ok(crate::snap::KIND_UFFD)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
         // Events are not made here (faults are SIGBUS): nothing to read.
         if !self.initialized() {
