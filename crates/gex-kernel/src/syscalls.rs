@@ -6575,6 +6575,22 @@ impl MapIo<'_> {
         }
     }
 
+    /// Write back this process's shared mappings of the file `file` is
+    /// open on: what it hands another process over binder, which maps it
+    /// and must find what this one wrote (system_server's
+    /// ApplicationSharedMemory, written and kept mapped, never synced, and
+    /// given to every app it starts).
+    pub fn flush_file(&self, m: &GuestMem<'_>, file: &Arc<crate::file::OpenFile>) {
+        let same = |h: &Arc<dyn crate::vfs::FileHandle>| Arc::as_ptr(h) as *const () == Arc::as_ptr(&file.handle) as *const ();
+        let maps: Vec<SharedMap> = {
+            let mm = self.mem.lock();
+            mm.log.shared_maps.iter().filter(|map| same(&map.file.handle)).cloned().collect()
+        };
+        for map in maps {
+            let _ = write_back(m, &map, 0, u64::MAX);
+        }
+    }
+
     pub fn flush_all_shared(&self, m: &GuestMem<'_>) {
         if self.mem.lock().log.shared_maps.is_empty() {
             return;
@@ -17068,6 +17084,10 @@ impl Kernel {
     fn binder_ioctl(&mut self, m: &mut GuestMem<'_>, fd: i32, req: u64, arg: u64) -> Option<crate::binder::Outcome> {
         let file = self.fds.get(fd).ok()?;
         let binder = Arc::clone(&file.handle).as_binder()?;
+        // Whatever it queued may be what another thread waits for.
+        self.fd_activity = true;
+        let map = self.map_io();
+        let handing = |m: &GuestMem<'_>, f: &Arc<crate::file::OpenFile>| map.flush_file(m, f);
         let cx = crate::binder::Caller {
             pid: self.pid,
             tid: self.tid,
@@ -17076,9 +17096,8 @@ impl Kernel {
             nonblock: file.flags() & crate::fs::oflags::O_NONBLOCK != 0,
             clock: self.clock,
             secid: Some(self.creds.sec()[crate::selinux::procattr::CURRENT]),
+            handing: Some(&handing),
         };
-        // Whatever it queued may be what another thread waits for.
-        self.fd_activity = true;
         // A buffer it drew in, handed over by what it writes
         // (`BINDER_WRITE_READ` with a write size).
         const BINDER_WRITE_READ: u64 = 0xc030_6201;

@@ -166,6 +166,11 @@ pub struct Caller<'a> {
     /// node that asks is told the context of; `None` where there is no
     /// security module to give one.
     pub secid: Option<u32>,
+    /// Told of each file a call hands over (a descriptor or one in an
+    /// array), before the receiver can have it: the sender's shared
+    /// mappings of it are written back there, so what the receiver maps
+    /// is what the sender wrote ([`crate::syscalls::MapIo::flush_file`]).
+    pub handing: Option<&'a dyn Fn(&GuestMem<'_>, &Arc<OpenFile>)>,
 }
 
 fn nanos(clock: crate::syscalls::ClockFn) -> u128 {
@@ -1139,6 +1144,9 @@ impl State {
                 }
                 let fd = u32_at(bytes, at + 8) as i32;
                 let file = cx.fds.get(fd).map_err(|_| bad(Errno::EBADF))?;
+                if let Some(h) = cx.handing {
+                    h(m, &file);
+                }
                 bytes[at + 8..at + 16].fill(0);
                 fds.push((at + 8, file, false));
             }
@@ -1195,6 +1203,9 @@ impl State {
                             return Err(bad(Errno::EPERM));
                         }
                         let file = cx.fds.get(fd).map_err(|_| bad(Errno::EBADF))?;
+                        if let Some(h) = cx.handing {
+                            h(m, &file);
+                        }
                         fds.push(((to + i * 4) as usize, file, true));
                     }
                 }
@@ -3002,7 +3013,7 @@ mod tests {
         }
 
         fn ioctl(&self, m: &mut GuestMem<'_>, request: u64, arg: u64) -> Outcome {
-            let cx = Caller { pid: self.pid, tid: self.pid, euid: 1000, fds: &self.fds, nonblock: false, clock: || (0, 0), secid: None };
+            let cx = Caller { pid: self.pid, tid: self.pid, euid: 1000, fds: &self.fds, nonblock: false, clock: || (0, 0), secid: None, handing: None };
             self.file.ioctl(&cx, m, request, arg)
         }
 
