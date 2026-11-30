@@ -61,7 +61,7 @@ check() {
 # port named "modem".
 withmodem() {
     if [ -z "${GEX_MODEM:-}" ] || [ "$GEXC" = native ]; then
-        GEX_EMULATOR_HOST=1 check "$1" "$1 ok" 0 root
+        GEX_EMULATOR_HOST=1 check "$1" "${1##*/} ok" 0 root
         return
     fi
     sockdir=$(mktemp -d /tmp/gexmodem.XXXXXX)
@@ -73,7 +73,7 @@ withmodem() {
         sleep 0.1
         i=$((i + 1))
     done
-    GEX_EMULATOR_HOST=1 GEX_EMULATOR_MODEM="$sockdir/s" check "$1" "$1 ok" 0 root
+    GEX_EMULATOR_HOST=1 GEX_EMULATOR_MODEM="$sockdir/s" check "$1" "${1##*/} ok" 0 root
     kill "$mpid" 2>/dev/null
     wait "$mpid" 2>/dev/null
     rm -rf "$sockdir"
