@@ -5669,15 +5669,42 @@ fn access_fault(caller: &mut Caller<'_, HostState>, addr: u64, pc: u64, size: u3
         }
         gex_kernel::syscalls::AccessFault::Raised(_) => {
             trace_accerr(state, what, addr, pc, write, "with no handler");
+            let place = place_of(state, pc);
             state.exit = Some(Exit::Signal {
                 signal: signal::SIGSEGV,
                 pc,
-                detail: format!("{what} at {addr:#x}, which its page does not allow"),
+                detail: format!("{what} at {addr:#x}, which its page does not allow (the instruction {place})"),
                 internal: false,
             })
         }
     }
     Err(StopExecution.into())
+}
+
+/// Where `addr` is in the process's map, for a crash report: the mapping
+/// that holds it (its range, protection and name, and the file and offset
+/// its bytes came from), or the ones either side of it when none does.
+fn place_of(state: &mut HostState, addr: u64) -> String {
+    state.with_kernel(|k| {
+        let mm = k.mem.lock();
+        let say = |v: &gex_kernel::mem::Vma| {
+            let p = |bit: u32, c: char| if v.prot & bit != 0 { c } else { '-' };
+            format!("{:#x}-{:#x} {}{}{} {}", v.start, v.end, p(1, 'r'), p(2, 'w'), p(4, 'x'), if v.name.is_empty() { "[anon]" } else { &v.name })
+        };
+        match mm.vma_at(addr) {
+            Some(v) => {
+                let file = v.code.as_ref().or(v.origin.as_ref()).map(|(f, off)| format!(" ({f}+{:#x})", off + (addr - v.start))).unwrap_or_default();
+                format!("in {}{file}", say(v))
+            }
+            None => {
+                let vmas = mm.vmas();
+                let i = vmas.partition_point(|v| v.start <= addr);
+                let below = i.checked_sub(1).and_then(|j| vmas.get(j)).map(say).unwrap_or_else(|| "nothing".into());
+                let above = vmas.get(i).map(say).unwrap_or_else(|| "nothing".into());
+                format!("in no mapping (below: {below}; above: {above})")
+            }
+        }
+    })
 }
 
 /// A far transfer to a selector that names no user code segment: the #GP
@@ -8786,23 +8813,7 @@ pub(crate) fn branch_not_executable(caller: &mut Caller<'_, HostState>, pc: u64)
     }
     // What the target is in: the mapping that holds it (its range,
     // protection and name), or the ones either side of it when none does.
-    let place = caller.data_mut().with_kernel(|k| {
-        let mm = k.mem.lock();
-        let say = |v: &gex_kernel::mem::Vma| {
-            let p = |bit: u32, c: char| if v.prot & bit != 0 { c } else { '-' };
-            format!("{:#x}-{:#x} {}{}{} {}", v.start, v.end, p(1, 'r'), p(2, 'w'), p(4, 'x'), if v.name.is_empty() { "[anon]" } else { &v.name })
-        };
-        match mm.vma_at(pc) {
-            Some(v) => format!("in {}", say(v)),
-            None => {
-                let vmas = mm.vmas();
-                let i = vmas.partition_point(|v| v.start <= pc);
-                let below = i.checked_sub(1).and_then(|j| vmas.get(j)).map(say).unwrap_or_else(|| "nothing".into());
-                let above = vmas.get(i).map(say).unwrap_or_else(|| "nothing".into());
-                format!("in no mapping (below: {below}; above: {above})")
-            }
-        }
-    });
+    let place = place_of(caller.data_mut(), pc);
     // A wild branch is nearly always a bad return address or
     // function pointer: say where the last indirect branch
     // was aimed and what the stack holds, so the caller can
