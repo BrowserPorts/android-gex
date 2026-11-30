@@ -100,6 +100,7 @@ fn unit_inputs() -> String {
     // The flavor is part of the key: native and browser units never mix.
     let base = if unguarded() { format!("{base}:unguarded") } else { base };
     let base = if narrow_stores() { base } else { format!("{base}:widest") };
+    let base = if !gex_abi::X86 || crate::emit::narrow_regs() { base } else { format!("{base}:wideregs") };
     let base = if icall_count() { format!("{base}:icallcount") } else { base };
     let base = if max_insns() != DEFAULT_MAX_INSNS { format!("{base}:maxinsns{}", max_insns()) } else { base };
     // 32-bit Wine's KUSER_SHARED_DATA fold (`gex_abi::kuser_fold`): its units

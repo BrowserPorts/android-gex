@@ -352,12 +352,18 @@ impl<'a> CodeView<'a> {
 /// statements out of 27,614 instructions, because GCC had already allocated
 /// its registers and dead cross-block stores essentially do not occur in
 /// optimised code. Not worth it -- the register traffic is live values a
+/// `GEX_NO_FLAG_LIVENESS`: a kill switch, so dead-flag elimination can be
+/// measured against its absence and a suspected miscompilation bisected.
+/// It changes the translation, so an image's key names it.
+pub fn no_flag_liveness() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GEX_NO_FLAG_LIVENESS").is_some())
+}
+
 /// block boundary forces out of locals, which only regions and block
 /// parameters help.
 fn eliminate_dead_flags(blocks: &mut [Block]) -> usize {
-    // A kill switch, so the transform can be measured against its absence and
-    // a suspected miscompilation bisected.
-    if std::env::var_os("GEX_NO_FLAG_LIVENESS").is_some() {
+    if no_flag_liveness() {
         return 0;
     }
     let index: HashMap<u64, usize> = blocks

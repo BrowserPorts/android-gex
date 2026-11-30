@@ -275,6 +275,53 @@ pub fn knobs() -> u8 {
         | (gex_abi::access_checks() as u8) << 5
 }
 
+/// The other emitter switches that change tier-1's bytes (GEX_REGION,
+/// GEX_NO_LOOP_FUSION, GEX_NO_PAGE_CHECK, GEX_COHERENT_LOADS,
+/// GEX_UNSAFE_NO_GUARD, GEX_NO_DIRECT_JUMP, GEX_LOOP_POLL), for a key
+/// beside [`knobs`]: empty when every one is at its default, so that the
+/// keys of runs with none set are what they were before these were named.
+pub fn knobs_more() -> Vec<u8> {
+    let mut v = Vec::new();
+    if region_limit() != 8 {
+        v.push(b'r');
+        v.extend_from_slice(&(region_limit() as u64).to_le_bytes());
+    }
+    if no_loop_fusion() {
+        v.push(b'f');
+    }
+    if !page_check() {
+        v.push(b'p');
+    }
+    if coherent_loads() {
+        v.push(b'c');
+    }
+    if Emitter::no_guard() {
+        v.push(b'g');
+    }
+    if no_direct_jump() {
+        v.push(b'd');
+    }
+    if loop_poll() != 1024 {
+        v.push(b'l');
+        v.extend_from_slice(&loop_poll().to_le_bytes());
+    }
+    v
+}
+
+/// `GEX_NO_LOOP_FUSION`: a kill switch, so the fused and unfused forms can
+/// be compared and a suspected miscompilation bisected.
+fn no_loop_fusion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GEX_NO_LOOP_FUSION").is_some())
+}
+
+/// `GEX_NO_DIRECT_JUMP`: every jump through dispatch, the way a
+/// cross-module one is, to tell a direct-jump fault from a dispatch one.
+fn no_direct_jump() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GEX_NO_DIRECT_JUMP").is_some())
+}
+
 /// Whether the translators put the null guard (`gex_abi::NULL_GUARD`) on
 /// guest accesses: a debugging opt-in, `gex_abi::set_null_guard` (the
 /// page's `?nullguard=1`) or GEX_NULL_GUARD=1 natively, and never with
@@ -1250,9 +1297,7 @@ impl<'a> Emitter<'a> {
             } => taken == block.start || not_taken == block.start,
             _ => false,
         };
-        // A kill switch, so the fused and unfused forms can be compared and a
-        // suspected miscompilation bisected.
-        if std::env::var_os("GEX_NO_LOOP_FUSION").is_some() {
+        if no_loop_fusion() {
             return false;
         }
         // And a finer one: `GEX_FUSE_SKIP=0xaaa,0xbbb` leaves the named
@@ -5860,9 +5905,7 @@ impl<'a> Emitter<'a> {
         // way a cross-module one is. Native only -- `env` always fails on wasm,
         // so the shim keeps direct calls; set it for the closure build to tell a
         // direct-jump fault from a dispatch one.
-        static NO_DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let no_direct = *NO_DIRECT.get_or_init(|| std::env::var_os("GEX_NO_DIRECT_JUMP").is_some());
-        if !no_direct {
+        if !no_direct_jump() {
             if let Some(&func) = self.cx.blocks.get(&target) {
                 // The callee checks `LAST_TARGET` against its own address
                 // (x86-64), so a direct jump has to record it as a dispatch would.

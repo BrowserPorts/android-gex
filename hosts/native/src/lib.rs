@@ -768,6 +768,15 @@ fn cache_key(image: &Image, xlate: &Options, build: &str) -> String {
         // Emitter switches read from the environment.
         vec![gex_emit::tier1::knobs()],
     ];
+    // And the rest, named only when one is not at its default (so the keys
+    // of an ordinary run are unchanged), with the lifter's.
+    let mut more = gex_emit::tier1::knobs_more();
+    if gex_xlate::no_flag_liveness() {
+        more.push(b'v');
+    }
+    if !more.is_empty() {
+        fields.push(more);
+    }
     for seg in &image.segments {
         fields.push(seg.vaddr.to_le_bytes().into());
         fields.push(vec![seg.executable as u8]);

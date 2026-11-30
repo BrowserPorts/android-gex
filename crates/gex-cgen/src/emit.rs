@@ -75,11 +75,15 @@ pub(crate) fn cty(ty: Ty) -> &'static str {
 /// keeps them 64-bit. Arithmetic, addresses and compares then stay in i32, where
 /// wasm needs no wraps and extends between them.
 pub(crate) fn narrow_reg(r: GuestReg, class32: bool) -> bool {
+    class32 && gex_abi::X86 && matches!(r, GuestReg::X(n) if n < 8) && narrow_regs()
+}
+
+/// Whether i386 registers are 32-bit C variables at all (`GEX_CGEN_NARROW`,
+/// on unless `0`): part of a unit's key ([`crate::image`]), as it changes
+/// the code.
+pub(crate) fn narrow_regs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    class32
-        && gex_abi::X86
-        && matches!(r, GuestReg::X(n) if n < 8)
-        && *ON.get_or_init(|| std::env::var("GEX_CGEN_NARROW").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("GEX_CGEN_NARROW").as_deref() != Ok("0"))
 }
 
 /// The C type of `r`'s variable.
