@@ -610,8 +610,11 @@ impl Renderer {
 /// `ColorBufferGl::blitFromCurrentReadBuffer`: the current read buffer into
 /// the color buffer, with the context current that drew it, through a
 /// texture of that context's made from the color buffer's EGL image, the
-/// context's bindings left as they were. A multisampled buffer is resolved
-/// by a blit (OpenGL ES 3).
+/// context's bindings left as they were. Upside down, as gfxstream's
+/// translator draws it (`GLEScontext::blitFromReadBufferToEGLImage`, its
+/// `kTexImageEmulationVShaderSrcFlipped`): a window's first row is its
+/// bottom, a color buffer's its top, which is how the composer and the
+/// display take it. A multisampled buffer is resolved first, then turned.
 fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
     if cb.image.is_null() {
         return;
@@ -630,16 +633,43 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
         }
         let samples = int(f, gl::GL_SAMPLE_BUFFERS);
         let (w, h) = (cb.width as i32, cb.height as i32);
-        if es3 && samples > 0 {
+        // A blit, which can turn it, needs OpenGL ES 3 of the host's context
+        // (an ES 2 one asked of Mesa is a 3 that answers for 2).
+        let blits = es3 || int(f, gl::GL_MAJOR_VERSION) >= 3;
+        (f.glGetError)();
+        if blits {
+            let draw = int(f, gl::GL_DRAW_FRAMEBUFFER_BINDING);
             let mut fbo = 0;
             (f.glGenFramebuffers)(1, &mut fbo);
-            let draw = int(f, gl::GL_DRAW_FRAMEBUFFER_BINDING);
             (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, fbo);
             (f.glFramebufferTexture2D)(gl::GL_DRAW_FRAMEBUFFER, gl::GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, tmp, 0);
-            (f.glBlitFramebuffer)(0, 0, w, h, 0, 0, w, h, gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+            if samples > 0 {
+                // Resolved into a texture of its own as it is, then turned:
+                // a multisampled blit cannot also mirror.
+                let mut resolved = 0;
+                (f.glGenTextures)(1, &mut resolved);
+                (f.glBindTexture)(gl::GL_TEXTURE_2D, resolved);
+                (f.glTexImage2D)(gl::GL_TEXTURE_2D, 0, gl::GL_RGBA8 as i32, w, h, 0, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, std::ptr::null());
+                let mut rfbo = 0;
+                (f.glGenFramebuffers)(1, &mut rfbo);
+                (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, rfbo);
+                (f.glFramebufferTexture2D)(gl::GL_DRAW_FRAMEBUFFER, gl::GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, resolved, 0);
+                (f.glBlitFramebuffer)(0, 0, w, h, 0, 0, w, h, gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+                (f.glBindFramebuffer)(gl::GL_READ_FRAMEBUFFER, rfbo);
+                (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, fbo);
+                (f.glBlitFramebuffer)(0, 0, w, h, 0, h, w, 0, gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+                (f.glBindFramebuffer)(gl::GL_READ_FRAMEBUFFER, 0);
+                (f.glDeleteFramebuffers)(1, &rfbo);
+                (f.glDeleteTextures)(1, &resolved);
+                (f.glBindTexture)(gl::GL_TEXTURE_2D, tmp);
+            } else {
+                (f.glBlitFramebuffer)(0, 0, w, h, 0, h, w, 0, gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+            }
             (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, draw as u32);
             (f.glDeleteFramebuffers)(1, &fbo);
         } else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("[gex] gfxstream: a window flushed from an OpenGL ES 2 host context is copied without turning it (no blit there)"));
             (f.glCopyTexSubImage2D)(gl::GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
         }
         if read != 0 {
