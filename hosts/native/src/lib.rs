@@ -3396,7 +3396,7 @@ fn fork_process(store: &impl wasmtime::AsContext<Data = HostState>, req: ForkReq
                 eprintln!("gex: fork vma {:#x}..{:#x} {} MiB prot {} {:?} code {}", v.start, v.end, (v.end - v.start) >> 20, v.prot, v.name, v.code.is_some());
             }
         }
-        let mut child = k.fork_kernel();
+        let mut child = k.fork_kernel_from(store.as_context().data().thread.ctx_addr);
         gex_kernel::entropy::fork(k.pid, pid);
         child.pid = pid;
         child.tid = pid;

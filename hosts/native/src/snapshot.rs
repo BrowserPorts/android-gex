@@ -686,6 +686,9 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         mm.snap(&mut w).map_err(|e| format!("pid {pid}: {e}"))?;
         // Its descriptors, its signals' state (dispositions, mask, pending
         // sets, alternate stack, prctl state, auxv) and its credentials.
+        if k.thread_fs.any_own_files() {
+            return Err(format!("pid {pid}: a thread with a descriptor table of its own"));
+        }
         k.fds.snap(&mut w, &mut ids).map_err(|e| format!("pid {pid}: {e}"))?;
         // Its shared mappings, which name descriptions as its table does.
         w.section(0x5348_4d00, 1, |w| mm.log.shared_maps.snap(w, &mut ids)).map_err(|e| format!("pid {pid}: {e}"))?;

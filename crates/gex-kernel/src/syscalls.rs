@@ -706,6 +706,10 @@ pub mod clone_flags {
     pub const VM: u64 = 0x0000_0100;
     pub const FS: u64 = 0x0000_0200;
     pub const PIDFD: u64 = 0x0000_1000;
+    /// The descriptor table shared with the creator; without it, a copy
+    /// of its own (bionic's debuggerd pseudothread closes every descriptor
+    /// of its copy).
+    pub const FILES: u64 = 0x0000_0400;
     pub const VFORK: u64 = 0x0000_4000;
     pub const THREAD: u64 = 0x0001_0000;
     /// A mount namespace of the caller's own.
@@ -3731,6 +3735,10 @@ pub struct ThreadFs {
     /// Whether any thread has one: most processes never do.
     any: std::sync::atomic::AtomicBool,
     by_ctx: std::sync::Mutex<std::collections::HashMap<u64, Arc<FsCwd>>>,
+    /// The threads whose descriptor table is not the process's (made by a
+    /// `clone` without `CLONE_FILES`), by context address.
+    any_files: std::sync::atomic::AtomicBool,
+    files: std::sync::Mutex<std::collections::HashMap<u64, Arc<FdTable>>>,
 }
 
 impl ThreadFs {
@@ -3743,9 +3751,38 @@ impl ThreadFs {
         self.by_ctx.lock().unwrap_or_else(|e| e.into_inner()).get(&ctx).cloned()
     }
 
-    /// Every thread back on the process's fs_struct (`execve`).
+    /// Every thread back on the process's fs_struct and descriptor table
+    /// (`execve`).
     fn clear(&self) {
         self.by_ctx.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The descriptor table of the thread whose context is at `ctx`, if not
+    /// the process's.
+    pub fn files_of(&self, ctx: u64) -> Option<Arc<FdTable>> {
+        if !self.any_files.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).get(&ctx).cloned()
+    }
+
+    /// Whether any thread has a descriptor table of its own.
+    pub fn any_own_files(&self) -> bool {
+        self.any_files.load(std::sync::atomic::Ordering::Acquire) && !self.files.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn set_files(&self, ctx: u64, t: Option<Arc<FdTable>>) {
+        let mut m = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        match t {
+            Some(t) => {
+                m.insert(ctx, t);
+                self.any_files.store(true, std::sync::atomic::Ordering::Release);
+            }
+            None => {
+                m.remove(&ctx);
+            }
+        }
     }
 
     fn set(&self, ctx: u64, fs: Option<Arc<FsCwd>>) {
@@ -8864,6 +8901,7 @@ impl ThreadEnd<'_> {
     /// joined it no longer finds it in `/proc`.
     pub fn end(&self, m: &mut GuestMem<'_>, ctx_addr: u64, tid: i32) {
         self.thread_fs.set(ctx_addr, None);
+        self.thread_fs.set_files(ctx_addr, None);
         self.threads.remove(tid);
         self.procs.end_tid(tid);
         let addr = self.thread.clear_child_tid();
@@ -8959,6 +8997,8 @@ pub struct ThreadMaker<'a> {
     pub creator: &'a Signals,
     /// The creator's fs_struct.
     pub fs: &'a Arc<FsCwd>,
+    /// The creator's descriptor table (its own, where it has one).
+    pub fds: &'a FdTable,
 }
 
 /// A process's register-context slots, in the reserved region below the
@@ -9139,6 +9179,11 @@ impl ThreadMaker<'_> {
         // copy of it without.
         let fs = if flags & clone_flags::FS != 0 { self.thread_fs.of(parent) } else { Some(Arc::new(self.fs.copy())) };
         self.thread_fs.set(child, fs);
+        // Its descriptor table: its creator's with `CLONE_FILES` (every
+        // pthread), a copy of it without (sharing the open descriptions, as
+        // a fork's does).
+        let files = if flags & clone_flags::FILES != 0 { self.thread_fs.files_of(parent) } else { Some(Arc::new(self.fds.clone_table())) };
+        self.thread_fs.set_files(child, files);
         // The new thread's own state: its creator's mask, nothing pending,
         // and with `CLONE_CHILD_CLEARTID` the word its exit clears.
         let own = crate::signal::ThreadSig::new_thread(self.blocked);
@@ -10740,6 +10785,7 @@ fn free_call_untagged(f: &Free<'_>, m: &mut GuestMem<'_>, ctx_addr: u64, call: F
             blocked: f.signals.blocked(),
             creator: f.signals,
             fs: &f.path.fs,
+            fds: f.io.fds,
         };
         match ca.and_then(|ca| maker.make(m, ctx_addr, ca)) {
             Ok(req) => {
@@ -13794,6 +13840,18 @@ impl Kernel {
         }
     }
 
+    /// A fork made by the thread whose context is at `ctx`: the child's
+    /// descriptors are a copy of that thread's own table where it has one
+    /// (a `clone` without `CLONE_FILES`, as bionic's debuggerd pseudothread
+    /// forks `crash_dump`), else of the process's.
+    pub fn fork_kernel_from(&self, ctx: u64) -> Kernel {
+        let mut child = self.fork_kernel();
+        if let Some(own) = self.thread_fs.files_of(ctx) {
+            child.fds = Arc::new((*own).clone());
+        }
+        child
+    }
+
     pub fn fork_kernel(&self) -> Kernel {
         let mut child = self.fork_kernel_inner();
         let cwd = child.proc_fs.get();
@@ -13921,6 +13979,7 @@ impl Kernel {
             blocked: self.signals.blocked(),
             creator: &self.signals,
             fs,
+            fds: &self.fds,
         }
     }
 
@@ -13976,7 +14035,7 @@ impl Kernel {
         // unmounted without the lock since this copy's was taken.
         self.vfs.refresh();
         self.vfs.enter_cwd(self.fs_of(me).get_call());
-        let out = self.syscall_inner(m, pc);
+        let out = self.with_thread_files(|k| k.syscall_inner(m, pc));
         self.vfs.leave_cwd();
         if matches!(out, SyscallOutcome::SpawnProcess { .. } | SyscallOutcome::Exec { .. }) {
             // An `unshare` in the call may have given it its own.
@@ -14883,7 +14942,23 @@ impl Kernel {
         std::mem::take(&mut self.fd_activity)
     }
 
+    /// Run `f` with the calling thread's own descriptor table in place of
+    /// the process's, where it has one (a `clone` without `CLONE_FILES`):
+    /// every call of the thread's sees that table, and a fork made by it
+    /// copies it. The kernel is the process's, locked for the call.
+    fn with_thread_files<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(own) = self.thread_fs.files_of(self.ctx_addr) else { return f(self) };
+        let process = std::mem::replace(&mut self.fds, own);
+        let out = f(self);
+        self.fds = process;
+        out
+    }
+
     pub fn finish_blocking(&mut self, m: &mut GuestMem<'_>, r: SysResult) -> SyscallOutcome {
+        self.with_thread_files(|k| k.finish_blocking_own(m, r))
+    }
+
+    fn finish_blocking_own(&mut self, m: &mut GuestMem<'_>, r: SysResult) -> SyscallOutcome {
         // The rest of the thread's call, under the thread's ABI as its
         // start was ([`Self::syscall`]).
         m.set_tags(thread_tags(a64_thread(self.compat, self.wasm32), self.signals.thread()));
