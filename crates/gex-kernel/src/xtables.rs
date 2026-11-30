@@ -606,6 +606,14 @@ fn ext_check(family: Family, table: &str, x: &Ext, b: &[u8], e: usize, d: usize,
             if b[d + 15] & !0x0f != 0 || !b[d..d + 15].contains(&0) {
                 return Err(Errno::EINVAL);
             }
+            // A named quota's counter, and its file in /proc/net/xt_quota
+            // (`q2_get_counter`): shared by every rule of that name, made
+            // with the first one's quota.
+            let name: String = b[d..d + 15].iter().take_while(|c| **c != 0).map(|c| *c as char).collect();
+            if !name.is_empty() {
+                let quota = u64::from_le_bytes(b[d + 16..d + 24].try_into().unwrap());
+                quotas().entry(name).or_insert(quota);
+            }
         }
         // `nflog_tg_check`: the flags, and the prefix ended.
         (true, "NFLOG") => {
@@ -929,5 +937,41 @@ mod tests {
         let mut b = build(784);
         b[784 + f.entry() + EXT_HDR..784 + f.entry() + EXT_HDR + 4].copy_from_slice(&784i32.to_le_bytes());
         assert_eq!(translate(f, "filter", hooks, 7, &he, &uf, b).unwrap_err(), Errno::ELOOP);
+    }
+}
+
+/// The named quotas of `quota2` rules, by name: what each has left
+/// (`xt_quota2`'s counters). This kernel filters no packets through its
+/// tables, so a quota stays as it was made or last written.
+fn quotas() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, u64>> {
+    static Q: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    Q.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A named quota made with `quota` left, as a rule of that name makes one
+/// (for tests).
+#[cfg(test)]
+pub fn quota_make(name: &str, quota: u64) {
+    quotas().entry(name.to_string()).or_insert(quota);
+}
+
+/// The named quotas, for /proc/net/xt_quota.
+pub fn quota_names() -> Vec<String> {
+    quotas().keys().cloned().collect()
+}
+
+/// What quota `name` has left.
+pub fn quota_get(name: &str) -> Option<u64> {
+    quotas().get(name).copied()
+}
+
+/// Set what quota `name` has left (its file written).
+pub fn quota_set(name: &str, value: u64) -> Result<(), Errno> {
+    match quotas().get_mut(name) {
+        Some(q) => {
+            *q = value;
+            Ok(())
+        }
+        None => Err(Errno::ENOENT),
     }
 }

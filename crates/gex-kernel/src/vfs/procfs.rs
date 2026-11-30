@@ -622,6 +622,9 @@ struct Sysctl {
 enum Setting {
     /// `net.core.<name>`: a socket buffer's limit.
     NetCore(String),
+    /// A named `quota2` quota's counter, `/proc/net/xt_quota/<name>`
+    /// (`crate::xtables::quota_get`).
+    XtQuota(String),
     /// `vm.mmap_rnd_bits`.
     MmapRndBits,
     /// `vm.overcommit_memory` ([`overcommit`]).
@@ -639,6 +642,9 @@ impl Setting {
         if crate::netconf::mode(path).is_some() {
             return Some(Setting::NetConf(path.to_string()));
         }
+        if let Some(name) = path.strip_prefix("net/xt_quota/").filter(|n| crate::xtables::quota_get(n).is_some()) {
+            return Some(Setting::XtQuota(name.to_string()));
+        }
         if path == "sys/vm/mmap_rnd_bits" {
             return Some(Setting::MmapRndBits);
         }
@@ -654,12 +660,16 @@ impl Setting {
 
     /// Its value now, as its file reads.
     fn text(&self) -> Vec<u8> {
+        if let Setting::XtQuota(name) = self {
+            return format!("{}\n", crate::xtables::quota_get(name).unwrap_or(0)).into_bytes();
+        }
         let value = match self {
             Setting::NetCore(name) => crate::netlink::sysctl::get(name).unwrap_or(0),
             Setting::MmapRndBits => mmap_rnd_bits::get(),
             Setting::Overcommit => overcommit::get(),
             Setting::Bpf(w) => w.get(),
             Setting::NetConf(p) => return crate::netconf::read(p).and_then(|r| r.ok()).unwrap_or_default(),
+            Setting::XtQuota(_) => unreachable!("said above"),
         };
         format!("{value}\n").into_bytes()
     }
@@ -669,6 +679,8 @@ impl Setting {
     fn mode(&self) -> u32 {
         match self {
             Setting::NetCore(_) => 0o644,
+            // `quota_list_perms`: anyone's to read, root's to write.
+            Setting::XtQuota(_) => 0o644,
             Setting::MmapRndBits => 0o600,
             Setting::Overcommit => 0o644,
             Setting::Bpf(w) => w.mode(),
@@ -890,6 +902,7 @@ impl FileHandle for Sysctl {
             Setting::Overcommit => overcommit::set(value)?,
             Setting::Bpf(w) => w.set(value)?,
             Setting::NetConf(_) => unreachable!("written above"),
+            Setting::XtQuota(name) => crate::xtables::quota_set(name, u64::try_from(value).map_err(|_| Errno::EINVAL)?)?,
         }
         Ok(taken as u64)
     }
@@ -1214,6 +1227,7 @@ impl ProcFs {
             ))
             .into_bytes(),
             "version" => format!("Linux version {} (gex@puter) #1 SMP\n", crate::syscalls::KERNEL_RELEASE).into_bytes(),
+            p if p.strip_prefix("net/xt_quota/").is_some_and(|n| crate::xtables::quota_get(n).is_some()) => format!("{}\n", crate::xtables::quota_get(&p["net/xt_quota/".len()..]).unwrap_or(0)).into_bytes(),
             // The kernel's configuration (`CONFIG_IKCONFIG_PROC`), gzipped:
             // Android reads it (`Debug.isVmapStack`, from ActivityManager's
             // memory report) and aborts where it cannot be fetched.
@@ -1398,7 +1412,7 @@ impl FileSystem for ProcFs {
                 for pid in pids {
                     out.push(DirEntry { name: pid.to_string(), file_type: FileType::Directory, ino: 1 });
                 }
-                for name in ["self", "meminfo", "cpuinfo", "version", "config.gz", "uptime", "stat", "loadavg", "mounts", "sys", "pressure", "cmdline", "filesystems", "cgroups", "kmsg"].into_iter().chain(BOOTCONFIG.get().map(|_| "bootconfig")) {
+                for name in ["self", "meminfo", "cpuinfo", "version", "config.gz", "uptime", "stat", "loadavg", "mounts", "net", "sys", "pressure", "cmdline", "filesystems", "cgroups", "kmsg"].into_iter().chain(BOOTCONFIG.get().map(|_| "bootconfig")) {
                     let file_type = match name {
                         "self" => FileType::Symlink,
                         "sys" | "pressure" => FileType::Directory,
@@ -1436,6 +1450,14 @@ impl FileSystem for ProcFs {
                 return Ok(Arc::new(GenDir { entries: out }));
             }
             "sys" => vec!["fs", "kernel", "net", "vm"],
+            "net" => vec!["xt_quota"],
+            "net/xt_quota" => {
+                let mut out = base_entries();
+                for name in crate::xtables::quota_names() {
+                    out.push(DirEntry { name, file_type: FileType::Regular, ino: 1 });
+                }
+                return Ok(Arc::new(GenDir { entries: out }));
+            }
             "sys/net" => vec!["core", "ipv4", "ipv6"],
             p if crate::netconf::is_dir(p) => {
                 let mut out = base_entries();
@@ -1515,7 +1537,7 @@ impl FileSystem for ProcFs {
             };
         }
         match path.as_str() {
-            "" | "self" | "self/fd" | "self/fdinfo" | "self/task" | "sys" | "sys/fs" | "sys/kernel" | "sys/kernel/random" | "sys/net" | "sys/net/core" | "sys/vm" | "pressure" => Ok(Metadata::dir()),
+            "" | "self" | "self/fd" | "self/fdinfo" | "self/task" | "sys" | "sys/fs" | "sys/kernel" | "sys/kernel/random" | "sys/net" | "sys/net/core" | "sys/vm" | "pressure" | "net" | "net/xt_quota" => Ok(Metadata::dir()),
             p if crate::netconf::is_dir(p) => Ok(Metadata::dir()),
             "self/ns" if self.source.mount_ns_id().is_some() => Ok(Metadata { mode: 0o511, ..Metadata::dir() }),
             "self/exe" | "self/cwd" | "self/ns/mnt" => Ok(Metadata {
@@ -1675,6 +1697,25 @@ fn base_entries() -> Vec<DirEntry> {
 
 #[cfg(test)]
 mod tests {
+    /// A named quota2 quota's file, /proc/net/xt_quota/<name>: what is left,
+    /// as a number and a newline; a write sets it (netd writes its alert
+    /// quota so); a name no rule made has no file.
+    #[test]
+    fn a_named_quota_has_its_file() {
+        use super::{FileHandle, Setting, Sysctl};
+        crate::xtables::quota_make("gexQuotaTest", 2_097_152);
+        let which = Setting::at("net/xt_quota/gexQuotaTest").expect("its file");
+        assert_eq!(which, Setting::XtQuota("gexQuotaTest".into()));
+        let f = Sysctl { which };
+        let mut buf = [0u8; 32];
+        let n = f.read_at(0, &mut buf).unwrap() as usize;
+        assert_eq!(&buf[..n], b"2097152\n");
+        assert_eq!(f.write_at(0, b"1000\n").unwrap(), 5);
+        assert_eq!(crate::xtables::quota_get("gexQuotaTest"), Some(1000));
+        assert_eq!(Setting::at("net/xt_quota/noSuchQuota"), None);
+        assert_eq!(f.metadata().unwrap().mode & 0o777, 0o644);
+    }
+
     /// `vm.overcommit_memory`: 0 to start, 0 to 2 taken, anything else
     /// `EINVAL` and the value kept.
     #[test]
