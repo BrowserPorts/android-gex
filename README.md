@@ -13,7 +13,7 @@ kernel, written in Rust.
 - Submodule: [mesa-stellite](https://github.com/BrowserPorts/mesa-stellite),
   at `third_party/mesa`
 
-The Android work is on the branch `android`. The rest of the tree is
+The Android work is on the branch `main`. The rest of the tree is
 stellite-gex, whose README covers the engine, the page and Wine.
 
 ## What it adds
@@ -28,8 +28,14 @@ Kernel interfaces that Android needs and gex did not have:
 - cgroup v1 and v2
 - eBPF: maps, program load, an interpreter and cgroup attach
 - netlink: uevent, route rules, xfrm and nfnetlink_log
-- legacy iptables
-- a 2D virtio-gpu DRM device, and vsock
+- legacy iptables, TUN devices, and network devices, routes and tc over
+  netlink
+- POSIX ACLs, inode flags and project ids, and fs-verity on host trees, which
+  stand for a device's `/data`
+- the emulator's goldfish pipe, address space and sync devices, with its
+  gfxstream renderer on the host's Mesa; a 2D virtio-gpu DRM device; vsock
+- snapshots of running processes: their memory, threads, descriptors, mounts
+  and the kernel's own state, resumed by a later run
 
 It also makes the arm64 translator answer as the hardware does: floating
 point, fault retry and per-page access checks.
@@ -100,20 +106,23 @@ it needs and how to run it.
 
 Working:
 
-- 95 small bionic C programs, each run at two link addresses, pass on the
+- 130 small bionic C programs, each run at two link addresses, pass on the
   native host and match an arm64 Linux host
 - AOSP's `binderDriverInterfaceTest` passes, 20 of 20
-- the image's servicemanager answers
-- the image's init boots on the macOS native host: apexd activates the
-  image's 50 APEXes, then logd, netd, the HALs and the zygote start, and
-  system_server starts its core services
+- the image's init boots on the macOS native host to `sys.boot_completed`:
+  apexd activates the image's 50 APEXes, netd, the HALs, SurfaceFlinger and
+  the zygote start, system_server starts every service and finishes its boot
+  phases, and user 0 is unlocked
 - adb on the host connects to the guest and runs shell commands, through
   `GEX_HOST_FORWARD`
 
 Not working:
 
-- Android does not reach `boot_completed`, and there is no display
-- boots are slow, and the guest's clock is slowed to suit
+- apps after boot are not yet shown to start and run as they should
+- a boot is slow (two to three hours of the host's time to
+  `sys.boot_completed`), and the guest's clock is slowed eightfold to suit
+- a whole boot cannot be snapshotted yet: the graphics devices' host state
+  is not carried
 - much of the Android kernel work is in the native host only, and the browser
   host lacks it
 - there is no ashmem, and memory shared between processes is kept coherent by
