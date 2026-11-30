@@ -13531,6 +13531,13 @@ impl Kernel {
     /// "ignore"), as the browser host asks (`would_deliver`). An ignored
     /// SIGCHLD from a pipeline's writer exiting must not turn the reader's
     /// blocking read or splice into EINTR, which Linux never does.
+    /// What thread `tid`'s waits look at before they ask
+    /// [`Self::signal_pending_for`] ([`crate::signal::Probe`]).
+    pub fn signal_probe(&self, tid: i32) -> crate::signal::Probe {
+        let thread = if tid == self.sig_tid { Some(Arc::clone(self.signals.thread())) } else { self.thread_signals.get(tid) };
+        crate::signal::Probe { remote: self.procs.is_remote(), proc: Arc::clone(self.signals.process()), thread }
+    }
+
     pub fn signal_pending_for(&mut self, tid: i32) -> bool {
         self.collect_signals();
         self.check_timers();

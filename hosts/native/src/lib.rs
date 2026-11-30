@@ -5961,12 +5961,22 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                 // the exec'ing thread's tid word, which never changes, slept
                 // on and the process never ended (1 run in 15-200 hung).
                 let stopping = caller.data().spawn.as_ref().map(|s| Arc::clone(&s.stopping));
+                // The kernel's lock only when a signal may be there
+                // ([`gex_kernel::signal::Probe`]): every blocked thread asks
+                // each millisecond.
+                let probe = kernel_for_signals.lock().unwrap_or_else(|e| e.into_inner()).signal_probe(waiting_tid);
+                let seen = std::cell::Cell::new(u64::MAX);
                 let interrupted = move || {
-                    stopping.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
-                        || kernel_for_signals
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .signal_pending_for(waiting_tid)
+                    if stopping.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+                        return true;
+                    }
+                    if !probe.maybe(seen.get()) {
+                        return false;
+                    }
+                    let count = gex_kernel::proc::sent();
+                    let r = kernel_for_signals.lock().unwrap_or_else(|e| e.into_inner()).signal_pending_for(waiting_tid);
+                    seen.set(count);
+                    r
                 };
                 // Blocked, the thread does not hold up a fork's copy; it
                 // waits for the copy before writing its result.

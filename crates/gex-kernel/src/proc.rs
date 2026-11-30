@@ -686,6 +686,7 @@ impl Table {
         }
         let Some(parent) = self.procs.iter_mut().find(|p| p.pid == ppid) else { return 0 };
         let was = parent.pending.fetch_or(1u64 << (SIGCHLD - 1), Ordering::AcqRel);
+        SENT.fetch_add(1, Ordering::AcqRel);
         if was & (1u64 << (SIGCHLD - 1)) == 0 {
             parent.child_end = Some((code, pid, uid, value));
         }
@@ -821,6 +822,16 @@ pub fn signal_seq() -> u32 {
 }
 
 /// The system's processes.
+/// Signals sent between processes, counted: a waiter that saw the same
+/// count and nothing pending of its own has nothing to collect
+/// ([`crate::signal::Probe`]).
+static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many signals have been sent between processes so far.
+pub fn sent() -> u64 {
+    SENT.load(Ordering::Acquire)
+}
+
 pub struct ProcTable {
     inner: Mutex<Table>,
     /// Set once some process has called `reboot` with a shutdown command.
@@ -1430,6 +1441,7 @@ impl ProcTable {
                         p.killed |= bit;
                         p.senders[p.pdeathsig as usize - 1] = pid;
                         p.pending.fetch_or(bit, Ordering::AcqRel);
+                        SENT.fetch_add(1, Ordering::AcqRel);
                         p.queue.notify();
                         signalled = true;
                     }
@@ -1460,8 +1472,10 @@ impl ProcTable {
                 let members: Vec<usize> = (0..t.procs.len()).filter(|&i| t.procs[i].pgid == g && t.procs[i].ended.is_none()).collect();
                 for &i in &members {
                     t.procs[i].pending.fetch_or(1u64 << (crate::signal::sig::SIGHUP - 1), Ordering::AcqRel);
+                    SENT.fetch_add(1, Ordering::AcqRel);
                     woken.extend(t.before_send(i, SIGCONT, virtual_init));
                     t.procs[i].pending.fetch_or(CONT_BIT, Ordering::AcqRel);
+                    SENT.fetch_add(1, Ordering::AcqRel);
                     t.procs[i].queue.notify();
                 }
                 SIGNAL_SEQ.fetch_add(1, Ordering::Release);
@@ -1531,6 +1545,7 @@ impl ProcTable {
                 _ => match ppid.and_then(|ppid| t.procs.iter_mut().find(|p| p.pid == ppid)) {
                 Some(parent) => {
                     let was = parent.pending.fetch_or(1u64 << (SIGCHLD - 1), Ordering::AcqRel);
+                    SENT.fetch_add(1, Ordering::AcqRel);
                     if was & (1u64 << (SIGCHLD - 1)) == 0 {
                         // CLD_EXITED with the exit code, CLD_KILLED or
                         // CLD_DUMPED with the signal.
@@ -1830,6 +1845,7 @@ impl ProcTable {
                 p.killed |= bit;
                 p.senders[signo as usize - 1] = caller;
                 p.pending.fetch_or(bit, Ordering::AcqRel);
+                SENT.fetch_add(1, Ordering::AcqRel);
             }
             SIGNAL_SEQ.fetch_add(1, Ordering::Release);
             // A signal ends a wait: wake each target's waiting threads.
@@ -1920,6 +1936,7 @@ impl ProcTable {
             for &i in &hits {
                 woken.extend(t.before_send(i, signo, virtual_init));
                 t.procs[i].pending.fetch_or(bit, Ordering::AcqRel);
+                SENT.fetch_add(1, Ordering::AcqRel);
             }
             SIGNAL_SEQ.fetch_add(1, Ordering::Release);
             for &i in &hits {
@@ -1952,6 +1969,7 @@ impl ProcTable {
             let woken: Vec<_> = t.before_send(i, signo, virtual_init).into_iter().collect();
             let p = &mut t.procs[i];
             p.to_threads.push((tid, signo, caller));
+            SENT.fetch_add(1, Ordering::AcqRel);
             // As `kill`: move the sequence the lock-free askers watch, and
             // end the target's waits so the thread collects it.
             SIGNAL_SEQ.fetch_add(1, Ordering::Release);
@@ -2076,6 +2094,12 @@ impl ProcTable {
 
     /// Whether anything is waiting for `pid`, without taking it. Cheap enough
     /// to ask on every syscall.
+    /// Whether this table is the page's global kernel's, reached through
+    /// calls (whose sends [`sent`] does not count).
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
     pub fn has_signals(&self, pid: i32) -> bool {
         if let Some(r) = self.remote {
             return (r.has_signals)(pid) != 0;

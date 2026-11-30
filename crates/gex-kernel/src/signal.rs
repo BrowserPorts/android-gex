@@ -896,6 +896,30 @@ pub struct Signals {
     cur: Arc<ThreadSig>,
 }
 
+/// What a host wait loop looks at before it takes the kernel's lock to ask
+/// whether a signal ends its wait (`Kernel::signal_pending_for`): a thread
+/// asleep in a call asks every millisecond, and with hundreds of them in a
+/// process the lock was all the process did.
+pub struct Probe {
+    pub remote: bool,
+    pub proc: Arc<ProcSig>,
+    pub thread: Option<Arc<ThreadSig>>,
+}
+
+impl Probe {
+    /// Whether a signal may be waiting for the thread: anything sent between
+    /// processes since the count `seen` ([`crate::proc::sent`]), anything
+    /// pending for it or its process, or a timer armed. Never false when
+    /// one is; true where the full question is to be asked.
+    pub fn maybe(&self, seen: u64) -> bool {
+        self.remote
+            || crate::proc::sent() != seen
+            || self.proc.shared() != 0
+            || self.proc.timers_armed()
+            || self.thread.as_ref().is_none_or(|t| t.pending() != 0)
+    }
+}
+
 impl Default for Signals {
     fn default() -> Self {
         Self::new()
