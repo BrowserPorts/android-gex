@@ -385,6 +385,10 @@ fn survey() -> Vec<String> {
         }
     };
     let n = procs.len();
+    // The kernel's own state.
+    if let Err(e) = gex_kernel::netsnap::snap(&mut gex_kernel::snap::W::new()) {
+        note(format!("kernel: {}", e.0), "the network".to_string());
+    }
     // The mounts (the first process's table; most share it).
     if let Some(cx) = procs.first() {
         let k = cx.kernel.lock().unwrap_or_else(|e| e.into_inner());
@@ -621,6 +625,10 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         let mut w = gex_kernel::snap::W::new();
         gex_kernel::selinux::kernel_server().lock().unwrap_or_else(|e| e.into_inner()).snap(&mut w);
         std::fs::write(dir.join("selinux.bin"), w.into_bytes()).map_err(|e| format!("selinux: {e}"))?;
+        // The machine's network: devices, routes, rules, iptables, sysctls.
+        let mut w = gex_kernel::snap::W::new();
+        gex_kernel::netsnap::snap(&mut w).map_err(|e| format!("network: {e}"))?;
+        std::fs::write(dir.join("net.bin"), w.into_bytes()).map_err(|e| format!("network: {e}"))?;
     }
     // The mounts first (the first process's namespace, which a restore makes
     // before any descriptor): the descriptors open on their files name them.
@@ -1206,6 +1214,11 @@ pub(crate) fn apply(store: &mut wasmtime::Store<crate::HostState>, memory: &gex_
         if selinux.exists() {
             let bytes = std::fs::read(&selinux).with_context(|| selinux.display().to_string())?;
             gex_kernel::selinux::kernel_server().lock().unwrap_or_else(|e| e.into_inner()).unsnap(&mut gex_kernel::snap::R::new(&bytes)).map_err(|e| anyhow!("{e}"))?;
+        }
+        let net = dir.join("net.bin");
+        if net.exists() {
+            let bytes = std::fs::read(&net).with_context(|| net.display().to_string())?;
+            gex_kernel::netsnap::unsnap(&mut gex_kernel::snap::R::new(&bytes)).map_err(|e| anyhow!("{e}"))?;
         }
         let cgroups = dir.join("cgroups.bin");
         if cgroups.exists() {

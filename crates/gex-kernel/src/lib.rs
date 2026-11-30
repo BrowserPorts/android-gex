@@ -103,6 +103,7 @@ pub mod bpfsock;
 pub mod xtables;
 pub mod fibrules;
 pub mod netconf;
+pub mod netsnap;
 mod netconf_tables;
 pub mod cgroup;
 pub mod cgroup1;

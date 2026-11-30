@@ -161,6 +161,12 @@ struct DevTc {
     ingress: Option<Ingress>,
 }
 
+/// Whether no device has a queueing discipline or filter of its own: a
+/// snapshot does not carry them yet.
+pub fn is_empty() -> bool {
+    state().is_empty()
+}
+
 fn state() -> MutexGuard<'static, HashMap<u32, DevTc>> {
     static S: OnceLock<Mutex<HashMap<u32, DevTc>>> = OnceLock::new();
     S.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())

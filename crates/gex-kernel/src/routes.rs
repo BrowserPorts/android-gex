@@ -160,6 +160,102 @@ struct Rib {
 
 static RIB: Mutex<Option<Rib>> = Mutex::new(None);
 
+fn snap_addr(w: &mut crate::snap::W, a: &Option<[u8; 16]>) {
+    w.bool(a.is_some());
+    if let Some(a) = a {
+        w.bytes(a);
+    }
+}
+
+fn unsnap_addr(r: &mut crate::snap::R<'_>) -> Result<Option<[u8; 16]>, crate::snap::Refused> {
+    if !r.bool()? {
+        return Ok(None);
+    }
+    Ok(Some(r.bytes()?.try_into().map_err(|_| crate::snap::Refused::new("a route address's length"))?))
+}
+
+fn snap_route(w: &mut crate::snap::W, rt: &Route) {
+    w.u8(rt.family);
+    w.u32(rt.table);
+    w.bytes(&rt.dst);
+    w.u8(rt.dst_len);
+    w.bytes(&rt.src);
+    w.u8(rt.src_len);
+    w.u8(rt.tos);
+    w.u8(rt.protocol);
+    w.u8(rt.scope);
+    w.u8(rt.kind);
+    w.u32(rt.priority);
+    snap_addr(w, &rt.prefsrc);
+    w.u32(rt.oif);
+    snap_addr(w, &rt.gateway);
+    w.bool(rt.metrics.is_some());
+    if let Some(m) = &rt.metrics {
+        for v in m {
+            w.u32(*v);
+        }
+    }
+    w.bool(rt.onlink);
+    w.u8(rt.pref);
+    w.bool(rt.reject);
+    w.u64(rt.group);
+}
+
+fn unsnap_route(r: &mut crate::snap::R<'_>) -> Result<Route, crate::snap::Refused> {
+    let a16 = |r: &mut crate::snap::R<'_>| -> Result<[u8; 16], crate::snap::Refused> { r.bytes()?.try_into().map_err(|_| crate::snap::Refused::new("a route address's length")) };
+    let (family, table) = (r.u8()?, r.u32()?);
+    let (dst, dst_len) = (a16(r)?, r.u8()?);
+    let (src, src_len) = (a16(r)?, r.u8()?);
+    let (tos, protocol, scope, kind, priority) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u32()?);
+    let prefsrc = unsnap_addr(r)?;
+    let oif = r.u32()?;
+    let gateway = unsnap_addr(r)?;
+    let metrics = if r.bool()? {
+        let mut m = [0u32; RTAX_MAX + 1];
+        for v in m.iter_mut() {
+            *v = r.u32()?;
+        }
+        Some(m)
+    } else {
+        None
+    };
+    Ok(Route { family, table, dst, dst_len, src, src_len, tos, protocol, scope, kind, priority, prefsrc, oif, gateway, metrics, onlink: r.bool()?, pref: r.u8()?, reject: r.bool()?, group: r.u64()? })
+}
+
+/// The routing tables as a snapshot keeps them: both families' routes in
+/// their order, the tables made, and the next group number.
+pub fn snap(w: &mut crate::snap::W) {
+    with(|rib| {
+        for list in [&rib.v4, &rib.v6] {
+            w.len_of(list.len());
+            for rt in list {
+                snap_route(w, rt);
+            }
+        }
+        w.len_of(rib.tables.len());
+        for &(f, t) in &rib.tables {
+            w.u8(f);
+            w.u32(t);
+        }
+        w.u64(rib.next_group);
+    });
+}
+
+/// The tables [`snap`] wrote, in place of these.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in lists.iter_mut() {
+        for _ in 0..r.len_of()? {
+            list.push(unsnap_route(r)?);
+        }
+    }
+    let tables = (0..r.len_of()?).map(|_| Ok((r.u8()?, r.u32()?))).collect::<Result<Vec<_>, crate::snap::Refused>>()?;
+    let next_group = r.u64()?;
+    let [v4, v6] = lists;
+    *RIB.lock().unwrap_or_else(|e| e.into_inner()) = Some(Rib { v4, v6, tables, next_group });
+    Ok(())
+}
+
 fn with<R>(f: impl FnOnce(&mut Rib) -> R) -> R {
     let mut r = RIB.lock().unwrap_or_else(|e| e.into_inner());
     let rib = r.get_or_insert_with(|| {
@@ -1280,6 +1376,21 @@ pub fn device_changed(index: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route comes back from a snapshot as it was, every field.
+    #[test]
+    fn a_route_comes_back_from_its_snapshot() {
+        let mut metrics = [0u32; RTAX_MAX + 1];
+        metrics[2] = 1400;
+        let rt = Route {
+            family: AF_INET6, table: 1003, dst: [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], dst_len: 64, src: [0; 16], src_len: 0, tos: 0, protocol: 4, scope: 0, kind: 1, priority: 1024,
+            prefsrc: None, oif: 7, gateway: Some([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), metrics: Some(metrics), onlink: true, pref: 0, reject: false, group: 9,
+        };
+        let mut w = crate::snap::W::new();
+        snap_route(&mut w, &rt);
+        let b = w.into_bytes();
+        assert_eq!(unsnap_route(&mut crate::snap::R::new(&b)).unwrap(), rt);
+    }
 
     #[test]
     fn ipv6_dumps_in_the_radix_trees_order() {

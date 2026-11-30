@@ -247,6 +247,62 @@ struct Table {
 
 static STATE: Mutex<Option<HashMap<(Family, String), Table>>> = Mutex::new(None);
 
+/// Every table made, as a snapshot keeps them: family, name, hooks,
+/// entries and counters, in name order.
+pub fn snap(w: &mut crate::snap::W) {
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tables: Vec<_> = g.iter().flat_map(|m| m.iter()).collect();
+    tables.sort_by(|a, b| (a.0 .0 == Family::V6, &a.0 .1).cmp(&(b.0 .0 == Family::V6, &b.0 .1)));
+    w.len_of(tables.len());
+    for ((family, name), t) in tables {
+        w.bool(*family == Family::V6);
+        w.str(name);
+        w.u32(t.valid_hooks);
+        for i in 0..HOOKS {
+            w.u32(t.hook_entry[i]);
+            w.u32(t.underflow[i]);
+        }
+        w.u32(t.number);
+        w.bytes(&t.entries);
+        w.len_of(t.counters.len());
+        for &(b, p) in &t.counters {
+            w.u64(b);
+            w.u64(p);
+        }
+    }
+    drop(g);
+    // The named quotas and what each has left.
+    let q = quotas();
+    w.len_of(q.len());
+    for (name, left) in q.iter() {
+        w.str(name);
+        w.u64(*left);
+    }
+}
+
+/// The tables [`snap`] wrote, in place of these.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    let mut tables = HashMap::new();
+    for _ in 0..r.len_of()? {
+        let family = if r.bool()? { Family::V6 } else { Family::V4 };
+        let name = r.str()?.to_string();
+        let valid_hooks = r.u32()?;
+        let (mut hook_entry, mut underflow) = ([0u32; HOOKS], [0u32; HOOKS]);
+        for i in 0..HOOKS {
+            hook_entry[i] = r.u32()?;
+            underflow[i] = r.u32()?;
+        }
+        let number = r.u32()?;
+        let entries = r.bytes()?.to_vec();
+        let counters = (0..r.len_of()?).map(|_| Ok((r.u64()?, r.u64()?))).collect::<Result<Vec<_>, crate::snap::Refused>>()?;
+        tables.insert((family, name), Table { valid_hooks, hook_entry, underflow, number, entries, counters });
+    }
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tables);
+    let q = (0..r.len_of()?).map(|_| Ok((r.str()?.to_string(), r.u64()?))).collect::<Result<std::collections::BTreeMap<_, _>, crate::snap::Refused>>()?;
+    *quotas() = q;
+    Ok(())
+}
+
 fn say_once(what: &str) {
     crate::bpf::say_once(what);
 }

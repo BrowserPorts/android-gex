@@ -20,6 +20,25 @@ use std::sync::Mutex;
 /// What has been written, by path under `sys/net/`.
 static SET: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
+/// What has been written, as a snapshot keeps it (in path order).
+pub fn snap(w: &mut crate::snap::W) {
+    let g = SET.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set: Vec<_> = g.iter().flat_map(|m| m.iter()).collect();
+    set.sort();
+    w.len_of(set.len());
+    for (k, v) in set {
+        w.str(k);
+        w.str(v);
+    }
+}
+
+/// What [`snap`] wrote, in place of what has been written here.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    let set = (0..r.len_of()?).map(|_| Ok((r.str()?.to_string(), r.str()?.to_string()))).collect::<Result<HashMap<_, _>, crate::snap::Refused>>()?;
+    *SET.lock().unwrap_or_else(|e| e.into_inner()) = Some(set);
+    Ok(())
+}
+
 /// The interfaces there are, by name.
 fn interfaces() -> Vec<String> {
     crate::netlink::interface_names()

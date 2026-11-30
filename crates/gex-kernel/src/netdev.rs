@@ -337,6 +337,121 @@ fn with<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     f(t)
 }
 
+/// The queueing disciplines a device here can be said to have.
+const QDISCS: &[&str] = &["noop", "noqueue", "pfifo_fast"];
+
+fn qdisc_named(n: &str) -> Result<&'static str, crate::snap::Refused> {
+    QDISCS.iter().copied().find(|q| *q == n).ok_or_else(|| crate::snap::Refused::new(format!("a device's queueing discipline {n}")))
+}
+
+/// The device table as a snapshot keeps it: every device, whole, in the
+/// order registered, and the last index given.
+pub fn snap(w: &mut crate::snap::W) {
+    with(|t| {
+        w.u32(t.last_index);
+        w.len_of(t.devs.len());
+        for d in &t.devs {
+            w.u32(d.index);
+            w.str(&d.name);
+            w.u16(d.kind);
+            w.u32(d.flags);
+            w.u32(d.gflags);
+            w.u32(d.mtu);
+            w.u32(d.min_mtu);
+            w.u32(d.max_mtu);
+            w.u32(d.txqlen);
+            w.bytes(&d.addr);
+            w.bytes(&d.broadcast);
+            w.u8(d.addr_assign_type);
+            w.bool(d.inet.is_some());
+            if let Some((a, p)) = d.inet {
+                w.bytes(&a);
+                w.u8(p);
+            }
+            w.bool(d.carrier);
+            w.u32(d.carrier_up);
+            w.u32(d.carrier_down);
+            w.u8(d.operstate);
+            w.str(d.qdisc);
+            w.str(d.up_qdisc);
+            w.bool(d.netns_immutable);
+            w.u8(d.addr_gen_mode);
+            w.bool(d.tun.is_some());
+            if let Some(t) = &d.tun {
+                w.bool(t.tap);
+                w.u32(t.flags);
+                w.bool(t.owner.is_some());
+                w.u32(t.owner.unwrap_or(0));
+                w.bool(t.group.is_some());
+                w.u32(t.group.unwrap_or(0));
+                w.u32(t.queues);
+            }
+            match &d.link_kind {
+                None => w.u8(0),
+                Some(LinkKind::Dummy) => w.u8(1),
+                Some(LinkKind::Xfrm { link, if_id, collect_md }) => {
+                    w.u8(2);
+                    w.u32(*link);
+                    w.u32(*if_id);
+                    w.bool(*collect_md);
+                }
+            }
+            for v in d.stats {
+                w.u64(v);
+            }
+        }
+    });
+}
+
+/// The table [`snap`] wrote, in place of this one.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    let last_index = r.u32()?;
+    let n = r.len_of()?;
+    let mut devs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let index = r.u32()?;
+        let name = r.str()?.to_string();
+        let (kind, flags, gflags, mtu, min_mtu, max_mtu, txqlen) = (r.u16()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        let addr = r.bytes()?.to_vec();
+        let broadcast = r.bytes()?.to_vec();
+        let addr_assign_type = r.u8()?;
+        let inet = if r.bool()? {
+            let a: [u8; 4] = r.bytes()?.try_into().map_err(|_| crate::snap::Refused::new("a device's address length"))?;
+            Some((a, r.u8()?))
+        } else {
+            None
+        };
+        let (carrier, carrier_up, carrier_down, operstate) = (r.bool()?, r.u32()?, r.u32()?, r.u8()?);
+        let qdisc = qdisc_named(r.str()?)?;
+        let up_qdisc = qdisc_named(r.str()?)?;
+        let (netns_immutable, addr_gen_mode) = (r.bool()?, r.u8()?);
+        let tun = if r.bool()? {
+            let (tap, flags) = (r.bool()?, r.u32()?);
+            let owner = (r.bool()?, r.u32()?);
+            let group = (r.bool()?, r.u32()?);
+            Some(TunInfo { tap, flags, owner: owner.0.then_some(owner.1), group: group.0.then_some(group.1), queues: r.u32()? })
+        } else {
+            None
+        };
+        let link_kind = match r.u8()? {
+            0 => None,
+            1 => Some(LinkKind::Dummy),
+            2 => Some(LinkKind::Xfrm { link: r.u32()?, if_id: r.u32()?, collect_md: r.bool()? }),
+            k => return Err(crate::snap::Refused::new(format!("a link kind {k}"))),
+        };
+        let mut stats = [0u64; 8];
+        for v in stats.iter_mut() {
+            *v = r.u64()?;
+        }
+        devs.push(NetDev {
+            index, name, kind, flags, gflags, mtu, min_mtu, max_mtu, txqlen, addr, broadcast, addr_assign_type, inet, carrier, carrier_up, carrier_down,
+            operstate, qdisc, up_qdisc, netns_immutable, addr_gen_mode, tun, link_kind, stats,
+        });
+    }
+    *TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Table { devs, last_index });
+    Ok(())
+}
+
 /// Every device, in the order they were registered.
 pub fn all() -> Vec<NetDev> {
     with(|t| t.devs.clone())

@@ -98,6 +98,94 @@ struct Rules {
 
 static RULES: Mutex<Option<Rules>> = Mutex::new(None);
 
+fn snap_rule(w: &mut crate::snap::W, x: &Rule) {
+    let range = |w: &mut crate::snap::W, v: Option<(u16, u16)>| {
+        w.bool(v.is_some());
+        let (a, b) = v.unwrap_or((0, 0));
+        w.u16(a);
+        w.u16(b);
+    };
+    w.u32(x.pref);
+    w.u32(x.table);
+    w.u8(x.action);
+    w.u32(x.flags);
+    w.u8(x.proto);
+    w.str(&x.iifname);
+    w.str(&x.oifname);
+    w.u32(x.mark);
+    w.u32(x.mark_mask);
+    w.u32(x.target);
+    w.u64(x.tun_id);
+    w.i32(x.suppress_prefixlen);
+    w.i32(x.suppress_ifgroup);
+    w.u8(x.l3mdev);
+    w.bool(x.uid_range.is_some());
+    let (lo, hi) = x.uid_range.unwrap_or((0, 0));
+    w.u32(lo);
+    w.u32(hi);
+    w.u8(x.ip_proto);
+    range(w, x.sport);
+    range(w, x.dport);
+    w.u8(x.dst_len);
+    w.u8(x.src_len);
+    w.u8(x.tos);
+    w.bytes(&x.dst);
+    w.bytes(&x.src);
+    w.u32(x.flow);
+}
+
+fn unsnap_rule(r: &mut crate::snap::R<'_>) -> Result<Rule, crate::snap::Refused> {
+    let range = |r: &mut crate::snap::R<'_>| -> Result<Option<(u16, u16)>, crate::snap::Refused> {
+        let some = r.bool()?;
+        let v = (r.u16()?, r.u16()?);
+        Ok(some.then_some(v))
+    };
+    let (pref, table, action, flags, proto) = (r.u32()?, r.u32()?, r.u8()?, r.u32()?, r.u8()?);
+    let (iifname, oifname) = (r.str()?.to_string(), r.str()?.to_string());
+    let (mark, mark_mask, target, tun_id) = (r.u32()?, r.u32()?, r.u32()?, r.u64()?);
+    let (suppress_prefixlen, suppress_ifgroup, l3mdev) = (r.i32()?, r.i32()?, r.u8()?);
+    let uid = (r.bool()?, r.u32()?, r.u32()?);
+    let ip_proto = r.u8()?;
+    let (sport, dport) = (range(r)?, range(r)?);
+    let (dst_len, src_len, tos) = (r.u8()?, r.u8()?, r.u8()?);
+    let (dst, src) = (r.bytes()?.to_vec(), r.bytes()?.to_vec());
+    Ok(Rule {
+        pref, table, action, flags, proto, iifname, oifname, mark, mark_mask, target, tun_id, suppress_prefixlen, suppress_ifgroup, l3mdev,
+        uid_range: uid.0.then_some((uid.1, uid.2)), ip_proto, sport, dport, dst_len, src_len, tos, dst, src, flow: r.u32()?,
+    })
+}
+
+/// The rules as a snapshot keeps them: both families' in order, and
+/// IPv4's tables.
+pub fn snap(w: &mut crate::snap::W) {
+    let mut g = RULES.lock().unwrap_or_else(|e| e.into_inner());
+    let rules = g.get_or_insert_with(|| Rules { v4: defaults(AF_INET), v6: defaults(AF_INET6), v4_tables: vec![RT_TABLE_MAIN, RT_TABLE_LOCAL] });
+    for list in [&rules.v4, &rules.v6] {
+        w.len_of(list.len());
+        for x in list {
+            snap_rule(w, x);
+        }
+    }
+    w.len_of(rules.v4_tables.len());
+    for t in &rules.v4_tables {
+        w.u32(*t);
+    }
+}
+
+/// The rules [`snap`] wrote, in place of these.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in lists.iter_mut() {
+        for _ in 0..r.len_of()? {
+            list.push(unsnap_rule(r)?);
+        }
+    }
+    let v4_tables = (0..r.len_of()?).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+    let [v4, v6] = lists;
+    *RULES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Rules { v4, v6, v4_tables });
+    Ok(())
+}
+
 /// A family's rules as the kernel starts them (`fib4_rules_init`,
 /// `fib6_rules_net_init`: `fib_default_rule_add`).
 fn defaults(family: u8) -> Vec<Rule> {
@@ -466,6 +554,20 @@ fn fill(family: u8, r: &Rule, resolved: bool, ifindex: &dyn Fn(&str) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rule comes back from a snapshot as it was, every field.
+    #[test]
+    fn a_rule_comes_back_from_its_snapshot() {
+        let x = Rule {
+            pref: 13000, table: 1003, action: FR_ACT_TO_TBL, flags: 0, proto: 0, iifname: "lo".into(), oifname: String::new(), mark: 0x10063, mark_mask: 0x1ffff, target: 0, tun_id: 0,
+            suppress_prefixlen: -1, suppress_ifgroup: -1, l3mdev: 0, uid_range: Some((10000, 19999)), ip_proto: 6, sport: None, dport: Some((53, 53)), dst_len: 0, src_len: 0, tos: 0,
+            dst: Vec::new(), src: Vec::new(), flow: 0,
+        };
+        let mut w = crate::snap::W::new();
+        snap_rule(&mut w, &x);
+        let b = w.into_bytes();
+        assert_eq!(unsnap_rule(&mut crate::snap::R::new(&b)).unwrap(), x);
+    }
 
     /// A rule as netd's `modifyIpRule` asks: priority, table, mark and
     /// mask; added after the rules of its priority, found again by what it
