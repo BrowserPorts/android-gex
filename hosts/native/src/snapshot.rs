@@ -407,6 +407,10 @@ fn survey() -> Vec<String> {
                 note(format!("map: {}", e.0), format!("pid {pid} ({name})"));
             }
         }
+        // Its own mount table's filesystems numbered first, as a snapshot
+        // writes a process's mounts before its descriptors (what refuses
+        // there is the first table's, said once above).
+        let _ = k.vfs.snap_refusals(&mut ids);
         for (fd, path, why) in k.fds.snap_refusals(&mut ids) {
             // The handle's own words, shortened, after the descriptor's.
             let what: String = why.split_once("carry yet: ").map_or(String::new(), |(_, w)| format!(": {}", w.chars().take(60).collect::<String>()));

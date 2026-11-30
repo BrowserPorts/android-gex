@@ -2542,6 +2542,10 @@ impl Namespace {
     pub fn snap_refusals(&self, ids: &mut crate::snap::Ids) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for (at, fs) in &self.mounts {
+            // Numbered as a snapshot numbers it, for the watches on it.
+            if let Some(a) = fs.watch_fs() {
+                ids.of_addr(crate::inotify::watch_fs_slot(a));
+            }
             let mut scratch = crate::snap::W::new();
             if let Err(e) = fs.snap(&mut scratch, ids) {
                 out.push((at.clone(), e.0));
