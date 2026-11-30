@@ -56,6 +56,29 @@ check() {
     fi
 }
 
+# withmodem <program>: the program with the emulator's devices and, when
+# GEX_MODEM names oracle/modem.sh's output, its modem simulator behind the
+# port named "modem".
+withmodem() {
+    if [ -z "${GEX_MODEM:-}" ] || [ "$GEXC" = native ]; then
+        GEX_EMULATOR_HOST=1 check "$1" "$1 ok" 0 root
+        return
+    fi
+    sockdir=$(mktemp -d /tmp/gexmodem.XXXXXX)
+    GEX_MODEM_ARTIFACTS="$GEX_MODEM/artifacts" GEX_MODEM_STATE="$sockdir" \
+        "$GEX_MODEM/gex-modem" "$sockdir/s" 2>"$ERR/$1.modem.err" &
+    mpid=$!
+    i=0
+    until [ -S "$sockdir/s" ] || [ $i -ge 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    GEX_EMULATOR_HOST=1 GEX_EMULATOR_MODEM="$sockdir/s" check "$1" "$1 ok" 0 root
+    kill "$mpid" 2>/dev/null
+    wait "$mpid" 2>/dev/null
+    rm -rf "$sockdir"
+}
+
 # hostfwd <program>: fwdecho, with this script as the host connecting to it.
 hostfwd() {
     port=18555
@@ -204,6 +227,9 @@ run() {
     vsock) GEX_EMULATOR_HOST=1 check "$1" "vsock ok" 0 ;;
     # So are its consoles.
     hvc) GEX_EMULATOR_HOST=1 check "$1" "hvc ok" 0 root ;;
+    # Its modem port, with the modem simulator modem.sh builds when
+    # GEX_MODEM names its directory (else the test skips).
+    vport) withmodem "$1" ;;
     # A TUN device, as Android's Thread network service makes one.
     tun) check "$1" "tun ok" 0 root ;;
     # Code a thread runs while another writes its page again and flushes it.
@@ -307,7 +333,7 @@ if [ "$#" -gt 0 ]; then
         run "$p"
     done
 else
-    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig ownfiles posixacl fileattr verity bindershm"
+    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig ownfiles posixacl fileattr verity bindershm vport"
     for p in $all; do
         run "$p"
     done
