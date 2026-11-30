@@ -33,8 +33,10 @@ status=0
 # file in a tmpfs (/dev/shm), carried with its mount. snapeight: the pair
 # over binder, the parent the context manager answering its child's calls.
 # snapnine: the child in a mount namespace of its own, with a tmpfs there.
+# snapten: a memfd mapped twice, written through one view and read through
+# the other with no system call between (one memory, not two copies).
 # SNAPS="snapsix snapeight" runs only those.
-for p in ${SNAPS:-snapone snaptwo snapthree snapfour snapfive snapsix snapseven snapeight snapnine}; do
+for p in ${SNAPS:-snapone snaptwo snapthree snapfour snapfive snapsix snapseven snapeight snapnine snapten}; do
 case $p in
     snapone) set -- "$HERE/bin/$p" "$HERE/src/$p.c" ;;
     snapfive) set -- "$HERE/bin/low/$p" "$HERE/bin/$p" ;;
