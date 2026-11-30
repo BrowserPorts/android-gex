@@ -19,6 +19,7 @@ pub mod libprov;
 pub(crate) mod elfprov;
 pub mod aot_share;
 pub mod gfxstream;
+mod vports;
 pub mod gl;
 pub mod profile;
 pub mod pe_units;
@@ -4608,6 +4609,7 @@ fn mount_filesystems(
     // The emulator's graphics pipes behind the goldfish pipe, when the
     // kernel stands in for the emulator.
     crate::gfxstream::install();
+    crate::vports::install();
     if opts.gl {
         // Named for what it is rather than as `/dev/dri/renderD128`: this is
         // not a DRM device and a program that probed it as one would be
