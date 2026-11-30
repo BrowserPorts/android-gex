@@ -517,6 +517,15 @@ mod hostflag {
 }
 
 impl FileSystem for HostFs {
+    /// Its root on the host and whether it is read-only: what it holds is
+    /// the host's files, which are still there for a restore on this host.
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let root = self.root.to_str().ok_or_else(|| crate::snap::Refused::new("a host tree whose path is not text"))?;
+        w.str(root);
+        w.bool(self.read_only);
+        Ok(crate::snap::FS_HOSTFS)
+    }
+
     /// By the host's number for the filesystem the tree is on: two
     /// mounts of one host tree (a sysroot, and a directory of it bound in
     /// again) are one filesystem, whose files are the same files by

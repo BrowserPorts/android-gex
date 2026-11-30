@@ -95,6 +95,9 @@ pub const FS_BPF: Kind = 108;
 /// the kernel's security server, carried apart).
 pub const FS_TRACEFS: Kind = 109;
 pub const FS_SELINUXFS: Kind = 110;
+/// A tree of the host's (the sysroot, a host directory bound in): its path
+/// on the host and whether it is read-only (the files are the host's own).
+pub const FS_HOSTFS: Kind = 111;
 
 /// Why a snapshot could not be taken or read: what stopped it, as a
 /// person reading the error needs it ("a binder thread with a reply

@@ -165,6 +165,14 @@ pub fn unsnap_fs(kind: crate::snap::Kind, r: &mut crate::snap::R<'_>, cx: &mut d
         crate::snap::FS_BPF => Arc::new(bpffs::BpfFs::unsnap(r, cx)?),
         crate::snap::FS_TRACEFS => tracefs::instance(),
         crate::snap::FS_SELINUXFS => Arc::new(SelinuxFs::of_kernel()),
+        crate::snap::FS_HOSTFS => {
+            let root = r.str()?.to_string();
+            if r.bool()? {
+                Arc::new(hostfs::HostFs::read_only(root))
+            } else {
+                Arc::new(hostfs::HostFs::new(root))
+            }
+        }
         crate::snap::FS_DEVFS => Arc::new(DevFs::new()),
         crate::snap::FS_EXT4 => {
             let dev = crate::block::unsnap_block(&mut crate::snap::R::new(r.bytes()?))?;
