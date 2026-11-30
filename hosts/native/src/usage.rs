@@ -29,6 +29,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 struct Running {
     tid: u64,
     base: u64,
+    /// Its time in this process as it last said at a tick ([`tick`]).
+    seen: u64,
 }
 
 #[derive(Default)]
@@ -98,7 +100,7 @@ impl Counting {
         let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let start = gex_kernel::syscalls::clock_ns(k.clock, 1);
         let base = thread_now();
-        let running = Running { tid: host_tid(), base };
+        let running = Running { tid: host_tid(), base, seen: 0 };
         {
             let mut all = PROCS.lock().unwrap_or_else(|e| e.into_inner());
             let p = all.entry(k.pid).or_insert_with(|| Proc { start_ns: start, ..Proc::default() });
@@ -158,7 +160,12 @@ fn cpu_ns(thread: bool) -> u64 {
 
 /// A system call: every 64th looks at the clock, and once `LOOK_EVERY` has
 /// passed, the process's time is said if it has grown by a tick, so a
-/// process that runs for long is seen as it goes.
+/// process that runs for long is seen as it goes. The process's time here
+/// is its threads' as each last said it at a tick of its own: one host
+/// query, this thread's, where asking every thread of the process at each
+/// thread's tick was the square of their number (a hundred-odd in
+/// system_server). A thread asleep uses no time, so what it said holds;
+/// [`total`] (the process's CPU clock) still asks every thread.
 pub(crate) fn tick() {
     MINE.with(|m| {
         let mut m = m.borrow_mut();
@@ -168,9 +175,16 @@ pub(crate) fn tick() {
             return;
         }
         mine.looked = Instant::now();
-        say_task(mine, thread_now(), SAY_EVERY_NS);
-        let t = total(mine.pid);
-        let said = PROCS.lock().unwrap_or_else(|e| e.into_inner()).get(&mine.pid).map_or(0, |p| p.said);
+        let now = thread_now();
+        say_task(mine, now, SAY_EVERY_NS);
+        let (t, said) = {
+            let mut all = PROCS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = all.get_mut(&mine.pid) else { return };
+            if let Some(r) = p.live.get_mut(&mine.token) {
+                r.seen = now.saturating_sub(r.base);
+            }
+            (p.done + p.live.values().map(|r| r.seen).sum::<u64>(), p.said)
+        };
         if t.saturating_sub(said) >= SAY_EVERY_NS {
             say(mine, t);
         }
