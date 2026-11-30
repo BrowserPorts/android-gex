@@ -5511,6 +5511,7 @@ fn place_image(
             "[stack]",
         );
         mm.set_start_stack(layout.sp);
+        mm.set_strings(layout.strings);
     });
 
     // Finally the initial register state: sp, and x0 cleared the way Linux

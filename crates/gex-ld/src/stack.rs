@@ -128,6 +128,11 @@ pub struct StackLayout {
     /// The auxiliary vector as it was written, its `AT_NULL` pair included:
     /// what Linux keeps as the address space's `saved_auxv`.
     pub auxv: Vec<u8>,
+    /// Where the argument and environment strings are: `arg_start`,
+    /// `arg_end`, `env_start`, `env_end` as Linux's `mm` keeps them (each
+    /// end one past the last string's NUL), what `/proc/<pid>/cmdline`
+    /// and `environ` read.
+    pub strings: [u64; 4],
 }
 
 /// Construct the initial stack for a process.
@@ -176,6 +181,8 @@ pub fn build_initial_stack(
         blob.push(0);
     }
     let execfn_off = offsets_argv.first().copied().unwrap_or(0);
+    let args_off = (offsets_argv.first().copied().unwrap_or(blob.len()), offsets_env.first().copied().unwrap_or(blob.len()));
+    let env_end_off = blob.len();
     while !blob.len().is_multiple_of(8) {
         blob.push(0);
     }
@@ -258,7 +265,8 @@ pub fn build_initial_stack(
 
     let auxv_at = (n_words - 2 * auxv_pairs.len()) * ws as usize;
     let auxv = bytes[auxv_at..n_words * ws as usize].to_vec();
-    StackLayout { sp, low, bytes, auxv }
+    let strings = [blob_addr + args_off.0 as u64, blob_addr + args_off.1 as u64, blob_addr + args_off.1 as u64, blob_addr + env_end_off as u64];
+    StackLayout { sp, low, bytes, auxv, strings }
 }
 
 #[cfg(test)]
@@ -316,6 +324,18 @@ mod tests {
             Identity::default(),
         );
         assert_eq!(l.sp % 16, 0);
+    }
+
+    #[test]
+    fn the_strings_range_is_argv_then_envp() {
+        let args = vec!["prog".to_string(), "-x".to_string()];
+        let env = vec!["A=1".to_string()];
+        let l = build_initial_stack(&dummy_image(), 0x8000_0000, &args, &env, [0; 16], Identity::default());
+        let [a0, a1, e0, e1] = l.strings;
+        let at = |a: u64| (a - l.low) as usize;
+        assert_eq!(&l.bytes[at(a0)..at(a1)], b"prog\0-x\0");
+        assert_eq!(a1, e0);
+        assert_eq!(&l.bytes[at(e0)..at(e1)], b"A=1\0");
     }
 
     #[test]

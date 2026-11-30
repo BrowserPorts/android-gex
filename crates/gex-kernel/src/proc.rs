@@ -480,6 +480,41 @@ pub struct PeerVm {
     pub rlimits: Option<std::sync::Weak<crate::syscalls::Rlimits>>,
 }
 
+/// `/proc/<pid>/cmdline` from the process's own memory
+/// (`fs/proc/base.c`'s `get_mm_cmdline`): the argument strings as they are
+/// now, so a process that writes over them names itself anew (the zygote's
+/// children write their package name over `argv[0]`). Past the strings'
+/// end when the last of them no longer ends in a NUL (`setproctitle(3)`
+/// ran into the environment): the first string, from up to a page. `None`
+/// where the host never said where the strings are.
+pub fn cmdline_from(vm: &PeerVm) -> Option<Vec<u8>> {
+    let [arg_start, arg_end, env_start, env_end] = vm.mm.lock().strings();
+    if env_end == 0 {
+        return None;
+    }
+    if arg_start >= arg_end {
+        return Some(Vec::new());
+    }
+    // Past the arguments only into the environment, when it follows them.
+    let env_end = if env_start != arg_end || env_end < env_start { arg_end } else { env_end };
+    let len = (env_end - arg_start) as usize;
+    let mut last = [0u8];
+    if vm.mem.read(arg_end - 1, &mut last) && last[0] != 0 {
+        // `get_mm_proctitle`: a page from the start, to its first NUL.
+        let mut page = vec![0u8; 4096];
+        let mut got = page.len();
+        while got > 0 && !vm.mem.read(arg_start, &mut page[..got]) {
+            got /= 2;
+        }
+        let mut n = page[..got].iter().position(|&b| b == 0).map_or(got, |i| i + 1);
+        n = n.min(len);
+        page.truncate(n);
+        return Some(page);
+    }
+    let mut out = vec![0u8; (arg_end - arg_start) as usize];
+    vm.mem.read(arg_start, &mut out).then_some(out)
+}
+
 /// `prctl` option gex adds: the calling process has crashed (`arg2` the
 /// note's address, `arg3` its length; [`ProcTable::set_crash`]).
 pub const PR_GEX_CRASH: u64 = 0x4745_0002;
@@ -2242,6 +2277,45 @@ fn errno_or(v: i32) -> Result<i32, Errno> {
 
 #[cfg(test)]
 mod tests {
+    /// A process's memory as a byte array from address 0x1000.
+    struct Bytes(std::sync::Mutex<Vec<u8>>);
+
+    impl PeerMem for Bytes {
+        fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+            let b = self.0.lock().unwrap();
+            let Some(at) = (addr as usize).checked_sub(0x1000) else { return false };
+            if at + out.len() > b.len() {
+                return false;
+            }
+            out.copy_from_slice(&b[at..at + out.len()]);
+            true
+        }
+        fn write(&self, addr: u64, data: &[u8]) -> bool {
+            let mut b = self.0.lock().unwrap();
+            let at = addr as usize - 0x1000;
+            b[at..at + data.len()].copy_from_slice(data);
+            true
+        }
+    }
+
+    /// `get_mm_cmdline`'s two cases: the strings as they are now, and past
+    /// their end when the last is no longer NUL-ended; nothing said, none.
+    #[test]
+    fn a_command_line_is_read_from_the_processs_memory() {
+        let mem = Arc::new(Bytes(std::sync::Mutex::new(b"app_process64\0-Xzygote\0A=1\0B=2\0".to_vec())));
+        let mut map = crate::mem::MemoryMap::new(0x10_0000);
+        let vm = |map: crate::mem::MemoryMap, mem: &Arc<Bytes>| PeerVm { mm: crate::mem::Mm::new(map), mem: Arc::clone(mem) as Arc<dyn PeerMem>, fs: None, rlimits: None };
+        assert_eq!(cmdline_from(&vm(map.clone(), &mem)), None);
+        map.set_strings([0x1000, 0x1000 + 23, 0x1000 + 23, 0x1000 + 31]);
+        assert_eq!(cmdline_from(&vm(map.clone(), &mem)).unwrap(), b"app_process64\0-Xzygote\0");
+        // The zygote's child: its name over argv[0], the rest cleared.
+        mem.write(0x1000, b"com.android.phone\0\0\0\0\0\0");
+        assert_eq!(cmdline_from(&vm(map.clone(), &mem)).unwrap(), b"com.android.phone\0\0\0\0\0\0");
+        // setproctitle into the environment: the first string, to its NUL.
+        mem.write(0x1000, b"a long title over all of it\0\0\0\0");
+        assert_eq!(cmdline_from(&vm(map, &mem)).unwrap(), b"a long title over all of it\0");
+    }
+
     use super::*;
 
     /// The `SIGCHLD` `a` has been sent, and with what: (`si_code`, child,

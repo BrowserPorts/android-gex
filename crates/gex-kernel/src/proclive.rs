@@ -303,6 +303,10 @@ impl ProcSource for KernelProcSource {
     fn rlimits(&self) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
         Some(self.0.get()?.rlimits.upgrade()?.get())
     }
+    fn cmdline_of(&self, pid: i32) -> Option<Vec<u8>> {
+        let vm = self.0.get()?.procs.vm(pid).ok()?;
+        crate::proc::cmdline_from(&vm)
+    }
     fn rlimits_of(&self, pid: i32) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
         let vm = self.0.get()?.procs.vm(pid).ok()?;
         Some(vm.rlimits.as_ref()?.upgrade()?.get())

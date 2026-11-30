@@ -83,6 +83,12 @@ pub trait ProcSource: Send + Sync {
         None
     }
     /// Another process's, the same.
+    /// `/proc/<pid>/cmdline` read from that process's memory
+    /// ([`crate::proc::cmdline_from`]); `None` to answer with the
+    /// arguments it was started with.
+    fn cmdline_of(&self, _pid: i32) -> Option<Vec<u8>> {
+        None
+    }
     fn rlimits_of(&self, _pid: i32) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
         None
     }
@@ -1148,7 +1154,7 @@ impl ProcFs {
             "cgroup" => crate::cgroup::proc_file(e.pid),
             "statm" => statm_text(&e.usage).into_bytes(),
             "limits" => limits_text(&self.source.rlimits_of(e.pid)?).into_bytes(),
-            "cmdline" => e.cmdline().to_vec(),
+            "cmdline" => self.source.cmdline_of(e.pid).unwrap_or_else(|| e.cmdline().to_vec()),
             "comm" => format!("{comm}\n").into_bytes(),
             // Another process's memory and environment are not ours to show.
             "environ" | "maps" => Vec::new(),
@@ -1164,7 +1170,7 @@ impl ProcFs {
         Some(match path {
             "self/maps" => s.maps().into_bytes(),
             "self/cgroup" => crate::cgroup::proc_file(s.pid()),
-            "self/cmdline" => s.cmdline(),
+            "self/cmdline" => s.cmdline_of(s.pid()).unwrap_or_else(|| s.cmdline()),
             "self/environ" => s.environ(),
             "self/auxv" => s.auxv(),
             "self/oom_score_adj" => format!("{}\n", s.oom_score_adj()?).into_bytes(),

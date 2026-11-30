@@ -673,6 +673,12 @@ pub struct MemoryMap {
     /// Where the program's stack began at `execve` (`mm->start_stack`),
     /// which `/proc/<pid>/stat` gives; 0 until a host says.
     start_stack: u64,
+    /// Where the argument and environment strings were put at `execve`
+    /// (`mm->arg_start`, `arg_end`, `env_start`, `env_end`), which
+    /// `/proc/<pid>/cmdline` reads; all 0 until a host says. Kept by a
+    /// fork's copy; not in a snapshot (a restore makes the process as a
+    /// fresh run of its program first, which puts them where they were).
+    strings: [u64; 4],
     /// What readers that do not own the map see of it ([`MapView`]).
     view: ViewCell,
     brk_start: u64,
@@ -968,6 +974,7 @@ impl MemoryMap {
             aliases: Aliases::default(),
             pages: HostPages::default(),
             start_stack: 0,
+            strings: [0; 4],
             view: ViewCell(std::sync::Arc::new(MapView::new(&[]))),
             generation: 0,
             brk_start: page_align_up(brk_start),
@@ -1246,6 +1253,17 @@ impl MemoryMap {
         }
         self.generation += 1;
         self.publish();
+    }
+
+    /// Where `execve` put the argument and environment strings
+    /// ([`Self::strings`]).
+    pub fn set_strings(&mut self, strings: [u64; 4]) {
+        self.strings = strings;
+    }
+
+    /// `arg_start`, `arg_end`, `env_start`, `env_end`.
+    pub fn strings(&self) -> [u64; 4] {
+        self.strings
     }
 
     /// The stack pointer the program started with ([`Self::start_stack`]).
