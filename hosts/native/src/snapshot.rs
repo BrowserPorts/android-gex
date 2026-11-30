@@ -629,6 +629,10 @@ pub(crate) fn write(dir: &std::path::Path) -> Result<String, String> {
         let mut w = gex_kernel::snap::W::new();
         gex_kernel::netsnap::snap(&mut w).map_err(|e| format!("network: {e}"))?;
         std::fs::write(dir.join("net.bin"), w.into_bytes()).map_err(|e| format!("network: {e}"))?;
+        // The pseudoterminal pairs, which the descriptors' ends name.
+        let mut w = gex_kernel::snap::W::new();
+        crate::pty::snap(&mut w);
+        std::fs::write(dir.join("ptys.bin"), w.into_bytes()).map_err(|e| format!("ptys: {e}"))?;
     }
     // The mounts first (the first process's namespace, which a restore makes
     // before any descriptor): the descriptors open on their files name them.
@@ -949,6 +953,11 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let h = gex_kernel::vsock::unsnap(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_PTY => {
+            let remote = cx.k.ptys.ok_or_else(|| anyhow!("{path}: a pseudoterminal, and this run has no table of them"))?;
+            let h = std::sync::Arc::new(gex_kernel::pty::RemotePty::unsnap(ir, remote).map_err(re)?);
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
         gex_kernel::snap::KIND_TUN => {
             let h = gex_kernel::tun::TunFile::unsnap(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
@@ -1223,6 +1232,11 @@ pub(crate) fn apply(store: &mut wasmtime::Store<crate::HostState>, memory: &gex_
         if net.exists() {
             let bytes = std::fs::read(&net).with_context(|| net.display().to_string())?;
             gex_kernel::netsnap::unsnap(&mut gex_kernel::snap::R::new(&bytes)).map_err(|e| anyhow!("{e}"))?;
+        }
+        let ptys = dir.join("ptys.bin");
+        if ptys.exists() {
+            let bytes = std::fs::read(&ptys).with_context(|| ptys.display().to_string())?;
+            crate::pty::unsnap(&mut gex_kernel::snap::R::new(&bytes)).map_err(|e| anyhow!("{e}"))?;
         }
         let cgroups = dir.join("cgroups.bin");
         if cgroups.exists() {

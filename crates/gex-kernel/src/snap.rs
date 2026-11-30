@@ -82,6 +82,9 @@ pub const KIND_INOTIFY: Kind = 22;
 /// A TUN or TAP queue: its device by index (the device table is carried
 /// apart).
 pub const KIND_TUN: Kind = 23;
+/// One end of a pseudoterminal pair, by the pair's number in the host's
+/// table (carried apart).
+pub const KIND_PTY: Kind = 24;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;

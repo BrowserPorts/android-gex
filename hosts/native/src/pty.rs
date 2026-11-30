@@ -25,6 +25,23 @@ fn table() -> &'static Mutex<Vec<Arc<Pty>>> {
 
 static PROCS: OnceLock<Arc<ProcTable>> = OnceLock::new();
 
+/// The pairs as a snapshot keeps them, each by its number (its place).
+pub(crate) fn snap(w: &mut gex_kernel::snap::W) {
+    let t = table().lock().unwrap_or_else(|e| e.into_inner());
+    w.len_of(t.len());
+    for p in t.iter() {
+        p.snap(w);
+    }
+}
+
+/// The pairs [`snap`] wrote, in place of these (a restore's: none yet).
+pub(crate) fn unsnap(r: &mut gex_kernel::snap::R<'_>) -> Result<(), gex_kernel::snap::Refused> {
+    let n = r.len_of()?;
+    let pairs = (0..n).map(|_| Pty::unsnap(r).map(Arc::new)).collect::<Result<Vec<_>, _>>()?;
+    *table().lock().unwrap_or_else(|e| e.into_inner()) = pairs;
+    Ok(())
+}
+
 /// The machine's process table, once the host has set it up.
 pub fn procs() -> Option<Arc<ProcTable>> {
     PROCS.get().cloned()

@@ -77,6 +77,30 @@ impl Pty {
     }
 
     /// The pair's wait queue.
+    /// The pair as a snapshot keeps it: its line discipline, both
+    /// directions' bytes, its number and lock, and its ends' counts.
+    pub fn snap(&self, w: &mut crate::snap::W) {
+        self.tty.snap(w);
+        let s = self.lock();
+        w.bytes(&s.to_slave.iter().copied().collect::<Vec<u8>>());
+        w.bytes(&s.to_master.iter().copied().collect::<Vec<u8>>());
+        w.u32(s.ptn);
+        w.bool(s.locked);
+        w.u32(s.master_open);
+        w.u32(s.slave_open);
+        w.bool(s.slave_ever);
+        w.bool(s.slave_eof);
+    }
+
+    /// A pair as [`Self::snap`] wrote it.
+    pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Pty, crate::snap::Refused> {
+        let tty = Tty::unsnap(r)?;
+        let to_slave = r.bytes()?.iter().copied().collect();
+        let to_master = r.bytes()?.iter().copied().collect();
+        let st = State { to_slave, to_master, ptn: r.u32()?, locked: r.bool()?, master_open: r.u32()?, slave_open: r.u32()?, slave_ever: r.bool()?, slave_eof: r.bool()? };
+        Ok(Pty { tty, st: Mutex::new(st), queue: crate::wait::Queue::new() })
+    }
+
     pub fn queue_id(&self) -> u32 {
         self.queue.id()
     }
@@ -363,7 +387,21 @@ impl RemotePty {
     }
 }
 
+impl RemotePty {
+    /// An end a snapshot wrote, on the pair the host's table has under the
+    /// same number (restored before it): its count is the pair's, carried.
+    pub fn unsnap(r: &mut crate::snap::R<'_>, remote: Remote) -> Result<RemotePty, crate::snap::Refused> {
+        Ok(RemotePty { id: r.i32()?, master: r.bool()?, remote })
+    }
+}
+
 impl crate::vfs::FileHandle for RemotePty {
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        w.i32(self.id);
+        w.bool(self.master);
+        Ok(crate::snap::KIND_PTY)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         match (self.remote.read)(self.id, self.m(), buf) {
             n if n >= 0 => Ok(n as u64),

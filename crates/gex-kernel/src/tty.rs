@@ -276,6 +276,40 @@ impl Tty {
         }
     }
 
+    /// The line discipline as a snapshot keeps it: settings, size, groups,
+    /// the line being edited and its modes.
+    pub fn snap(&self, w: &mut crate::snap::W) {
+        let s = self.lock();
+        w.bytes(&s.termios);
+        w.bytes(&s.locked);
+        for v in [s.winsize.0, s.winsize.1, s.winsize.2, s.winsize.3] {
+            w.u16(v);
+        }
+        w.i32(s.fg);
+        w.i32(s.sid);
+        w.len_of(s.line.len());
+        for &(b, cols) in &s.line {
+            w.u8(b);
+            w.u8(cols);
+        }
+        w.bool(s.literal);
+        w.bool(s.stopped);
+        w.i32(s.ldisc);
+        w.bool(s.exclusive);
+        w.bool(s.softcar);
+    }
+
+    /// A terminal as [`Self::snap`] wrote it.
+    pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Tty, crate::snap::Refused> {
+        let a60 = |r: &mut crate::snap::R<'_>| -> Result<[u8; 60], crate::snap::Refused> { r.bytes()?.try_into().map_err(|_| crate::snap::Refused::new("a terminal's settings' length")) };
+        let (termios, locked) = (a60(r)?, a60(r)?);
+        let winsize = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+        let (fg, sid) = (r.i32()?, r.i32()?);
+        let line = (0..r.len_of()?).map(|_| Ok((r.u8()?, r.u8()?))).collect::<Result<Vec<_>, crate::snap::Refused>>()?;
+        let st = State { termios, locked, winsize, fg, sid, line, literal: r.bool()?, stopped: r.bool()?, ldisc: r.i32()?, exclusive: r.bool()?, softcar: r.bool()? };
+        Ok(Tty { st: Mutex::new(st) })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         // A poisoned terminal has nothing to recover to; carry on with what is there.
         self.st.lock().unwrap_or_else(|e| e.into_inner())
