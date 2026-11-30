@@ -167,6 +167,31 @@ struct Inner {
     cid: u32,
 }
 
+/// A vsock socket as its snapshot wrote it, its port bound again.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    use crate::snap::Refused;
+    let state = match r.u8()? {
+        0 => State::Unconnected,
+        1 => State::Listening,
+        2 => {
+            let peer = (r.u32()?, r.u32()?);
+            State::Connected { peer, host: crate::emuhost::Connection::unsnap(r)? }
+        }
+        3 => State::Shut { peer: (r.u32()?, r.u32()?) },
+        other => return Err(Refused::new(format!("a vsock socket's state {other}"))),
+    };
+    let has_port = r.bool()?;
+    let port = r.u32()?;
+    let cid = r.u32()?;
+    let port = has_port.then_some(port);
+    if let Some(p) = port {
+        if !BOUND.lock().unwrap_or_else(|e| e.into_inner()).insert(p) {
+            return Err(Refused::new(format!("vsock port {p} bound twice")));
+        }
+    }
+    Ok(Arc::new(Socket { inner: Mutex::new(Inner { state, port, cid }), queue: crate::wait::Queue::new() }))
+}
+
 /// One vsock stream socket.
 #[derive(Debug)]
 pub struct Socket {
@@ -322,6 +347,31 @@ impl Drop for Socket {
 }
 
 impl FileHandle for Socket {
+    /// Its state (a connection's host end with it: the emulator's host is
+    /// this kernel's own, [`crate::emuhost`]), its port and CID.
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        let inner = self.lock();
+        match &inner.state {
+            State::Unconnected => w.u8(0),
+            State::Listening => w.u8(1),
+            State::Connected { peer, host } => {
+                w.u8(2);
+                w.u32(peer.0);
+                w.u32(peer.1);
+                host.snap(w);
+            }
+            State::Shut { peer } => {
+                w.u8(3);
+                w.u32(peer.0);
+                w.u32(peer.1);
+            }
+        }
+        w.bool(inner.port.is_some());
+        w.u32(inner.port.unwrap_or(0));
+        w.u32(inner.cid);
+        Ok(crate::snap::KIND_VSOCK)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         self.recv(buf, false)
     }
@@ -397,6 +447,26 @@ impl FileHandle for Socket {
 
 #[cfg(test)]
 mod tests {
+    /// A connected socket comes back from its snapshot with its host end:
+    /// the service it joined, and the answer it had yet to read.
+    #[test]
+    fn a_connection_comes_back_from_its_snapshot() {
+        let mut host = crate::emuhost::Connection::new();
+        host.send(b"pipe:qemud:boot-properties\0");
+        host.send(b"0004list");
+        assert!(host.pending() > 0, "the list's end waits to be read");
+        let s = Socket { inner: Mutex::new(Inner { state: State::Connected { peer: (2, 5000), host }, port: Some(54_321), cid: 3 }), queue: crate::wait::Queue::new() };
+        let mut w = crate::snap::W::new();
+        assert_eq!(s.snap(&mut w, &mut crate::snap::Ids::new()).unwrap(), crate::snap::KIND_VSOCK);
+        drop(s);
+        let bytes = w.into_bytes();
+        let back = unsnap(&mut crate::snap::R::new(&bytes)).unwrap();
+        // Written again, it is the same: state, host end, port and CID.
+        let mut again = crate::snap::W::new();
+        back.snap(&mut again, &mut crate::snap::Ids::new()).unwrap();
+        assert_eq!(again.into_bytes(), bytes);
+    }
+
     use super::*;
 
     fn addr(cid: u32, port: u32) -> Vec<u8> {

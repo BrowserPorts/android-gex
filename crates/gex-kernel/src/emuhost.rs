@@ -141,6 +141,65 @@ impl Default for Connection {
 }
 
 impl Connection {
+    /// The stream's host end as a snapshot keeps it: where it is in the
+    /// connector, which service it is joined to and the partial frame it
+    /// holds, and what it has yet to send.
+    pub fn snap(&self, w: &mut crate::snap::W) {
+        match &self.state {
+            State::Connecting(b) => {
+                w.u8(0);
+                w.bytes(b);
+            }
+            State::Refused => w.u8(1),
+            State::Qemud { service, partial } => {
+                w.u8(2);
+                w.u8(match service {
+                    Service::Sensors => 0,
+                    Service::BootProperties => 1,
+                });
+                w.bytes(partial);
+            }
+            State::Misc(b) => {
+                w.u8(3);
+                w.bytes(b);
+            }
+        }
+        let (a, b) = self.out.as_slices();
+        w.len_of(a.len() + b.len());
+        for part in [a, b] {
+            for &c in part {
+                w.u8(c);
+            }
+        }
+    }
+
+    /// A host end as [`Self::snap`] wrote it.
+    pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Connection, crate::snap::Refused> {
+        use crate::snap::Refused;
+        let state = match r.u8()? {
+            0 => State::Connecting(r.bytes()?.to_vec()),
+            1 => State::Refused,
+            2 => {
+                let service = match r.u8()? {
+                    0 => Service::Sensors,
+                    1 => Service::BootProperties,
+                    other => return Err(Refused::new(format!("an emulator service {other}"))),
+                };
+                State::Qemud { service, partial: r.bytes()?.to_vec() }
+            }
+            3 => State::Misc(r.bytes()?.to_vec()),
+            other => return Err(Refused::new(format!("an emulator connection's state {other}"))),
+        };
+        let n = r.len_of()?;
+        let mut out = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            out.push_back(r.u8()?);
+        }
+        Ok(Connection { state, out })
+    }
+}
+
+impl Connection {
     pub fn new() -> Connection {
         Connection { state: State::Connecting(Vec::new()), out: VecDeque::new() }
     }

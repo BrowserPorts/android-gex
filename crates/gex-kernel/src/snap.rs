@@ -70,6 +70,8 @@ pub const KIND_BINDER: Kind = 16;
 /// A BPF map's and a BPF program's descriptors, the object by its own number.
 pub const KIND_BPF_MAP: Kind = 17;
 pub const KIND_BPF_PROG: Kind = 18;
+/// A vsock socket, with the emulator host's end of its connection.
+pub const KIND_VSOCK: Kind = 19;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;
