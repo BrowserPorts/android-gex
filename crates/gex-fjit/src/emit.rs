@@ -372,7 +372,8 @@ pub fn emit(m: &ModuleCx<'_>, f: &Function, loops: &[Loop], stats: &mut Stats) -
 /// block reads, traps on or reloads: such a write matters only on edges
 /// whose target reads the flag, and is done there (in V8's baseline tier a
 /// `cmp` before a loop's branch would otherwise compute all four flags on
-/// every trip for an exit taken once). `GEX_FJIT_EXP=NOSINK` keeps them.
+/// every trip for an exit taken once). `GEX_CGEN_EXP=NOSINK` keeps them
+/// (the experiment switches are the C tier's, `gex_cgen::func::exp`).
 fn trailing_flag_writes(stmts: &[Stmt]) -> Vec<usize> {
     if cf::exp("NOSINK") {
         return Vec::new();
