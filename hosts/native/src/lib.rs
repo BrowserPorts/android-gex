@@ -7647,11 +7647,11 @@ fn remiss(caller: &mut Caller<'_, HostState>, shared: &Arc<Mutex<JitShared>>, pc
 /// context first, so nothing is lost), and what it takes then is the
 /// modules with code on the page it was going to ([`Take`],
 /// [`replay_into`]); the rest it keeps note of. A thread starts with
-/// none. Off unless asked: the eager way is the one every other program
-/// has been run with.
+/// none. On unless `GEX_LAZY_CATCH_UP=0` (the eager way): every Android
+/// boot has run this way (`tests/android/oracle/boot.sh`).
 fn lazy_catch_up() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("GEX_LAZY_CATCH_UP").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("GEX_LAZY_CATCH_UP").is_none_or(|v| v != "0"))
 }
 
 /// Replay anything this store has not seen, cheaply enough to call often: the

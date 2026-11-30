@@ -38,24 +38,35 @@
 use anyhow::{anyhow, bail, Result};
 use gex_emit::dense::{self, Section};
 
-/// Whether this run asked for dense tables (`GEX_DENSE=1`).
+/// What `GEX_DENSE` says, if it is set: `0` off, anything else on.
+fn asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("GEX_DENSE").ok().map(|v| v != "0"))
+}
+
+/// Whether this run wants dense tables: unless `GEX_DENSE=0`. Every
+/// Android boot has run with them (`tests/android/oracle/boot.sh`): a
+/// thread's dispatch costs what it writes, not its tables' whole size.
 pub(crate) fn wanted() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GEX_DENSE").is_ok_and(|v| v != "0"))
+    asked().unwrap_or(true)
 }
 
 /// Turn dense emission on for this run, before anything is translated,
-/// where the run can have it; says why not where it cannot.
+/// where the run can have it; says why not where it cannot, when asked.
 pub(crate) fn start() {
     if !wanted() || dense::on() {
         return;
     }
     if gex_abi::X86 {
-        eprintln!("gex: GEX_DENSE: not for x86 yet (its other mode's directory); classic tables");
+        if asked() == Some(true) {
+            eprintln!("gex: GEX_DENSE: not for x86 yet (its other mode's directory); classic tables");
+        }
         return;
     }
     if gex_emit::profile::enabled() {
-        eprintln!("gex: GEX_DENSE: not with profiling (its module defines global 0); classic tables");
+        if asked() == Some(true) {
+            eprintln!("gex: GEX_DENSE: not with profiling (its module defines global 0); classic tables");
+        }
         return;
     }
     dense::set(true);
