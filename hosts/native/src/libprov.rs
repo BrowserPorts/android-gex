@@ -416,11 +416,6 @@ pub(crate) fn relocate_once(cx: &mut wasmtime::StoreContextMut<'_, HostState>, i
     Ok(())
 }
 
-/// `gex.provider_try` calls (a Lua protected call each: lua_pcall,
-/// lua_resume, lua_close's finalizers, the parser) and the throws they
-/// caught, for GEX_WIN_STATS.
-pub static TRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static THROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A `gex.provider_throw` unwinding to its `gex.provider_try`.
 #[derive(Debug)]
@@ -437,18 +432,16 @@ impl std::error::Error for Throw {}
 /// `gex.ftab_twin(addr)`: the table index of the lifted twin of the export
 /// at `addr` (`gex_abi::ftab::TWIN`), 0 when its unit has none. A provider
 /// calls it only to fall back (provider.h `gp_lifted`); each address's
-/// first fallback is reported (`GEX_PROVIDER_TWIN_LOG=0` quiets it), every
-/// one counted.
+/// first fallback is reported (`GEX_PROVIDER_TWIN_LOG=0` quiets it).
 fn ftab_twin(caller: Caller<'_, HostState>, addr: i64) -> i32 {
     let addr = addr as u64;
-    TWIN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let idx = caller
         .data()
         .jit
         .as_ref()
         .and_then(|j| j.shared.lock().unwrap_or_else(|e| e.into_inner()).ftab.map.twin(addr))
         .map_or(0, |f| f.idx);
-    if std::env::var("GEX_PROVIDER_TWIN_LOG").as_deref() != Ok("0") && TWIN_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(addr) {
+    if twin_log() && TWIN_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(addr) {
         if idx == 0 {
             eprintln!("gex: provider at {addr:#x} fell back to its lifted body, but its unit has none");
         } else {
@@ -458,9 +451,13 @@ fn ftab_twin(caller: Caller<'_, HostState>, addr: i64) -> i32 {
     idx as i32
 }
 
-/// Fallbacks to lifted twins so far ([`ftab_twin`]).
-pub(crate) static TWIN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TWIN_SEEN: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// `GEX_PROVIDER_TWIN_LOG`, on unless `0` (read once).
+fn twin_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GEX_PROVIDER_TWIN_LOG").as_deref() != Ok("0"))
+}
 
 /// Where a provider's own threads start (`__gex_thread_start`, bound by
 /// [`install`]): musl's `clone` sets the child's PC to it.
@@ -487,14 +484,12 @@ pub(crate) fn register(linker: &mut Linker<HostState>) -> Result<()> {
         return register64(linker);
     }
     linker.func_wrap(IMPORT_MODULE, "provider_try", |mut caller: Caller<'_, HostState>, f: i32, arg: i32| -> wasmtime::Result<i32> { crate::host((|| -> anyhow::Result<i32> {
-        TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let func = ftab::table_func(&mut caller, f as u32)?;
         let typed = func.typed::<i32, ()>(&caller).context("gex.provider_try: the function is not void(int)")?;
         match typed.call(&mut caller, arg) {
             Ok(()) => Ok(0),
             Err(e) => match e.downcast_ref::<Throw>() {
                 Some(t) => {
-                    THROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(t.0)
                 }
                 None => Err(anyhow::Error::from(e)),

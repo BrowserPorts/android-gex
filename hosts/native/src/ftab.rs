@@ -176,44 +176,11 @@ fn raise_icall_limit(mut cx: impl AsContextMut<Data = HostState>, held: u64) -> 
     Ok(())
 }
 
-/// `GEX_WIN_STATS` counters: host lookups, run-time translations, lookups
-/// answered with the fallback, stale functions found on a lookup.
-/// Whether `GEX_WIN_STATS` is set (read once).
-pub(crate) fn stats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("GEX_WIN_STATS").is_some())
-}
-
-pub(crate) mod stats {
-    use std::sync::atomic::AtomicU64;
-    pub static LOOKUPS: AtomicU64 = AtomicU64::new(0);
-    pub static TRANSLATED: AtomicU64 = AtomicU64::new(0);
-    pub static FALLBACKS: AtomicU64 = AtomicU64::new(0);
-    pub static STALE: AtomicU64 = AtomicU64::new(0);
-    /// Guest execution redirected by trapping out of every wasm frame
-    /// (`HostState::resume_at`: signals, NtContinue, exception dispatch),
-    /// which discards the whole nest.
-    pub static RESUMES: AtomicU64 = AtomicU64::new(0);
-    /// Why each resume happened (`note_resume_cause`), by cause and target.
-    pub static RESUME_CAUSES: std::sync::Mutex<Option<std::collections::HashMap<(String, u64), u64>>> = std::sync::Mutex::new(None);
-    /// Record a trap-out resume's cause (a syscall's name, an exception
-    /// code, a signal) and where the guest went.
-    pub fn note_resume_cause(cause: String, target: u64) {
-        *RESUME_CAUSES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry((cause, target)).or_default() += 1;
-    }
-    /// Calls the fallback served, and 1 in 1024 of their targets.
-    pub static FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
-    pub static FALLBACK_SITES: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
-    /// Microseconds in the translator, in compiling its modules, and the
-    /// longest single lookup miss (translate + compile + install).
-    pub static TRANSLATE_US: AtomicU64 = AtomicU64::new(0);
-    pub static COMPILE_US: AtomicU64 = AtomicU64::new(0);
-    pub static WORST_US: AtomicU64 = AtomicU64::new(0);
-    /// Background translations: queued, dropped (retired meanwhile), and
-    /// microseconds from queueing to publication.
-    pub static QUEUED: AtomicU64 = AtomicU64::new(0);
-    pub static DROPPED: AtomicU64 = AtomicU64::new(0);
-    pub static LATENCY_US: AtomicU64 = AtomicU64::new(0);
+/// `GEX_FTAB_SLOW=MS`: say each run-time translation that took at least
+/// that long, and how long it spent translating and compiling.
+fn slow_ms() -> Option<u128> {
+    static MS: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("GEX_FTAB_SLOW").ok().and_then(|v| v.parse().ok()))
 }
 
 /// Room a table keeps past the highest index handed out, so a slot another
@@ -843,8 +810,6 @@ fn recheck() -> bool {
 static RECHECK_SEEN: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn lookup(caller: &mut Caller<'_, HostState>, addr: u64) -> Result<i32> {
-    use std::sync::atomic::Ordering::Relaxed;
-    stats::LOOKUPS.fetch_add(1, Relaxed);
     // GEX_FTAB_RECHECK=1: what the probe cache holds for an address looked
     // up again (it was written last time): another address's entry is a
     // collision, the same entry a probe that does not match it.
@@ -883,7 +848,6 @@ pub(crate) fn lookup(caller: &mut Caller<'_, HostState>, addr: u64) -> Result<i3
                 gex_kernel::ftab::fcache_write(&mut gex_kernel::GuestMem::new(memory.bytes()), addr, f.idx);
                 return Ok(f.idx as i32);
             }
-            stats::STALE.fetch_add(1, Relaxed);
             // (a hook rewrote a 64-bit Wine PE stub: its trampoline calls
             // the export at the stub's alias)
             crate::wasmdll::bind_stub_alias(&mut s, memory.bytes(), addr);
@@ -898,7 +862,6 @@ pub(crate) fn lookup(caller: &mut Caller<'_, HostState>, addr: u64) -> Result<i3
         // Tier-1 (the fallback) runs it meanwhile; the publication clears
         // this address's cache entry, so the next call finds the function.
         // The cache entry first: a publication racing ahead clears it.
-        stats::FALLBACKS.fetch_add(1, Relaxed);
         gex_kernel::ftab::fcache_write(&mut gex_kernel::GuestMem::new(memory.bytes()), addr, gex_abi::ftab::FALLBACK);
         let fresh = sh.lock().unwrap_or_else(|e| e.into_inner()).ftab.queued.insert(addr);
         if fresh {
@@ -911,7 +874,6 @@ pub(crate) fn lookup(caller: &mut Caller<'_, HostState>, addr: u64) -> Result<i3
         gex_kernel::ftab::fcache_write(&mut gex_kernel::GuestMem::new(memory.bytes()), addr, idx);
         return Ok(idx as i32);
     }
-    stats::FALLBACKS.fetch_add(1, Relaxed);
     gex_kernel::ftab::fcache_write(&mut gex_kernel::GuestMem::new(memory.bytes()), addr, gex_abi::ftab::FALLBACK);
     Ok(gex_abi::ftab::FALLBACK as i32)
 }
@@ -947,7 +909,6 @@ struct Job {
     provided: Arc<std::collections::HashSet<u64>>,
     class32: bool,
     epoch: u64,
-    queued_at: std::time::Instant,
     /// The module cache (directory, build), when it is on.
     cache: Option<(std::path::PathBuf, String)>,
 }
@@ -1044,7 +1005,6 @@ fn job(caller: &mut Caller<'_, HostState>, sh: &Arc<Mutex<JitShared>>, memory: &
         provided: crate::elfprov::provided(sh),
         class32: gex_abi::X86 && gex_xlate::default_compat(),
         epoch,
-        queued_at: std::time::Instant::now(),
         cache: caller.data().jit.as_ref().and_then(|jit| jit.cache.clone()),
     })
 }
@@ -1056,7 +1016,6 @@ fn run_job(j: &Job) -> Result<bool> {
     if cfg!(not(feature = "translate")) {
         return Ok(false);
     }
-    use std::sync::atomic::Ordering::Relaxed;
     let Some(tr) = gex_kernel::ftab::translator() else { return Ok(false) };
     let (sh, memory, addr) = (&j.sh, &j.memory, j.addr);
     // Native Wine's return pad and the stops after it are the miss path's.
@@ -1084,9 +1043,8 @@ fn run_job(j: &Job) -> Result<bool> {
         page_gen: &pg,
         class32: j.class32,
     };
-    let t0 = std::time::Instant::now();
+    let t0 = slow_ms().map(|_| std::time::Instant::now());
     let t = tr.translate(&req);
-    stats::TRANSLATE_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
     // Declined (or not holding `addr`): the pages `page_gen` numbered for it
     // still get their directory entries, as a publication would give them.
     // Otherwise the page has a base and no entry, tier-1's translation of
@@ -1109,20 +1067,17 @@ fn run_job(j: &Job) -> Result<bool> {
     if !funcs.contains(&addr) {
         return declined(Some(format!("the translation for {addr:#x} does not hold it")));
     }
-    let t1 = std::time::Instant::now();
+    let t1 = slow_ms().map(|_| std::time::Instant::now());
     let module = compile_translation(j, &t.wasm).with_context(|| format!("compiling the translation for {addr:#x}"))?;
-    let tc = t1.elapsed();
-    stats::COMPILE_US.fetch_add(tc.as_micros() as u64, Relaxed);
+    let tc = t1.map(|t1| t1.elapsed());
     let checks = pages.into_inner().unwrap_or_else(|e| e.into_inner());
     if publish_at(sh, memory, module, &funcs, Tier::Jit, checks, Some(j.epoch))?.is_none() {
-        stats::DROPPED.fetch_add(1, Relaxed);
         return Ok(false);
     }
-    stats::TRANSLATED.fetch_add(1, Relaxed);
-    stats::LATENCY_US.fetch_add(j.queued_at.elapsed().as_micros() as u64, Relaxed);
-    stats::WORST_US.fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
-    if std::env::var("GEX_FTAB_SLOW").ok().and_then(|v| v.parse::<u128>().ok()).is_some_and(|ms| t0.elapsed().as_millis() >= ms) {
-        eprintln!("[ftab] slow translation {addr:#x}: {} ms (translate {} ms, compile {} ms, {} bytes)", t0.elapsed().as_millis(), (t1 - t0).as_millis(), tc.as_millis(), t.wasm.len());
+    if let (Some(ms), Some(t0), Some(t1), Some(tc)) = (slow_ms(), t0, t1, tc) {
+        if t0.elapsed().as_millis() >= ms {
+            eprintln!("[ftab] slow translation {addr:#x}: {} ms (translate {} ms, compile {} ms, {} bytes)", t0.elapsed().as_millis(), (t1 - t0).as_millis(), tc.as_millis(), t.wasm.len());
+        }
     }
     Ok(true)
 }
@@ -1147,7 +1102,6 @@ fn queue(j: Job) {
         }
         Mutex::new(tx)
     });
-    stats::QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(j);
 }
 
@@ -1244,9 +1198,6 @@ fn fallback(caller: &mut Caller<'_, HostState>, ctx: i32, need: u32, ret: u64) -
         (true, true) => 4,
     };
     let _ = GuestMem::new(memory.bytes()).write_u64(c + ctx::PC as u64, target);
-    if stats::FALLBACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1023 == 0 {
-        *stats::FALLBACK_SITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(target).or_default() += 1;
-    }
     // No caller waits for a return (a root, or the bridge): leave, and the
     // root dispatches there flat.
     // The awaited return itself, reached with the stack moved (a callee

@@ -426,11 +426,9 @@ pub(crate) mod jit_stats {
     /// miss stub (`fill_empty_slot`).
     pub static FILLED: AtomicU64 = AtomicU64::new(0);
     pub static WASM_BYTES: AtomicU64 = AtomicU64::new(0);
-    /// Tier-1 miss translations: compiled-module cache hits and misses, and
-    /// microseconds spent compiling (and loading) them.
+    /// Tier-1 miss translations: compiled-module cache hits and misses.
     pub static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
     pub static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-    pub static COMPILE_US: AtomicU64 = AtomicU64::new(0);
     /// Blocks that failed their page check and were translated again.
     pub static STALE: AtomicU64 = AtomicU64::new(0);
     /// Blocks that failed their page check while a newer translation
@@ -438,19 +436,6 @@ pub(crate) mod jit_stats {
     /// retired for such a block reached again and again.
     pub static STALE_PASSED: AtomicU64 = AtomicU64::new(0);
     pub static STALE_SIBLING: AtomicU64 = AtomicU64::new(0);
-    /// The last few translated pcs, and since the last line the lowest and
-    /// highest, so a translation storm shows where it is without a print per
-    /// miss (which changes the timing enough to hide it).
-    pub static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    pub static LO: AtomicU64 = AtomicU64::new(u64::MAX);
-    pub static HI: AtomicU64 = AtomicU64::new(0);
-    pub fn note(pc: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let n = PUBLISHED.load(Relaxed) as usize;
-        LAST[n % 4].store(pc, Relaxed);
-        LO.fetch_min(pc, Relaxed);
-        HI.fetch_max(pc, Relaxed);
-    }
 }
 
 /// Runtime translation state belonging to one store.
@@ -2899,7 +2884,6 @@ fn run_thread_loop(
             }
             Err(e) => {
                 if let Some(next) = store.data_mut().resume_at.take() {
-                    crate::ftab::stats::RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     note_resume(store.data_mut(), next, "run loop");
                     pc = next;
                     continue;
@@ -6752,33 +6736,9 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
             // A block entered for a neighbour sharing its dispatch slot
             // (x86-64): forget the neighbour so the miss that follows lifts it
             // again, with this block as a mate, into a trampoline.
+            // The C tier's sample of a nested exit (one in 4096): nothing
+            // here keeps them now.
             if op == gex_abi::cache_op::NEST_EXIT_SAMPLE {
-                *EXIT_SITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry((pc as u64, addr as u64)).or_default() += 1;
-                // A normal return leaves PC at the word `ret` just popped
-                // (still in memory below SP); anything else is a leave: the
-                // function, or something it called, went elsewhere, and
-                // every unit frame between it and that place is gone.
-                if let Some(memory) = caller.data().memory.clone() {
-                    let gm = GuestMem::new(memory.bytes());
-                    let c = caller.data().thread.ctx_addr;
-                    let sp = gm.read_u64(c + ctx::SP as u64).unwrap_or(0);
-                    // Units are of the process's own mode.
-                    let popped = if gex_xlate::default_compat() {
-                        gm.read_u32(sp.wrapping_sub(4)).map(|v| v as u64).unwrap_or(1)
-                    } else {
-                        gm.read_u64(sp.wrapping_sub(8)).unwrap_or(1)
-                    };
-                    let leave = (addr as u64) != popped
-                        && !gm.read(sp.wrapping_sub(64), 64).map(|w| w.chunks(4).any(|x| u32::from_le_bytes(x.try_into().unwrap()) as u64 == addr as u64)).unwrap_or(false);
-                    // Bit 63: the target's page is marked patched (a unit
-                    // leaves for a callee there instead of calling it).
-                    let t = addr as u64;
-                    let patched = gm.read(gex_abi::patched_pages() + (t >> 15), 1).map(|b| (b[0] >> ((t >> 12) & 7)) & 1 == 1).unwrap_or(false);
-                    let addr = (t | ((patched as u64) << 63)) as i64;
-                    if leave {
-                        *LEAVE_SITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry((pc as u64, addr as u64)).or_default() += 1;
-                    }
-                }
                 return Ok(());
             }
             if op == gex_abi::cache_op::PAGE_STALE {
@@ -7379,7 +7339,6 @@ fn translate_once(caller: &mut Caller<'_, HostState>, pc: u64) -> Result<Option<
             &Default::default(),
         )
     });
-    jit_stats::note(pc);
     // 32-bit Wine's KUSER_SHARED_DATA folds (`gex_abi::fold_kuser`), by object: the
     // translator's line for them, as the browser's.
     let folds = gex_ir::take_kuser_folds();
@@ -7419,7 +7378,6 @@ fn translate_once(caller: &mut Caller<'_, HostState>, pc: u64) -> Result<Option<
     // processes. Without the cache every dynamic program recompiles ld.so and
     // libc from scratch (eight seconds on `dpkg --version`).
     let cache = caller.data().jit.as_ref().and_then(|j| j.cache.clone());
-    let t0 = std::time::Instant::now();
     // `GEX_DUMP_BAD_WASM=DIR`: keep a translation the engine rejects, as
     // DIR/PC.wasm, to take apart offline (wasm-tools validate/print).
     let keep_bad = |e: anyhow::Error| -> anyhow::Error {
@@ -7448,7 +7406,6 @@ fn translate_once(caller: &mut Caller<'_, HostState>, pc: u64) -> Result<Option<
             .map_err(keep_bad)
             .context("validating runtime-translated wasm")?,
     };
-    jit_stats::COMPILE_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 
     // Publish first, install second. The store's watermark only ever advances
     // through `replay_registry`, so installing here as well would double-count
@@ -7819,14 +7776,6 @@ fn publish_unit(
         }
     }
     sh.stale_blocks += stale;
-    // Only for a profiled run: every publish took this global lock.
-    if aot_share::wanted() {
-        let mut by = TIER1_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let by = by.get_or_insert_with(Default::default);
-        for (a, _) in &translated.exported_blocks {
-            *by.entry(*a / gex_abi::DISPATCH_PAGE).or_default() += 1;
-        }
-    }
     if unit.lazy {
         let at = sh.registry.len();
         sh.by_module.insert(unit.module_id, at);
@@ -8094,18 +8043,6 @@ fn write_current_dir(
         unit.dir_entries.iter().copied().filter(|&(p, b)| sh.page_table.lookup(p) == Some(b)).collect();
     write_dispatch_dir(memory, &current, sh.alt_dir)
 }
-
-/// Blocks tier-1 has translated, by guest page, for GEX_WIN_STATS's split
-/// by image.
-static TIER1_PAGES: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
-
-/// Sampled nest exits by (the root's function, where it went), one in 4096.
-static EXIT_SITES: Mutex<Option<std::collections::HashMap<(u64, u64), u64>>> = Mutex::new(None);
-
-/// The `n` most sampled nest exits since the last call, as
-/// `function->target count`.
-/// Sampled nest exits that were not a plain return (see NEST_EXIT_SAMPLE).
-static LEAVE_SITES: Mutex<Option<std::collections::HashMap<(u64, u64), u64>>> = Mutex::new(None);
 
 thread_local! {
     /// Where the block that made this thread's last far transfer goes on
@@ -8901,7 +8838,6 @@ fn call_out(caller: &mut Caller<'_, HostState>, ctx_i: i32, target: u64, ret: u6
         ftab::catch_up(&mut *caller)?;
     }
     let Some(enter) = any_enter(caller) else { return Ok(0) };
-    CALLOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let memory = caller.data().memory.clone().ok_or_else(|| anyhow!("guest memory unavailable"))?;
     let ctx_addr = ctx_i as u32 as u64;
     let args = gex_abi::ftab::need_args(need).filter(|_| pad);
@@ -9000,7 +8936,6 @@ fn call_out(caller: &mut Caller<'_, HostState>, ctx_i: i32, target: u64, ret: u6
             break Err(anyhow::Error::from(e));
         }
         if let Some(at) = caller.data_mut().resume_at.take() {
-            crate::ftab::stats::RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             note_resume(caller.data_mut(), at, "call-out");
             pc = at;
             refresh_callouts(&mut *caller)?;
@@ -9039,9 +8974,6 @@ fn call_out(caller: &mut Caller<'_, HostState>, ctx_i: i32, target: u64, ret: u6
                 table.set(&mut *caller, s.index, old)?;
             }
         }
-    }
-    if matches!(result, Ok(0)) {
-        CALLOUT_ABORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if crate::stall::on() {
         crate::stall::callout(target, ret, !matches!(result, Ok(1)));
@@ -9083,10 +9015,6 @@ fn trace_callout_abort(
         caller.data().thread.tid
     );
 }
-
-/// Call-outs started and abandoned (GEX_WIN_STATS).
-pub(crate) static CALLOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static CALLOUT_ABORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `GEX_DISPATCH_TABLE_SLOTS=N` (debugging): each dispatch table full after
 /// N slots, and the pages numbered at run time start in the second table,
@@ -9732,13 +9660,10 @@ impl std::fmt::Display for GuestTrap {
 
 impl std::error::Error for GuestTrap {}
 
-/// Record a taken resume's cause (set with `resume_at`) and target, under
-/// GEX_WIN_STATS; `taker` names the loop that took it when no cause was set.
+/// A taken resume: its cause (set with `resume_at`) is done with. (Nothing
+/// keeps the causes now; `target` and `taker` say where and which loop.)
 pub(crate) fn note_resume(state: &mut HostState, target: u64, taker: &str) {
-    let cause = state.resume_cause.take();
-    if crate::ftab::stats_on() {
-        crate::ftab::stats::note_resume_cause(cause.unwrap_or_else(|| format!("untagged ({taker})")), target);
-    }
+    let _ = (state.resume_cause.take(), target, taker);
 }
 
 /// The wasm stack each guest thread may use (`GEX_WASM_STACK_MB`, default
