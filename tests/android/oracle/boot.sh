@@ -48,8 +48,10 @@
 #
 # DATA, if set, is a host directory that is the image's /data from boot to
 # boot (fstab.gex-keep), made the first time with the owner and mode
-# Android's /data has. Without it /data is a fresh tmpfs, and every boot is
-# a first boot after a factory reset. Remove the directory to start over.
+# Android's /data has; it keeps POSIX ACLs, as a device's /data does. Remove
+# the directory to start over (a first boot after a factory reset). Without
+# it /data is a fresh tmpfs, which has no ACLs (as GKI's tmpfs has none):
+# such a boot stops when vold prepares user 0's storage, which sets one.
 set -u
 ROOT=${1:?usage: boot.sh ROOT OUT NAME [SECONDS]}
 OUT=${2:?usage: boot.sh ROOT OUT NAME [SECONDS]}
