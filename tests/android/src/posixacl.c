@@ -170,7 +170,10 @@ int main(void) {
 
     // access(2) as uid 2000, gid 2000: in media_rw, the named group's rw
     // masked to rw; not in it, others' nothing.
+    // (The directory searchable by others, so that the file's own list
+    // is what decides.)
     chown(f, 1000, 1000);
+    chmod(dir, 0771);
     for (int member = 1; member >= 0; member--) {
         pid_t c = fork();
         if (c == 0) {
