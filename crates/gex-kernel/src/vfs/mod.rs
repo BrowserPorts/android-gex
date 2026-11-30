@@ -1248,6 +1248,19 @@ impl Moved {
 
 /// A mounted filesystem.
 pub trait FileSystem: Send + Sync {
+    /// A file's inode flags and project id ([`crate::fileattr`]), for a
+    /// filesystem that keeps them; `None` for one that has none, whose
+    /// files' ioctls answer for themselves (`ENOTTY`).
+    fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
+        let _ = path;
+        None
+    }
+
+    fn fileattr_set(&self, path: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        let _ = (path, v);
+        None
+    }
+
     /// Whether it keeps POSIX ACLs (`IS_POSIXACL`): stored by it as the
     /// attributes [`crate::posix_acl::ACCESS`] and `DEFAULT`, with the
     /// VFS's rules above it.
@@ -3059,6 +3072,25 @@ impl Namespace {
         }
         let (fs, rel) = self.resolve(&abs)?;
         fs.xattr(&rel, op)
+    }
+
+    /// [`FileSystem::fileattr_get`] of `path`, a final symlink followed.
+    pub fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
+        let abs = normalize(path, &self.cwd);
+        match self.resolve_walked(&abs, true) {
+            Ok(Some((fs, rel))) => fs.fileattr_get(&rel),
+            Ok(None) => self.resolve(&abs).ok().and_then(|(fs, rel)| fs.fileattr_get(&rel)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    pub fn fileattr_set(&self, path: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        let abs = normalize(path, &self.cwd);
+        match self.resolve_walked(&abs, true) {
+            Ok(Some((fs, rel))) => fs.fileattr_set(&rel, v),
+            Ok(None) => self.resolve(&abs).ok().and_then(|(fs, rel)| fs.fileattr_set(&rel, v)),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// Whether the filesystem `path` is in keeps POSIX ACLs, a final

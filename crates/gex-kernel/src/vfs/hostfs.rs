@@ -180,6 +180,9 @@ pub(crate) fn convert(md: &std::fs::Metadata) -> Metadata {
 /// without one says none, as before.
 pub(crate) const OWNER_ATTR: &str = "user.gex.owner";
 
+/// Where a file's inode flags and project id are kept ([`crate::fileattr`]).
+const FILEATTR_ATTR: &str = "user.gex.fileattr";
+
 /// The owner kept in [`OWNER_ATTR`], where the host is not root.
 fn kept_owner(on: host_xattr::On<'_>) -> Option<(u32, u32)> {
     if host_is_root() {
@@ -527,6 +530,33 @@ mod hostflag {
 }
 
 impl FileSystem for HostFs {
+    /// As ext4 keeps them, in a host attribute of its own; a file and a
+    /// directory say ext4's extents flag, as every inode ext4 makes does.
+    fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
+        Some((|| {
+            let host = self.host_path(path)?;
+            let md = std::fs::metadata(&host).map_err(|e| Errno::from_io(&e))?;
+            let mut b = [0u8; 8];
+            let (flags, projid) = match host_xattr::raw(host_xattr::On::Path(&host), super::XattrOp::Get { name: FILEATTR_ATTR, buf: &mut b }) {
+                Ok(n) => crate::fileattr::decode(&b[..n]),
+                Err(_) => (0, 0),
+            };
+            let extents = if md.is_file() || md.is_dir() { 0x0008_0000 } else { 0 };
+            Ok((flags | extents, projid))
+        })())
+    }
+
+    fn fileattr_set(&self, path: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        Some((|| {
+            if self.read_only {
+                return Err(Errno::EROFS);
+            }
+            let host = self.host_path(path)?;
+            let v = (v.0 & !0x0008_0000, v.1);
+            host_xattr::raw(host_xattr::On::Path(&host), super::XattrOp::Set { name: FILEATTR_ATTR, value: &crate::fileattr::encode(v), flags: 0 }).map(|_| ())
+        })())
+    }
+
     /// A host tree stands for a device's own filesystems (`/data`'s ext4
     /// or f2fs), which keep POSIX ACLs: in the host's attributes of its own.
     fn posix_acl(&self) -> bool {
@@ -1103,7 +1133,7 @@ pub mod host_xattr {
         xattr_name(name)?;
         // The label's, the lists' and the owner's own keeping are not the
         // guest's to touch.
-        if name == HOST_LABEL || name == HOST_ACL_ACCESS || name == HOST_ACL_DEFAULT || name == super::OWNER_ATTR {
+        if name == HOST_LABEL || name == HOST_ACL_ACCESS || name == HOST_ACL_DEFAULT || name == super::OWNER_ATTR || name == super::FILEATTR_ATTR {
             return Err(Errno::EOPNOTSUPP);
         }
         Ok(name)
@@ -1169,7 +1199,7 @@ pub mod host_xattr {
                         mine.push(0);
                     }
                 }
-                let ours = [HOST_LABEL, HOST_ACL_ACCESS, HOST_ACL_DEFAULT, super::OWNER_ATTR];
+                let ours = [HOST_LABEL, HOST_ACL_ACCESS, HOST_ACL_DEFAULT, super::OWNER_ATTR, super::FILEATTR_ATTR];
                 for name in all.split(|&c| c == 0).filter(|n| n.starts_with(b"user.") && !ours.iter().any(|o| o.as_bytes() == *n)) {
                     mine.extend_from_slice(name);
                     mine.push(0);

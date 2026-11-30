@@ -5159,8 +5159,22 @@ impl PathIo<'_> {
         (mode, Some((more.then_some(access), dir.then_some(def))))
     }
 
-    /// Give a file just made the lists [`Self::create_mode`] said.
+    /// Give a file just made the lists [`Self::create_mode`] said, and the
+    /// flags and project id it takes from its directory, where its
+    /// filesystem keeps those ([`crate::fileattr::inherit`]).
     fn acl_new(&self, path: &str, lists: Option<(Option<crate::posix_acl::Acl>, Option<crate::posix_acl::Acl>)>) {
+        let parent = match path.trim_end_matches('/').rsplit_once('/') {
+            Some(("", _)) => "/",
+            Some((p, _)) => p,
+            None => ".",
+        };
+        if let Some(Ok(p)) = self.ns.fileattr_get(parent) {
+            let dir = self.ns.metadata_nofollow(path).is_ok_and(|md| md.file_type == FileType::Directory);
+            let v = crate::fileattr::inherit((p.0 & !0x0008_0000, p.1), dir);
+            if v != (0, 0) {
+                let _ = self.ns.fileattr_set(path, v);
+            }
+        }
         let Some((access, default)) = lists else { return };
         for (name, l) in [(crate::posix_acl::ACCESS, access), (crate::posix_acl::DEFAULT, default)] {
             if let Some(l) = l {
@@ -16276,6 +16290,85 @@ impl FdIo<'_> {
         (req & 0xff == 0xbc && (req >> 8) & 0xff == 0x64 && Arc::clone(&f.handle).as_drm().is_some()) || (req == 0x4008_6200 && Arc::clone(&f.handle).as_dmabuf().is_some())
     }
 
+    /// `FS_IOC_GETFLAGS`/`SETFLAGS` and `FS_IOC_FSGETXATTR`/`FSSETXATTR` on
+    /// a file whose filesystem keeps flags ([`crate::fileattr`]), as
+    /// `ioctl_getflags`, `ioctl_setflags`, `ioctl_fsgetxattr` and
+    /// `ioctl_fssetxattr` with ext4's `fileattr_set`: the visible flags read,
+    /// the modifiable ones set by the owner or with `CAP_FOWNER`
+    /// (`CAP_LINUX_IMMUTABLE` to change immutable or append-only), any flag
+    /// past the visible ones `EOPNOTSUPP`, casefolding on an empty
+    /// directory alone; the project id the owner's to change. `None` for
+    /// another request or a filesystem that keeps none.
+    fn fileattr_ioctl(&self, m: &mut GuestMem<'_>, file: &Arc<OpenFile>, req: u64, arg: u64) -> Option<SysResult> {
+        use crate::fileattr::*;
+        if !matches!(req, FS_IOC_GETFLAGS | FS_IOC_SETFLAGS | FS_IOC32_GETFLAGS | FS_IOC32_SETFLAGS | FS_IOC_FSGETXATTR | FS_IOC_FSSETXATTR) || file.path.is_empty() {
+            return None;
+        }
+        let path = file.path.as_str();
+        let cur = match self.ns.fileattr_get(path)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        const CAP_FOWNER: u64 = 3;
+        const CAP_LINUX_IMMUTABLE: u64 = 9;
+        Some((|| -> SysResult {
+            let may = |new_flags: u32| -> Result<crate::vfs::Metadata, Errno> {
+                let md = file.handle.metadata()?;
+                let owner = md.owner.map_or(self.creds.uid(), |o| o.0);
+                if self.creds.uid() != owner && !self.creds.capable(CAP_FOWNER) {
+                    return Err(Errno::EPERM);
+                }
+                if (new_flags ^ cur.0) & (IMMUTABLE | APPEND) != 0 && !self.creds.capable(CAP_LINUX_IMMUTABLE) {
+                    return Err(Errno::EPERM);
+                }
+                Ok(md)
+            };
+            match req {
+                FS_IOC_GETFLAGS | FS_IOC32_GETFLAGS => {
+                    m.write_u32(arg, cur.0 & VISIBLE)?;
+                    Ok(0)
+                }
+                FS_IOC_SETFLAGS | FS_IOC32_SETFLAGS => {
+                    let want = m.read_u32(arg)?;
+                    if want & !VISIBLE != 0 {
+                        return Err(Errno::EOPNOTSUPP);
+                    }
+                    let new = (cur.0 & !MODIFIABLE) | (want & MODIFIABLE);
+                    let md = may(new)?;
+                    if (new ^ cur.0) & CASEFOLD != 0 {
+                        if md.file_type != FileType::Directory {
+                            return Err(Errno::ENOTDIR);
+                        }
+                        if file.handle.read_dir().is_ok_and(|e| e.iter().any(|d| d.name != "." && d.name != "..")) {
+                            return Err(Errno::ENOTEMPTY);
+                        }
+                    }
+                    if new & (IMMUTABLE | APPEND) != 0 {
+                        crate::bpf::say_once("an immutable or append-only file (kept, not enforced)");
+                    }
+                    self.ns.fileattr_set(path, (new, cur.1)).unwrap_or(Err(Errno::ENOTTY))?;
+                    Ok(0)
+                }
+                FS_IOC_FSGETXATTR => {
+                    let mut b = [0u8; 28];
+                    b[..4].copy_from_slice(&xflags_of(cur.0).to_le_bytes());
+                    b[12..16].copy_from_slice(&cur.1.to_le_bytes());
+                    m.write(arg, &b)?;
+                    Ok(0)
+                }
+                _ => {
+                    let b: [u8; 28] = m.read(arg, 28)?.try_into().map_err(|_| Errno::EFAULT)?;
+                    let xflags = u32::from_le_bytes(b[..4].try_into().unwrap());
+                    let projid = u32::from_le_bytes(b[12..16].try_into().unwrap());
+                    let new = flags_of_xflags(cur.0, xflags);
+                    may(new)?;
+                    self.ns.fileattr_set(path, (new, projid)).unwrap_or(Err(Errno::ENOTTY))?;
+                    Ok(0)
+                }
+            }
+        })())
+    }
+
     /// `ioctl`: the device's own requests, the descriptor's, and the
     /// terminal's. No kernel lock: the table, the process table, the
     /// terminal and every device synchronise themselves.
@@ -16419,6 +16512,9 @@ impl FdIo<'_> {
                 return Err(Errno::EPERM);
             }
             file.handle.claim_session(sid);
+        }
+        if let Some(r) = self.fileattr_ioctl(m, &file, req, arg) {
+            return r;
         }
         if let Some(r) = file.handle.ioctl(m, req, arg) {
             return r;

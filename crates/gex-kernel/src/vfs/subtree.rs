@@ -33,6 +33,14 @@ impl Subtree {
 }
 
 impl FileSystem for Subtree {
+    fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
+        self.inner.fileattr_get(&self.at(path))
+    }
+
+    fn fileattr_set(&self, path: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        self.inner.fileattr_set(&self.at(path), v)
+    }
+
     fn posix_acl(&self) -> bool {
         self.inner.posix_acl()
     }

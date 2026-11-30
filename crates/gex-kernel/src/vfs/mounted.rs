@@ -148,6 +148,14 @@ impl Mount {
 }
 
 impl FileSystem for Mount {
+    fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
+        self.fs.fileattr_get(path)
+    }
+
+    fn fileattr_set(&self, path: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        self.fs.fileattr_set(path, v)
+    }
+
     fn posix_acl(&self) -> bool {
         self.fs.posix_acl()
     }

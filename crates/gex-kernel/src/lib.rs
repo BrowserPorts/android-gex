@@ -105,6 +105,7 @@ pub mod fibrules;
 pub mod netconf;
 pub mod netsnap;
 pub mod posix_acl;
+pub mod fileattr;
 mod netconf_tables;
 pub mod cgroup;
 pub mod cgroup1;
