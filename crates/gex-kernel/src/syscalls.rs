@@ -5763,6 +5763,48 @@ impl MapIo<'_> {
     }
 
     fn call_own(&self, m: &mut GuestMem<'_>, n: u64, a: [u64; 6]) -> Option<SysResult> {
+        let r = self.call_own_inner(m, n, a);
+        if let (Some(at), Some(res)) = (map_watch(), &r) {
+            self.note_map_change(at, n, a, res);
+        }
+        r
+    }
+
+    /// `GEX_TRACE_MAP_AT`: a memory call whose range covers the watched
+    /// address, said with what is mapped there after it.
+    fn note_map_change(&self, at: u64, n: u64, a: [u64; 6], res: &SysResult) {
+        let within = |start: u64, len: u64| at >= start && at < start.saturating_add(len);
+        let (name, covers) = match n {
+            // Where it was put (a hint alone covers nothing).
+            nr::MMAP => ("mmap", res.as_ref().is_ok_and(|&r| within(r, a[1]))),
+            nr::MUNMAP => ("munmap", within(a[0], a[1])),
+            nr::MPROTECT => ("mprotect", within(a[0], a[1])),
+            nr::MADVISE => ("madvise", within(a[0], a[1])),
+            nr::MREMAP => ("mremap", within(a[0], a[1]) || res.as_ref().is_ok_and(|&r| within(r, a[2]))),
+            _ => return,
+        };
+        if !covers {
+            return;
+        }
+        let now = {
+            let mm = self.mem.lock();
+            mm.vma_at(at).map(|v| {
+                let p = |bit: u32, c: char| if v.prot & bit != 0 { c } else { '-' };
+                format!("{:#x}-{:#x} {}{}{} {}", v.start, v.end, p(1, 'r'), p(2, 'w'), p(4, 'x'), if v.name.is_empty() { "[anon]" } else { &v.name })
+            })
+        };
+        eprintln!(
+            "[gex] map watch {at:#x}: uid {:?} {name}({:#x}, {:#x}, {:#x}, {:#x}) = {res:x?}; now {}",
+            crate::vfs::Maker::current().map(|(u, _)| u),
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            now.as_deref().unwrap_or("nothing")
+        );
+    }
+
+    fn call_own_inner(&self, m: &mut GuestMem<'_>, n: u64, a: [u64; 6]) -> Option<SysResult> {
         Some(match n {
             nr::BRK => {
                 // Zeroed, because Linux zeroes it and libc counts on that.
@@ -22908,4 +22950,14 @@ mod pe_mem64_tests {
         assert!(!pe_needs_mem64(b"MZ"));
         assert!(!pe_needs_mem64(b"\x7fELF"));
     }
+}
+
+/// The address `GEX_TRACE_MAP_AT` names (hex, with or without `0x`):
+/// every memory call that covers it is said ([`Kernel::note_map_change`]).
+fn map_watch() -> Option<u64> {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let v = std::env::var("GEX_TRACE_MAP_AT").ok()?;
+        u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()
+    })
 }

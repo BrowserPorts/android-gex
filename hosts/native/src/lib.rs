@@ -8035,8 +8035,23 @@ fn install_unit_grown(
     for import in module.imports() {
         imports.push(resolve_import(&mut cx, &linker, import.module(), import.name())?);
     }
-    let instance = wasmtime::Instance::new(cx.as_context_mut(), module, &imports)
-        .context("instantiating a runtime-translated module")?;
+    let instance = match wasmtime::Instance::new(cx.as_context_mut(), module, &imports) {
+        Ok(i) => i,
+        Err(e) => {
+            // What the unit wanted against what this store has: which table
+            // was short when its elements did not fit.
+            let sizes: Vec<u64> = cx.as_context().data().jit.as_ref().map(|j| j.tables.clone()).unwrap_or_default().iter().map(|t| t.size(cx.as_context_mut())).collect();
+            let blocks = cx.as_context().data().jit.as_ref().and_then(|j| j.blocks.clone()).map(|b| b.table.size(cx.as_context_mut()));
+            let dense = unit.dense.as_ref().map(|d| (d.base, d.span()));
+            eprintln!(
+                "gex: a unit of {:#x}.. would not instantiate ({e:#}): it wants {} slots, dense {dense:?}; this store's tables {sizes:?}, blocks {blocks:?}; pages {:x?}",
+                unit.exported_blocks.first().map_or(0, |b| b.0),
+                unit.table_slots,
+                unit.dir_entries.iter().take(4).collect::<Vec<_>>()
+            );
+            return Err(e).context("instantiating a runtime-translated module");
+        }
+    };
     profile::attach(cx.as_context_mut(), &instance)?;
     if gex_abi::X86 && cx.as_context().data().alt_enter.is_none() && unit.dir_entries.iter().any(|&(p, _)| p & gex_abi::ALT_PAGE != 0) {
         let enter = instance.get_func(cx.as_context_mut(), exports::ENTER);
