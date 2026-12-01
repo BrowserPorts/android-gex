@@ -232,6 +232,8 @@ run() {
     vport) withmodem "$1" ;;
     # The command line from the process's memory, as renamed.
     cmdline) check "$1" "cmdline ok" 0 ;;
+    # Two processes of a fork family, each its own code at one address.
+    siblingcode) check "$1" "siblingcode ok" 0 ;;
     # A TUN device, as Android's Thread network service makes one.
     tun) check "$1" "tun ok" 0 root ;;
     # Code a thread runs while another writes its page again and flushes it.
@@ -335,7 +337,7 @@ if [ "$#" -gt 0 ]; then
         run "$p"
     done
 else
-    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig ownfiles posixacl fileattr verity bindershm vport cmdline"
+    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig ownfiles posixacl fileattr verity bindershm vport cmdline siblingcode"
     for p in $all; do
         run "$p"
     done
