@@ -917,6 +917,10 @@ fn make_body(cx: &mut DescCx<'_>, kind: gex_kernel::snap::Kind, ir: &mut gex_ker
             let s = gex_kernel::unix::UnixDgram::unsnap_ref(ir, cx).map_err(re)?;
             gex_kernel::file::OpenFile::new(s, path.to_string(), flags, readable, writable)
         }
+        gex_kernel::snap::KIND_VPORT => {
+            let h = gex_kernel::vport::unsnap(ir).map_err(re)?;
+            gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)
+        }
         gex_kernel::snap::KIND_DEVICE => {
             let h = gex_kernel::vfs::devfs::unsnap_device(ir).map_err(re)?;
             gex_kernel::file::OpenFile::new(h, path.to_string(), flags, readable, writable)

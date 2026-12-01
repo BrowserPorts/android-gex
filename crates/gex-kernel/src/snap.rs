@@ -85,6 +85,10 @@ pub const KIND_TUN: Kind = 23;
 /// One end of a pseudoterminal pair, by the pair's number in the host's
 /// table (carried apart).
 pub const KIND_PTY: Kind = 24;
+/// A virtio console port ([`crate::vport::unsnap`]): its number, its
+/// node, and what the host sent that the guest has not read; the host's
+/// end is connected again.
+pub const KIND_VPORT: Kind = 25;
 /// Filesystems ([`crate::vfs::FileSystem::snap`]): a mount (its source and
 /// flags, and the filesystem it holds), and a tmpfs's tree.
 pub const FS_MOUNT: Kind = 100;

@@ -68,6 +68,10 @@ fn open_flags() -> &'static [AtomicBool] {
 
 /// `port_fops_open`: the port of minor `minor`, once at a time.
 pub fn open(minor: u32, node: crate::vfs::devices::NodeMeta) -> Result<Arc<dyn FileHandle>, Errno> {
+    Ok(Arc::new(open_port(minor, node)?))
+}
+
+fn open_port(minor: u32, node: crate::vfs::devices::NodeMeta) -> Result<Port, Errno> {
     let ports = ports();
     let Some((_, _, name)) = ports.iter().find(|p| p.0 == minor) else {
         return Err(Errno::ENXIO);
@@ -80,14 +84,14 @@ pub fn open(minor: u32, node: crate::vfs::devices::NodeMeta) -> Result<Arc<dyn F
     if link.is_none() {
         eprintln!("[gex] virtio port {name}: nothing on the host's end (reads are end of file)");
     }
-    Ok(Arc::new(Port {
+    Ok(Port {
         minor,
         name: name.clone(),
         node,
         link,
         inbox: Mutex::new(Vec::new()),
         host_gone: AtomicBool::new(false),
-    }))
+    })
 }
 
 /// An open port.
@@ -149,7 +153,33 @@ impl Drop for Port {
     }
 }
 
+/// A port from its snapshot ([`crate::snap::KIND_VPORT`]): opened again
+/// (the host's end connected anew), with what it had not yet given the
+/// guest. A host that had gone stays gone.
+pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, crate::snap::Refused> {
+    let minor = r.u32()?;
+    let meta = Metadata::unsnap(r)?;
+    let inbox = r.bytes()?.to_vec();
+    let gone = r.bool()?;
+    let port = open_port(minor, Arc::new(move || meta.clone())).map_err(|e| crate::snap::Refused::new(format!("virtio port {minor}: {e:?}")))?;
+    *port.inbox.lock().unwrap_or_else(|e| e.into_inner()) = inbox;
+    if gone {
+        port.host_gone.store(true, Ordering::SeqCst);
+    }
+    Ok(Arc::new(port))
+}
+
 impl FileHandle for Port {
+    /// Its number, node and unread bytes ([`unsnap`]).
+    fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        self.pull();
+        w.u32(self.minor);
+        (self.node)().snap(w);
+        w.bytes(&self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        w.bool(self.host_gone.load(Ordering::SeqCst));
+        Ok(crate::snap::KIND_VPORT)
+    }
+
     /// `port_fops_read`.
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         if buf.is_empty() {
@@ -318,6 +348,20 @@ mod tests {
         assert_eq!(p.write_at(0, b"AT\r"), Err(Errno::EAGAIN));
         drop(p);
         let p = open(1, Arc::clone(&node)).unwrap();
+        drop(p);
+        // A snapshot keeps what the guest has not read, and its restore
+        // holds the port again.
+        gone.store(false, Ordering::SeqCst);
+        let p = open(1, Arc::clone(&node)).unwrap();
+        assert_eq!(p.write_at(0, b"AT\rAT\r"), Ok(6));
+        let mut w = crate::snap::W::new();
+        assert_eq!(p.snap(&mut w, &mut crate::snap::Ids::default()).ok(), Some(crate::snap::KIND_VPORT));
+        drop(p);
+        let bytes = w.into_bytes();
+        let p = unsnap(&mut crate::snap::R::new(&bytes)).unwrap();
+        assert_eq!(open(1, Arc::clone(&node)).err(), Some(Errno::EBUSY));
+        assert_eq!(p.read_at(0, &mut buf), Ok(6));
+        assert_eq!(&buf[..6], b"OK\rOK\r");
         drop(p);
         // Nothing on the host's end: end of file, and writes wait.
         let q = open(2, node).unwrap();
