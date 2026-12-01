@@ -77,6 +77,7 @@ impl Errno {
     pub const EADDRNOTAVAIL: Errno = Errno(99);
     /// Network is down (a route through a device that is not up).
     pub const ENETDOWN: Errno = Errno(100);
+    pub const EALREADY: Errno = Errno(114);
     pub const ENETUNREACH: Errno = Errno(101);
     /// No route to host (an IPv6 gateway nothing reaches).
     pub const EHOSTUNREACH: Errno = Errno(113);

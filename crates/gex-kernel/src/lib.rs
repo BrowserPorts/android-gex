@@ -51,6 +51,7 @@ pub mod pfkey;
 pub mod goldfishas;
 pub mod goldfishpipe;
 pub mod goldfishsync;
+pub mod bluetooth;
 pub mod hwrng;
 pub mod vport;
 pub mod dmaheap;

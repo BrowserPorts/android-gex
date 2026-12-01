@@ -3064,6 +3064,11 @@ impl FdIo<'_> {
         Arc::clone(&self.fds.get(fd)?.handle).as_inet_socket().ok_or(Errno::ENOTSOCK)
     }
 
+    /// The Bluetooth HCI socket behind a descriptor.
+    pub(crate) fn hci_of(&self, fd: i32) -> Result<Arc<crate::bluetooth::HciSocket>, Errno> {
+        Arc::clone(&self.fds.get(fd)?.handle).as_hci_socket().ok_or(Errno::ENOTSOCK)
+    }
+
     /// The netlink socket behind a descriptor.
     pub(crate) fn vsock_of(&self, fd: i32) -> Result<Arc<crate::vsock::Socket>, Errno> {
         Arc::clone(&self.fds.get(fd)?.handle).as_vsock().ok_or(Errno::ENOTSOCK)
@@ -6812,6 +6817,23 @@ impl NetIo<'_> {
                 }
                 io.vsock_of(fd)?.accept()
             }
+            // A Bluetooth HCI socket (crate::bluetooth).
+            nr::BIND if io.hci_of(fd).is_ok() => {
+                let sock = io.hci_of(fd)?;
+                if a[1] == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let addr = m.read(a[1], (a[2] as usize).min(6))?.to_vec();
+                sock.bind(&addr, &|cap| io.creds.capable(cap as u64)).map(|_| 0)
+            }
+            nr::GETSOCKNAME | nr::GETPEERNAME if io.hci_of(fd).is_ok() => {
+                let name = io.hci_of(fd)?.name(n == nr::GETPEERNAME)?;
+                let len = m.read_u32(a[2])? as usize;
+                m.write(a[1], &name[..len.min(name.len())])?;
+                m.write_u32(a[2], name.len() as u32)?;
+                Ok(0)
+            }
+            nr::CONNECT | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 if io.hci_of(fd).is_ok() => Err(Errno::EOPNOTSUPP),
             nr::CONNECT if io.netlink_of(fd).is_ok() => {
                 let sock = io.netlink_of(fd)?;
                 // To `AF_UNSPEC`: connected to nothing again.
@@ -7097,6 +7119,15 @@ impl NetIo<'_> {
                 return Err(crate::vsock::not_here("a vsock socket that is not a stream", Errno::ESOCKTNOSUPPORT));
             }
             let handle: Arc<dyn crate::vfs::FileHandle> = crate::vsock::Socket::new();
+            let flags = if ty & SOCK_NONBLOCK != 0 { oflags::O_NONBLOCK } else { 0 };
+            let file = OpenFile::new(handle, "socket".to_string(), flags, true, true);
+            return io.fds.insert(file, ty & SOCK_CLOEXEC != 0);
+        }
+        // AF_BLUETOOTH (crate::bluetooth): HCI sockets, with the
+        // emulator's devices.
+        if domain == crate::bluetooth::AF_BLUETOOTH && crate::bluetooth::present() {
+            let sock = crate::bluetooth::create(ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC), protocol)?;
+            let handle: Arc<dyn crate::vfs::FileHandle> = sock;
             let flags = if ty & SOCK_NONBLOCK != 0 { oflags::O_NONBLOCK } else { 0 };
             let file = OpenFile::new(handle, "socket".to_string(), flags, true, true);
             return io.fds.insert(file, ty & SOCK_CLOEXEC != 0);
@@ -7686,6 +7717,9 @@ fn socket_family_type(io: &FdIo<'_>, fd: i32) -> Result<(u64, u32), Errno> {
     }
     if io.vsock_of(fd).is_ok() {
         return Ok((crate::vsock::AF_VSOCK, SOCK_STREAM));
+    }
+    if io.hci_of(fd).is_ok() {
+        return Ok((crate::bluetooth::AF_BLUETOOTH, 3));
     }
     if let Ok(s) = io.unix_of(fd) {
         const SOCK_SEQPACKET: u32 = 5;

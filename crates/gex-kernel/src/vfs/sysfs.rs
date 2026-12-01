@@ -326,6 +326,11 @@ fn registry() -> &'static Mutex<Vec<Arc<Device>>> {
         if crate::goldfishpipe::present() {
             all.push(Arc::new(Device { subsystem: "misc".to_string(), name: crate::goldfishpipe::NAME.to_string(), major: 10, minor: crate::goldfishpipe::MISC_MINOR, mode: None, attrs: None }));
         }
+        // Bluetooth's misc devices, the emulator's modules.
+        if crate::bluetooth::present() {
+            all.push(Arc::new(Device { subsystem: "misc".to_string(), name: "vhci".to_string(), major: 10, minor: crate::bluetooth::VHCI_MINOR, mode: None, attrs: None }));
+            all.push(Arc::new(Device { subsystem: "misc".to_string(), name: "rfkill".to_string(), major: 10, minor: crate::bluetooth::RFKILL_MINOR, mode: None, attrs: None }));
+        }
         // The address space's, registered after the pipe's in the image.
         if crate::goldfishas::present() {
             all.push(Arc::new(Device { subsystem: "misc".to_string(), name: crate::goldfishas::NAME.to_string(), major: 10, minor: crate::goldfishas::MISC_MINOR, mode: None, attrs: None }));

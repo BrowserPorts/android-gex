@@ -43,6 +43,13 @@ pub fn open_char(dev: u64, node: NodeMeta, flags: u64) -> Result<Arc<dyn FileHan
     if major(dev) == 10 && minor(dev) == crate::hwrng::MISC_MINOR {
         return crate::hwrng::open(flags, node);
     }
+    // Bluetooth's (the emulator's): a vhci device each open; rfkill.
+    if major(dev) == 10 && minor(dev) == crate::bluetooth::VHCI_MINOR && crate::bluetooth::present() {
+        return crate::bluetooth::open_vhci(node);
+    }
+    if major(dev) == 10 && minor(dev) == crate::bluetooth::RFKILL_MINOR && crate::bluetooth::present() {
+        return crate::bluetooth::open_rfkill(node);
+    }
     // The emulator's address space, a new host handle each open.
     if major(dev) == 10 && minor(dev) == crate::goldfishas::MISC_MINOR && crate::goldfishas::present() {
         return crate::goldfishas::open(node);

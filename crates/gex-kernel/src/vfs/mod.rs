@@ -865,6 +865,10 @@ pub trait FileHandle: Send + Sync + std::fmt::Debug {
     fn as_vsock(self: Arc<Self>) -> Option<Arc<crate::vsock::Socket>> {
         None
     }
+    /// A Bluetooth HCI socket ([`crate::bluetooth`]).
+    fn as_hci_socket(self: Arc<Self>) -> Option<Arc<crate::bluetooth::HciSocket>> {
+        None
+    }
     /// A signalfd, whose mask `signalfd4` on it changes.
     fn as_signalfd(self: Arc<Self>) -> Option<Arc<crate::signalfd::SignalFd>> {
         None
