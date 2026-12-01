@@ -2773,7 +2773,11 @@ impl Namespace {
                 let rel = if at == "/" {
                     prefix.trim_start_matches('/')
                 } else if !fs.keeps_links() {
-                    break;
+                    // Its own names it resolves itself; a mount deeper on
+                    // the path may still keep links (a tmpfs on a host
+                    // tree: the zygote's /data/user/0 symlink over a kept
+                    // /data).
+                    continue;
                 } else if prefix.len() == at.len() {
                     // The mount point itself: the mounted filesystem's root.
                     continue;
