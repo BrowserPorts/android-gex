@@ -53,6 +53,12 @@
 # it the radio HAL finds no modem port and exits, and the phone app waits
 # for its service.
 #
+# GEX_NETSIMD, if set, is the emulator's netsimd (the Android SDK's
+# emulator/netsimd): it runs beside gexc, in the boot's process group, as
+# the Bluetooth controller behind the guest's virtio port named
+# "bluetooth" (its raw HCI port; gexc connects to it when the guest opens
+# the port). Without it the image's Bluetooth HAL finds no controller.
+#
 # DATA, if set, is a host directory that is the image's /data from boot to
 # boot (fstab.gex-keep), made the first time with the owner and mode
 # Android's /data has; it keeps POSIX ACLs, as a device's /data does. Remove
@@ -157,6 +163,12 @@ if [ -n "${GEX_MODEM:-}" ]; then
     MODEM=$(mktemp -d /tmp/gexmodem.XXXXXX)/s
     export GEX_EMULATOR_MODEM="$MODEM"
 fi
+NETSIM_PORT=
+if [ -n "${GEX_NETSIMD:-}" ]; then
+    # A port no one has now; netsimd takes it a moment later.
+    NETSIM_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    export GEX_EMULATOR_BLUETOOTH="127.0.0.1:$NETSIM_PORT"
+fi
 if [ -z "${GEX_CACHE_BUILD:-}" ] && name=$(sh "$HERE/cache-id.sh" "$GEXC" 2>/dev/null); then
     export GEX_CACHE_BUILD="$name"
 fi
@@ -166,8 +178,13 @@ fi
 # A shell without a terminal gives a background job no group of its own
 # (dash's `set -m` does nothing then), so on Linux setsid makes one.
 cd "$ROOT" || exit 1
-export GEXC CONFIG FIRST HERE LOGDIR ROOT LOG FSTAB DATA GEX_MODEM MODEM OUT NAME
+export GEXC CONFIG FIRST HERE LOGDIR ROOT LOG FSTAB DATA GEX_MODEM MODEM OUT NAME GEX_NETSIMD NETSIM_PORT
 BODY='if [ -n "$MODEM" ]; then "$GEX_MODEM/gex-modem" "$MODEM" 2>"$OUT/modem-$NAME.txt" & fi
+if [ -n "$NETSIM_PORT" ]; then
+    "$GEX_NETSIMD" --instance $((NETSIM_PORT % 1000 + 100)) --logtostderr --no-cli-ui --no-web-ui \
+        --idle-shutdown-timeout 86400000 --hci-port "$NETSIM_PORT" >"$OUT/netsim-$NAME.txt" 2>&1 &
+    sleep 2
+fi
 sleep 1000000 | exec "$GEXC" run --argv0 /firststage --uid 0 --mem64 --selinuxfs --bootconfig "$CONFIG" \
     --bind "$FIRST=/firststage" --bind "$FSTAB=/vendor/etc/fstab.ranchu" \
     --bind "$HERE/init.gex.rc=/init.ranchu.rc" --bind "$LOGDIR=/gexlog" ${DATA:+--bind "$DATA=/gexdata"} \
