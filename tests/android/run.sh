@@ -234,6 +234,10 @@ run() {
     cmdline) check "$1" "cmdline ok" 0 ;;
     # Two processes of a fork family, each its own code at one address.
     siblingcode) check "$1" "siblingcode ok" 0 ;;
+    # The zygote's app data isolation, start to end.
+    appdata2) check "$1" "appdata2 ok" 0 root ;;
+    # Propagation into a bind of a subdirectory, as /data_mirror has it.
+    subpeer) check "$1" "subpeer ok" 0 root ;;
     # A TUN device, as Android's Thread network service makes one.
     tun) check "$1" "tun ok" 0 root ;;
     # Code a thread runs while another writes its page again and flushes it.
@@ -337,7 +341,7 @@ if [ "$#" -gt 0 ]; then
         run "$p"
     done
 else
-    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig ownfiles posixacl fileattr verity bindershm vport cmdline siblingcode"
+    all="hello tagged tbi thread simd exclusive casp prctl crc crypto block procfd mremap mainstack sigqueue futex pipesz auxv protect sigframe execfault efault pdeath signalfd mknod binder binderwork binderfreeze binderfs bindersg binderctx selinuxfs procattr filelabel kmsg sharedfutex mountns uevent rlimit sysdev dirlink loopdev ext4mount mounts dmctl owners statdev waits ptyhup rndbits oomadj ctlsock abortmsg psi ctty apexns settod seqpacket uffd bpfsysctl bpfmap btf bpfprog bpfmaps2 ringbuf bpfinfo cgroup2 cgroupbpf bpfrun sockhook cgroup1 sockopt ipv6 bpffreeze propfutex nflog rss seccomp procstatus mmaphint ptimer memfdseal faultretry dualview mapfill vsock fwdecho fpops simdops binderexit fdstress limits cpufreq bindernode sched hvc tun jitrace mcast pfkey appdata umount hwrng newlink dmaheap mmapacc access routes goldfishpipe goldfishas goldfishsync bpfbatch genl sockdiag tracefs dontneed tc prockmsg freezer jobctl threadname ipforward regionfault drm kconfig ownfiles posixacl fileattr verity bindershm vport cmdline siblingcode appdata2 subpeer"
     for p in $all; do
         run "$p"
     done
