@@ -507,11 +507,20 @@ pub fn cmdline_from(vm: &PeerVm) -> Option<Vec<u8>> {
     let mut last = [0u8];
     if vm.mem.read(arg_end - 1, &mut last) && last[0] != 0 {
         // `get_mm_proctitle`: a page from the start, to its first NUL.
+        // As much of it as can be read (`access_remote_vm` stops at the
+        // first page it cannot reach): the longest readable prefix.
         let mut page = vec![0u8; 4096];
-        let mut got = page.len();
-        while got > 0 && !vm.mem.read(arg_start, &mut page[..got]) {
-            got /= 2;
+        let (mut lo, mut hi) = (0usize, page.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if vm.mem.read(arg_start, &mut page[..mid]) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
+        let got = lo;
+        vm.mem.read(arg_start, &mut page[..got]);
         let mut n = page[..got].iter().position(|&b| b == 0).map_or(got, |i| i + 1);
         n = n.min(len);
         page.truncate(n);
