@@ -57,7 +57,9 @@
 # emulator/netsimd): it runs beside gexc, in the boot's process group, as
 # the Bluetooth controller behind the guest's virtio port named
 # "bluetooth" (its raw HCI port; gexc connects to it when the guest opens
-# the port). Without it the image's Bluetooth HAL finds no controller.
+# the port; it is told to wait a day for its first device, which a boot
+# takes minutes to open, and for the next). Without it the image's
+# Bluetooth HAL finds no controller.
 #
 # DATA, if set, is a host directory that is the image's /data from boot to
 # boot (fstab.gex-keep), made the first time with the owner and mode
@@ -182,7 +184,7 @@ export GEXC CONFIG FIRST HERE LOGDIR ROOT LOG FSTAB DATA GEX_MODEM MODEM OUT NAM
 BODY='if [ -n "$MODEM" ]; then "$GEX_MODEM/gex-modem" "$MODEM" 2>"$OUT/modem-$NAME.txt" & fi
 if [ -n "$NETSIM_PORT" ]; then
     "$GEX_NETSIMD" --instance $((NETSIM_PORT % 1000 + 100)) --logtostderr --no-cli-ui --no-web-ui \
-        --idle-shutdown-timeout 86400000 --hci-port "$NETSIM_PORT" >"$OUT/netsim-$NAME.txt" 2>&1 &
+        --startup-timeout 86400000 --idle-shutdown-timeout 86400000 --hci-port "$NETSIM_PORT" >"$OUT/netsim-$NAME.txt" 2>&1 &
     sleep 2
 fi
 sleep 1000000 | exec "$GEXC" run --argv0 /firststage --uid 0 --mem64 --selinuxfs --bootconfig "$CONFIG" \
