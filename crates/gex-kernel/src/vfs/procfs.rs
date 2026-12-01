@@ -89,6 +89,16 @@ pub trait ProcSource: Send + Sync {
     fn cmdline_of(&self, _pid: i32) -> Option<Vec<u8>> {
         None
     }
+    /// Another process's `maps`, from its memory map; `None` where the
+    /// source cannot reach it (the file then reads empty).
+    fn maps_of(&self, _pid: i32) -> Option<String> {
+        None
+    }
+    /// Another process's `environ`, from its memory
+    /// ([`crate::proc::environ_from`]).
+    fn environ_of(&self, _pid: i32) -> Option<Vec<u8>> {
+        None
+    }
     fn rlimits_of(&self, _pid: i32) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
         None
     }
@@ -1125,6 +1135,41 @@ impl ProcFs {
         tasks
     }
 
+    /// Whether the opener may read `e`'s memory through its `maps` and
+    /// `environ` (`mm_access` with `PTRACE_MODE_READ_FSCREDS`, as
+    /// `__ptrace_may_access` decides it): itself; one whose ids are all the
+    /// opener's (real, effective and saved user and group ids) and that is
+    /// dumpable; or an
+    /// opener with `CAP_SYS_PTRACE` (a target that is not dumpable, only
+    /// to that). Not here: the security module's say.
+    fn may_read_mm(&self, e: &crate::proc::ProcEntry) -> bool {
+        const CAP_SYS_PTRACE: u64 = 19;
+        let me = self.source.pid();
+        if e.pid == me {
+            return true;
+        }
+        let ids = |b: &[u8]| -> Option<([u32; 6], u64)> {
+            let w = |i: usize| b.get(i * 4..i * 4 + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+            let ids = [w(0)?, w(1)?, w(2)?, w(3)?, w(4)?, w(5)?];
+            let caps = u64::from_le_bytes(b.get(24..32)?.try_into().unwrap());
+            Some((ids, caps))
+        };
+        let Some(mine) = self.source.others().into_iter().find(|o| o.pid == me) else {
+            // A source that lists no entry for its own process (a test's):
+            // nothing to decide by.
+            return true;
+        };
+        let (Some((my_ids, my_caps)), Some((its_ids, _))) = (ids(&mine.creds), ids(&e.creds)) else {
+            return true;
+        };
+        // The filesystem ids are the effective ones here.
+        let (fsuid, fsgid) = (my_ids[1], my_ids[4]);
+        // `__ptrace_may_access`: all of its ids the opener's, and it
+        // dumpable; or the opener has CAP_SYS_PTRACE.
+        let same = its_ids[..3].iter().all(|&u| u == fsuid) && its_ids[3..].iter().all(|&g| g == fsgid);
+        (same && !e.undumpable) || my_caps >> CAP_SYS_PTRACE & 1 != 0
+    }
+
     /// Another process's `/proc/<pid>/…`: its entry and the rest of the path.
     fn other(&self, path: &str) -> Option<(crate::proc::ProcEntry, String)> {
         let (first, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -1156,8 +1201,9 @@ impl ProcFs {
             "limits" => limits_text(&self.source.rlimits_of(e.pid)?).into_bytes(),
             "cmdline" => self.source.cmdline_of(e.pid).unwrap_or_else(|| e.cmdline().to_vec()),
             "comm" => format!("{comm}\n").into_bytes(),
-            // Another process's memory and environment are not ours to show.
-            "environ" | "maps" => Vec::new(),
+            // Who may open these is `may_read_mm`'s to say.
+            "maps" => self.source.maps_of(e.pid).unwrap_or_default().into_bytes(),
+            "environ" => self.source.environ_of(e.pid).unwrap_or_default(),
             _ => return None,
         })
     }
@@ -1378,6 +1424,9 @@ impl FileSystem for ProcFs {
             return Ok(Arc::new(Generated { data }));
         }
         if let Some((e, rest)) = self.other(&path) {
+            if matches!(rest.as_str(), "maps" | "environ") && !self.may_read_mm(&e) {
+                return Err(Errno::EACCES);
+            }
             if let Some(data) = self.generate_other(&e, &rest, tid) {
                 return Ok(Arc::new(Generated { data }));
             }
@@ -1778,7 +1827,7 @@ mod tests {
                 pgid: pid,
                 sid: 1,
                 zombie: false,
-                stopped: false,
+                stopped: false, undumpable: false,
                 info: info.to_vec(),
                 tids: tids.to_vec(),
                 creds: Vec::new(),
@@ -1842,7 +1891,7 @@ mod tests {
                 creds: Vec::new(),
                 usage: Usage::default(),
                 task_usage: Vec::new(),
-                stopped: false,
+                stopped: false, undumpable: false,
             }]
         }
         fn set_task_name(&self, tid: i32, name: &[u8]) -> bool {

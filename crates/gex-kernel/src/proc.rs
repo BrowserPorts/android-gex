@@ -272,6 +272,9 @@ pub struct ProcEntry {
     pub zombie: bool,
     /// Stopped by a signal ([`ProcTable::stop`]): `T` in its `stat`.
     pub stopped: bool,
+    /// Not dumpable (`PR_SET_DUMPABLE` 0, or ids changed since its exec):
+    /// only `CAP_SYS_PTRACE` reads its memory through `/proc`.
+    pub undumpable: bool,
     /// What the process published: its name, a newline, then its command
     /// line (NUL-separated arguments). Empty until it has said.
     pub info: Vec<u8>,
@@ -319,14 +322,14 @@ impl ProcEntry {
 }
 
 /// The wire form of a process list: per entry five `i32`s (pid, ppid, pgid,
-/// sid, and zombie and stopped as bits 0 and 1), the thread count and the info's length, the [`Usage`] as
+/// sid, and zombie, stopped and undumpable as bits 0, 1 and 2), the thread count and the info's length, the [`Usage`] as
 /// five `u64`s, the thread ids, each task's [`TaskUsage`] (its time, then its
 /// 16-byte name; the first thread's first), the info and the creds, padded
 /// to four bytes.
 pub fn encode_entries(entries: &[ProcEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     for e in entries {
-        for v in [e.pid, e.ppid, e.pgid, e.sid, i32::from(e.zombie) | (i32::from(e.stopped) << 1), e.tids.len() as i32, e.info.len() as i32, e.creds.len() as i32] {
+        for v in [e.pid, e.ppid, e.pgid, e.sid, i32::from(e.zombie) | (i32::from(e.stopped) << 1) | (i32::from(e.undumpable) << 2), e.tids.len() as i32, e.info.len() as i32, e.creds.len() as i32] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         let u = &e.usage;
@@ -377,6 +380,7 @@ pub fn decode_entries(mut b: &[u8]) -> Vec<ProcEntry> {
             sid: word(b, 3),
             zombie: word(b, 4) & 1 != 0,
             stopped: word(b, 4) & 2 != 0,
+            undumpable: word(b, 4) & 4 != 0,
             tids: (0..t).map(|i| word(b, HEAD / 4 + i)).collect(),
             info: b[at..at + n].to_vec(),
             creds: b[at + n..at + n + c].to_vec(),
@@ -436,6 +440,8 @@ struct Proc {
     /// The signal it is sent when its parent ends (`PR_SET_PDEATHSIG`), or
     /// 0 for none. A new process has none.
     pdeathsig: u32,
+    /// Not dumpable ([`ProcEntry::undumpable`]).
+    undumpable: bool,
     /// `PR_SET_CHILD_SUBREAPER`: its descendants whose parents end are
     /// given to it, not to init.
     subreaper: bool,
@@ -513,6 +519,18 @@ pub fn cmdline_from(vm: &PeerVm) -> Option<Vec<u8>> {
     }
     let mut out = vec![0u8; (arg_end - arg_start) as usize];
     vm.mem.read(arg_start, &mut out).then_some(out)
+}
+
+/// `/proc/<pid>/environ` from the process's memory (`environ_read`): the
+/// environment strings between where `execve` put them and their end, as
+/// they are now. `None` where the host never said where they are.
+pub fn environ_from(vm: &PeerVm) -> Option<Vec<u8>> {
+    let [_, _, env_start, env_end] = vm.mm.lock().strings();
+    if env_end == 0 || env_start >= env_end {
+        return (env_end != 0).then(Vec::new);
+    }
+    let mut out = vec![0u8; (env_end - env_start) as usize];
+    vm.mem.read(env_start, &mut out).then_some(out)
 }
 
 /// `prctl` option gex adds: the calling process has crashed (`arg2` the
@@ -922,6 +940,7 @@ impl Proc {
             vm: None,
             pdeathsig: 0,
             subreaper: false,
+            undumpable: false,
             host_child,
             usage: Usage::default(),
             crash: Vec::new(),
@@ -963,6 +982,7 @@ impl ProcTable {
                     creds: Vec::new(),
                     vm: None,
                     pdeathsig: 0,
+                    undumpable: false,
                     subreaper: false,
                     host_child: false,
                     usage: Usage::default(),
@@ -994,13 +1014,14 @@ impl ProcTable {
         let pid = t.next_pid;
         t.next_pid += 1;
         // (and the parent's ids, which a fork copies, until the child says)
-        let (pgid, sid, creds) = match t.procs.iter().find(|p| p.pid == ppid) {
-            Some(p) => (p.pgid, p.sid, p.creds.clone()),
-            None => (pid, pid, Vec::new()),
+        let (pgid, sid, creds, undumpable) = match t.procs.iter().find(|p| p.pid == ppid) {
+            Some(p) => (p.pgid, p.sid, p.creds.clone(), p.undumpable),
+            None => (pid, pid, Vec::new(), false),
         };
         // The virtual init runs nothing, so a child of it is the host's.
         let host_child = ppid == INIT_PID && self.virtual_init.load(Ordering::Acquire);
-        t.procs.push(Proc::fresh(pid, ppid, pgid, sid, creds, host_child));
+        // A fork's copy of the address space keeps its dumpable flag.
+        t.procs.push(Proc { undumpable, ..Proc::fresh(pid, ppid, pgid, sid, creds, host_child) });
         drop(t);
         crate::cgroup::fork(ppid, pid);
         pid
@@ -1335,7 +1356,7 @@ impl ProcTable {
                     let mut tids: Vec<i32> = t.threads.iter().filter(|&(_, &o)| o == p.pid).map(|(&tid, _)| tid).collect();
                     tids.sort_unstable();
                     let task_usage = std::iter::once(p.pid).chain(tids.iter().copied()).map(|id| t.tasks.get(&id).copied().unwrap_or_default()).collect();
-                    let e = ProcEntry { pid: p.pid, ppid: p.ppid, pgid: p.pgid, sid: p.sid, zombie: false, stopped: p.child.job.lock().unwrap_or_else(|e| e.into_inner()).stopped.is_some(), info: p.info.clone(), creds: p.creds.clone(), tids, usage: p.usage, task_usage };
+                    let e = ProcEntry { pid: p.pid, ppid: p.ppid, pgid: p.pgid, sid: p.sid, zombie: false, stopped: p.child.job.lock().unwrap_or_else(|e| e.into_inner()).stopped.is_some(), undumpable: p.undumpable, info: p.info.clone(), creds: p.creds.clone(), tids, usage: p.usage, task_usage };
                     (e, Arc::clone(&p.child.status))
                 })
                 .collect()
@@ -1381,6 +1402,18 @@ impl ProcTable {
 
     /// `PR_SET_PDEATHSIG` for `pid`: the signal it is sent when its parent
     /// ends, 0 for none.
+    /// Whether `pid` is dumpable now (`PR_SET_DUMPABLE`, an id change, an
+    /// exec), for whom `/proc` lets read its memory. The page's host keeps
+    /// no such flag.
+    pub fn set_dumpable(&self, pid: i32, dumpable: bool) {
+        if self.remote.is_some() {
+            return;
+        }
+        if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
+            p.undumpable = !dumpable;
+        }
+    }
+
     pub fn set_pdeathsig(&self, pid: i32, signo: u32) {
         if let Some(r) = self.remote {
             return (r.set_pdeathsig)(pid, signo);

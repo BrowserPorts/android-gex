@@ -9623,7 +9623,7 @@ fn clock_settime_call(creds: &Creds, clock: ClockFn, m: &mut GuestMem<'_>, clk: 
     set_time_of_day(creds, clock, Some((secs, nanos)), None)
 }
 
-pub fn cred_call(creds: &Creds, procs: &ProcTable, pid: i32, clock: ClockFn, m: &mut GuestMem<'_>, n: u64, a: [u64; 6]) -> SysResult {
+pub fn cred_call(creds: &Creds, procs: &ProcTable, pid: i32, signals: Option<&crate::signal::Signals>, clock: ClockFn, m: &mut GuestMem<'_>, n: u64, a: [u64; 6]) -> SysResult {
     // The clock's setters, which take CAP_SYS_TIME and change nothing
     // `/proc/<pid>/status` shows.
     match n {
@@ -9631,7 +9631,18 @@ pub fn cred_call(creds: &Creds, procs: &ProcTable, pid: i32, clock: ClockFn, m: 
         nr::CLOCK_SETTIME => return clock_settime_call(creds, clock, m, a[0], a[1]),
         _ => {}
     }
+    let before = (creds.uids()[1], creds.gids()[1], creds.caps()[1]);
     let r = cred_change(creds, procs, pid, m, n, a);
+    // `commit_creds`: a change of the effective ids (the filesystem ids
+    // follow them here) or new permitted capabilities leaves the process
+    // not dumpable (`suid_dumpable`, 0).
+    let after = (creds.uids()[1], creds.gids()[1], creds.caps()[1]);
+    if r.is_ok() && (before.0 != after.0 || before.1 != after.1 || after.2 & !before.2 != 0) {
+        if let Some(s) = signals {
+            s.process().update_prctl(|p| p.dumpable = 0);
+        }
+        procs.set_dumpable(pid, false);
+    }
     // A change the other processes' `/proc/<pid>/status` shows.
     if r.is_ok() && !matches!(n, nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::GETRESUID | nr::GETRESGID | nr::CAPGET | nr::SETFSUID | nr::SETFSGID | nr::SETSID | nr::GETSID | nr::GETPGID | nr::SETPGID) {
         procs.set_creds(pid, &creds.save());
@@ -10959,7 +10970,7 @@ fn free_call_untagged(f: &Free<'_>, m: &mut GuestMem<'_>, ctx_addr: u64, call: F
         }
         r
     } else if is_cred(n) {
-        cred_call(f.creds, f.procs, f.pid, f.futex.clock, m, n, a)
+        cred_call(f.creds, f.procs, f.pid, Some(f.signals), f.futex.clock, m, n, a)
     } else if is_mount(n) {
         f.path.mount_call(m, n, a)
     } else if is_thread_clone(n) {
@@ -13544,6 +13555,7 @@ impl Kernel {
         let asked = self.creds.sec()[crate::selinux::procattr::EXEC] != 0;
         self.creds.exec_sec();
         self.procs.set_creds(self.pid, &self.creds.save());
+        self.procs.set_dumpable(self.pid, self.signals.process().prctl().dumpable == 1);
         if !asked && !std::mem::take(&mut self.exec_labelled) {
             crate::selinux::procattr::warn_exec_by_label();
         }
@@ -15388,7 +15400,7 @@ impl Kernel {
             nr::GETPID => Ok(self.pid as u64),
             nr::GETTID => Ok(self.tid as u64),
             // -- credentials, sessions and process groups --------------------
-            n if is_cred(n) => cred_call(&self.creds, &self.procs, self.pid, self.clock, m, n, a),
+            n if is_cred(n) => cred_call(&self.creds, &self.procs, self.pid, Some(&self.signals), self.clock, m, n, a),
 
             // -- mounts ------------------------------------------------------
             n if is_mount(n) => self.path_io().mount_call(m, n, a),
@@ -19638,7 +19650,7 @@ mod tests {
         let run = |c: &Creds, n: u64, a: [u64; 3]| {
             let mut buf = [0u8; 64];
             let mut m = GuestMem::new(&mut buf);
-            cred_call(c, &ProcTable::new(), 1, system_clock, &mut m, n, [a[0], a[1], a[2], 0, 0, 0]).unwrap();
+            cred_call(c, &ProcTable::new(), 1, None, system_clock, &mut m, n, [a[0], a[1], a[2], 0, 0, 0]).unwrap();
         };
         let keep = u32::MAX as u64;
         run(&c, nr::SETRESUID, [keep, 997, keep]);

@@ -412,6 +412,7 @@ pub fn call(cx: &Cx<'_>, m: &mut GuestMem<'_>, a: [u64; 6]) -> Option<SysResult>
                 Err(Errno::EINVAL)
             } else {
                 cx.process.update_prctl(|p| p.dumpable = arg2 as u8);
+                cx.procs.set_dumpable(cx.pid, arg2 == 1);
                 Ok(0)
             }
         }
