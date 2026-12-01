@@ -2,12 +2,16 @@
 //! `GEX_EMULATOR_MODEM=<socket>` names a unix socket where the emulator's
 //! modem simulator listens (`tests/android/oracle/modem.sh` builds one,
 //! Cuttlefish's, which is what the emulator runs), and the port named
-//! `modem` connects there each time the guest opens it. Only with the
+//! `modem` connects there each time the guest opens it.
+//! `GEX_EMULATOR_BLUETOOTH=<host:port>` names a Bluetooth controller
+//! speaking H4 over TCP (the SDK's `netsimd --hci-port`, what the emulator
+//! runs), and the port named `bluetooth` connects there. Only with the
 //! emulator's devices (`GEX_EMULATOR_HOST=1`).
 
 use gex_kernel::errno::Errno;
 use gex_kernel::vport::{Backend, Link};
 use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
@@ -16,38 +20,60 @@ pub fn install() {
     if !gex_kernel::vsock::enabled() {
         return;
     }
-    if let Some(modem) = std::env::var_os("GEX_EMULATOR_MODEM") {
-        gex_kernel::vport::set_backend(Box::new(Ports { modem: PathBuf::from(modem) }));
+    let modem = std::env::var_os("GEX_EMULATOR_MODEM").map(PathBuf::from);
+    let bluetooth = std::env::var("GEX_EMULATOR_BLUETOOTH").ok();
+    if modem.is_some() || bluetooth.is_some() {
+        gex_kernel::vport::set_backend(Box::new(Ports { modem, bluetooth }));
     }
 }
 
+/// The ports, in port order: the modem first (`vport0p1`), as before there
+/// was a second.
 struct Ports {
-    modem: PathBuf,
+    modem: Option<PathBuf>,
+    bluetooth: Option<String>,
 }
 
 impl Backend for Ports {
     fn names(&self) -> Vec<String> {
-        vec!["modem".to_string()]
+        let mut v = Vec::new();
+        if self.modem.is_some() {
+            v.push("modem".to_string());
+        }
+        if self.bluetooth.is_some() {
+            v.push("bluetooth".to_string());
+        }
+        v
     }
 
     fn connect(&self, name: &str) -> Option<Box<dyn Link>> {
-        if name != "modem" {
-            return None;
-        }
-        match UnixStream::connect(&self.modem) {
-            Ok(s) if s.set_nonblocking(true).is_ok() => Some(Box::new(Stream(s))),
-            Ok(_) => None,
+        let made = match (name, &self.modem, &self.bluetooth) {
+            ("modem", Some(path), _) => UnixStream::connect(path).and_then(|s| s.set_nonblocking(true).map(|_| Box::new(Stream(s)) as Box<dyn Link>)).map_err(|e| format!("{}: {e}", path.display())),
+            ("bluetooth", _, Some(at)) => TcpStream::connect(at.as_str())
+                .and_then(|s| {
+                    s.set_nodelay(true)?;
+                    s.set_nonblocking(true)?;
+                    Ok(Box::new(Stream(s)) as Box<dyn Link>)
+                })
+                .map_err(|e| format!("{at}: {e}")),
+            _ => return None,
+        };
+        match made {
+            Ok(l) => Some(l),
             Err(e) => {
-                eprintln!("[gex] virtio port modem: {}: {e}", self.modem.display());
+                eprintln!("[gex] virtio port {name}: {e}");
                 None
             }
         }
     }
 }
 
-struct Stream(UnixStream);
+struct Stream<S>(S);
 
-impl Link for Stream {
+impl<S: Send + Sync> Link for Stream<S>
+where
+    for<'a> &'a S: Read + Write,
+{
     fn send(&self, data: &[u8]) -> Result<usize, Errno> {
         loop {
             match (&self.0).write(data) {
