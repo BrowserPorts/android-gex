@@ -660,7 +660,9 @@ impl JitShared {
     /// a copy of this address space's, was installed and relocated with.
     fn fork_copy(&self) -> JitShared {
         JitShared {
-            page_table: self.page_table.clone(),
+            // Its own slot allocator: a fork family numbering every page
+            // its members each translate from one counter ran out of slots.
+            page_table: self.page_table.detached(),
             claims: Default::default(),
             translated: self.translated.clone(),
             alt_dir: self.alt_dir,
@@ -3434,20 +3436,20 @@ fn fork_process(store: &impl wasmtime::AsContext<Data = HostState>, req: ForkReq
         (child, regions, store.as_context().data().thread.ctx_addr)
     };
 
-    // A program with shared libraries gets its own function table and link
-    // map: a library the child dlopens is mapped and initialised in the
-    // child's memory only, so the parent and its later children must not
-    // find it loaded. Taken before the memory is copied: a dlopen in between
+    // The child gets its own translation state, a copy of the parent's as
+    // its memory is: what it maps from now on is its own, and a sibling may
+    // have other code at the same address (each of the zygote's children
+    // loads its own libraries, in its own order, and its JIT writes its own
+    // code), so a translation one makes is not the other's. Sharing it ran
+    // one app's code in another (siblingcode.c). A program with shared
+    // libraries also gets its own function table and link map this way: a
+    // library the child dlopens is mapped and initialised in the child's
+    // memory only. Taken before the memory is copied: a dlopen in between
     // leaves the child with the data and no link-map entry, and the child
-    // loads it again if it asks. Every other process shares the parent's
-    // (the modules are the same code at the same addresses).
+    // loads it again if it asks.
     let jit_shared = cx.jit_shared.as_ref().map(|s| {
         let s0 = s.lock().unwrap_or_else(|e| e.into_inner());
-        if s0.ftab.dyproc.is_some() {
-            Arc::new(Mutex::new(s0.fork_copy()))
-        } else {
-            Arc::clone(s)
-        }
+        Arc::new(Mutex::new(s0.fork_copy()))
     });
 
     let shared = wasmtime::SharedMemory::new(

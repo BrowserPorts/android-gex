@@ -195,6 +195,26 @@ impl Default for PageTable {
 }
 
 impl PageTable {
+    /// A copy with an allocator of its own, at the marks this one has
+    /// reached: a forked process's, whose slots from now on are its own and
+    /// not its parent's or a sibling's. ([`Clone`] shares the allocator, as
+    /// the snapshots one process translates from must.) Its pages, its
+    /// mode and any refill carry over; an identity does not.
+    pub fn detached(&self) -> PageTable {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::sync::Arc;
+        PageTable {
+            pages: self.pages.clone(),
+            next_slot: Arc::new(AtomicU64::new(self.next_slot.load(SeqCst))),
+            chunk_end: Arc::new(AtomicU64::new(self.chunk_end.load(SeqCst))),
+            high: Arc::new(AtomicU64::new(self.high.load(SeqCst))),
+            highs: Arc::new(self.highs.iter().map(|h| AtomicU64::new(h.load(SeqCst))).collect()),
+            refill: self.refill.clone(),
+            identity: None,
+            alt: self.alt,
+        }
+    }
+
     /// Build modules of code in the process's other mode from this clone
     /// (see the field).
     pub fn set_alt(&mut self, alt: bool) {
