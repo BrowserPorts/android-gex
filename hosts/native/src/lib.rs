@@ -5565,6 +5565,19 @@ fn low_access(caller: &mut Caller<'_, HostState>, what: &str, addr: u64, pc: u64
     Err(StopExecution.into())
 }
 
+/// `GEX_TRACE_FAULT_PC=0xaaa,0xbbb`: access faults at these guest PCs say
+/// the registers and the translation's page state (where
+/// `GEX_TRACE_GUEST_FAULT` would say every one of a boot's faults).
+fn fault_pc_watched(pc: u64) -> bool {
+    static PCS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let pcs = PCS.get_or_init(|| {
+        std::env::var("GEX_TRACE_FAULT_PC")
+            .map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+            .unwrap_or_default()
+    });
+    !pcs.is_empty() && pcs.contains(&pc)
+}
+
 /// `GEX_TRACE_ACCERR=1`: an access a mapping is there for and its protection
 /// does not allow (`SEGV_ACCERR`; not a missing mapping, nor a page a
 /// userfaultfd has yet to fill), said with the process, thread and mapping.
@@ -5607,7 +5620,23 @@ fn trace_accerr(state: &mut HostState, what: &str, addr: u64, pc: u64, write: bo
 /// instruction runs again, its handler runs, or the process ends.
 fn access_fault(caller: &mut Caller<'_, HostState>, addr: u64, pc: u64, size: u32, write: bool) -> Result<()> {
     let memory = caller.data().memory.clone().ok_or_else(|| anyhow!("guest memory unavailable"))?;
-    if trace_on::guest_fault() {
+    if fault_pc_watched(pc) {
+        // `GEX_TRACE_FAULT_PC`: the registers the instruction saw (the
+        // checks are precise: the context holds the state before it).
+        let gm = GuestMem::new(memory.bytes());
+        let ctx = caller.data().thread.ctx_addr;
+        let regs: Vec<String> = (0u8..31).map(|i| format!("x{i}={:#x}", gm.read_u64(ctx + ctx::x(i) as u64).unwrap_or(0))).collect();
+        let sp = gm.read_u64(ctx + ctx::SP as u64).unwrap_or(0);
+        let words: Vec<String> = (0..8u64).map(|i| format!("{:#x}", gm.read_u64(sp + i * 8).unwrap_or(0))).collect();
+        eprintln!(
+            "gex: fault at watched pc {pc:#x} (tid {}): {} at {addr:#x}, {size} bytes\n      {} sp={sp:#x}\n      at sp: {}",
+            caller.data().thread.tid,
+            if write { "store" } else { "load" },
+            regs.join(" "),
+            words.join(" ")
+        );
+    }
+    if trace_on::guest_fault() || fault_pc_watched(pc) {
         // What the translation of `pc` was made against and what is there
         // now: a fault in code changed since (a JIT's reused cache) shows
         // as an instruction that cannot make it, or a page whose directory
