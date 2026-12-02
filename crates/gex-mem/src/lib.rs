@@ -921,6 +921,9 @@ pub fn heap_stats_every() {
                 if live.iter().any(|&b| b != 0) {
                     let parts: Vec<String> = alloc_tag::NAMES.iter().zip(live).map(|(n, b)| format!("{n} {}", b >> 20)).collect();
                     eprintln!("gex: heap by tag at {}s (MiB): {}", start.elapsed().as_secs(), parts.join(", "));
+                    let (res, cnt) = alloc_tag::resident_large();
+                    let parts: Vec<String> = alloc_tag::NAMES.iter().zip(res.iter().zip(cnt)).filter(|(_, (_, c))| *c > 0).map(|(n, (r, c))| format!("{n} {} in {c}", r >> 20)).collect();
+                    eprintln!("gex: large blocks resident by tag at {}s (MiB in blocks): {}", start.elapsed().as_secs(), parts.join(", "));
                 }
             });
         });
@@ -949,6 +952,9 @@ pub fn heap_stats_every() {
                 if live.iter().any(|&b| b != 0) {
                     let parts: Vec<String> = alloc_tag::NAMES.iter().zip(live).map(|(n, b)| format!("{n} {}", b >> 20)).collect();
                     eprintln!("gex: heap by tag at {}s (MiB): {}", start.elapsed().as_secs(), parts.join(", "));
+                    let (res, cnt) = alloc_tag::resident_large();
+                    let parts: Vec<String> = alloc_tag::NAMES.iter().zip(res.iter().zip(cnt)).filter(|(_, (_, c))| *c > 0).map(|(n, (r, c))| format!("{n} {} in {c}", r >> 20)).collect();
+                    eprintln!("gex: large blocks resident by tag at {}s (MiB in blocks): {}", start.elapsed().as_secs(), parts.join(", "));
                 }
             });
         });

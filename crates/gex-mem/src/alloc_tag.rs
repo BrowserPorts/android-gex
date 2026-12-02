@@ -103,6 +103,9 @@ unsafe impl GlobalAlloc for Tagged {
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let (f, align) = full(l).expect("a layout that was allocated");
+        if l.size() >= LARGE {
+            large_forget(p as usize);
+        }
         unsafe {
             let h = (p.sub(8) as *const u64).read();
             LIVE[(h & 0xff) as usize % N].fetch_sub((h >> 8) as i64, Ordering::Relaxed);
@@ -120,6 +123,103 @@ unsafe fn finish(base: *mut u8, align: usize, size: usize) -> *mut u8 {
         let p = base.add(align);
         (p.sub(8) as *mut u64).write(((size as u64) << 8) | tag as u64);
         LIVE[tag as usize % N].fetch_add(size as i64, Ordering::Relaxed);
+        if size >= LARGE {
+            large_note(p as usize, size, tag);
+        }
         p
+    }
+}
+
+/// Blocks this large are recorded with their tag ([`resident_large`]): most
+/// of a booted system's are dispatch-table reservations of which only what
+/// was written is the host's, so their size says little.
+const LARGE: usize = 1 << 20;
+
+/// The large blocks now: start, length, tag.
+static LARGE_BLOCKS: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, u8)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+thread_local! {
+    /// Set while this thread changes [`LARGE_BLOCKS`], whose own nodes are
+    /// allocated here too (small ones; this keeps it so).
+    static IN_LARGE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn large_note(at: usize, len: usize, tag: u8) {
+    if IN_LARGE.try_with(|c| c.replace(true)).unwrap_or(true) {
+        return;
+    }
+    LARGE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, tag));
+    let _ = IN_LARGE.try_with(|c| c.set(false));
+}
+
+fn large_forget(at: usize) {
+    if IN_LARGE.try_with(|c| c.replace(true)).unwrap_or(true) {
+        return;
+    }
+    LARGE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    let _ = IN_LARGE.try_with(|c| c.set(false));
+}
+
+/// What of each tag's large blocks the host holds now (bytes, by `mincore`;
+/// all zero where it cannot say), and how many blocks each has.
+pub fn resident_large() -> ([u64; N], [u64; N]) {
+    let blocks: Vec<(usize, usize, u8)> = {
+        let _ = IN_LARGE.try_with(|c| c.set(true));
+        let v = LARGE_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&a, &(l, t))| (a, l, t)).collect();
+        let _ = IN_LARGE.try_with(|c| c.set(false));
+        v
+    };
+    let mut res = [0u64; N];
+    let mut cnt = [0u64; N];
+    for &(at, len, tag) in &blocks {
+        cnt[tag as usize % N] += 1;
+        res[tag as usize % N] += resident(at, len);
+    }
+    // The commonest sizes of the tags holding the most, to say what they are.
+    let mut by: std::collections::HashMap<(u8, usize), u32> = std::collections::HashMap::new();
+    for &(_, len, tag) in &blocks {
+        *by.entry((tag, len >> 20)).or_default() += 1;
+    }
+    let mut v: Vec<((u8, usize), u32)> = by.into_iter().collect();
+    v.sort_by_key(|&((_, mib), n)| std::cmp::Reverse(mib as u64 * n as u64));
+    let top: Vec<String> = v.iter().take(8).map(|&((t, mib), n)| format!("{} {n}x{mib}M", NAMES.get(t as usize).unwrap_or(&"?"))).collect();
+    eprintln!("gex: largest block sizes by tag: {}", top.join(", "));
+    (res, cnt)
+}
+
+/// The bytes of `[at, at + len)` in memory now (`mincore`'s low bit: not
+/// what is swapped out, which is why this is only a report's).
+fn resident(at: usize, len: usize) -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        extern "C" {
+            fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+            fn sysconf(name: i32) -> i64;
+        }
+        #[cfg(target_os = "linux")]
+        const SC_PAGESIZE: i32 = 30;
+        #[cfg(target_os = "macos")]
+        const SC_PAGESIZE: i32 = 29;
+        // SAFETY: a read of a constant of the system's.
+        let page = unsafe { sysconf(SC_PAGESIZE) };
+        if page <= 0 {
+            return 0;
+        }
+        let page = page as usize;
+        let lo = at & !(page - 1);
+        let hi = (at + len).div_ceil(page) * page;
+        let mut v = vec![0u8; (hi - lo) / page];
+        // SAFETY: the range is a live block of this process's heap (the
+        // record is taken under its lock and a block freed meanwhile is
+        // still mapped or reports an error); `v` has a byte a page.
+        if unsafe { mincore(lo as *mut std::ffi::c_void, hi - lo, v.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        v.iter().filter(|&&b| b & 1 != 0).count() as u64 * page as u64
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (at, len);
+        0
     }
 }
