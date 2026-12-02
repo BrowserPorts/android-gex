@@ -156,11 +156,7 @@ impl Context for SockCtx {
 /// `ctx`, all of them (`bpf_prog_run_array_cg`): `EPERM` if any said no
 /// (an even answer).
 pub fn run_group(pid: i32, attach: u32, ctx: &mut dyn Context) -> Result<(), Errno> {
-    let progs = {
-        let t = crate::cgroup::tree();
-        let g = t.group_of(pid);
-        crate::cgroup::bpf_effective(&t, g, attach)
-    };
+    let progs = crate::cgroup::bpf_effective_for(pid, attach);
     let mut allowed = true;
     for p in progs {
         match crate::bpfrun::run(&p, ctx) {
@@ -267,11 +263,7 @@ impl Context for SockoptCtx {
 /// with `retval` as the answer so far (`bpf_prog_run_array_cg`): one
 /// that answers even makes it `EPERM` unless it is an error already.
 fn run_with_retval(pid: i32, attach: u32, ctx: &mut SockoptCtx) -> Option<i32> {
-    let progs = {
-        let t = crate::cgroup::tree();
-        let g = t.group_of(pid);
-        crate::cgroup::bpf_effective(&t, g, attach)
-    };
+    let progs = crate::cgroup::bpf_effective_for(pid, attach);
     if progs.is_empty() {
         return None;
     }

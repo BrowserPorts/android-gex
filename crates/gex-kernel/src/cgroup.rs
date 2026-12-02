@@ -393,6 +393,11 @@ pub struct Remote {
     pub proc_file: extern "C" fn(pid: i32, out: crate::PAddr, cap: u32) -> i32,
     pub proc_cgroups: extern "C" fn(out: crate::PAddr, cap: u32) -> i32,
     pub group_of: extern "C" fn(pid: i32) -> u64,
+    pub bpf_any: extern "C" fn() -> i32,
+    pub bpf_attach: extern "C" fn(id: u64, ty: u32, prog_id: u32, blob: crate::PAddr, blob_len: u32, replace_id: u32, flags: u32, revision: u64) -> i32,
+    pub bpf_detach: extern "C" fn(id: u64, ty: u32, prog_id: u32, revision: u64) -> i32,
+    pub bpf_query: extern "C" fn(id: u64, ty: u32, effective: i32, out_ids: crate::PAddr, cap: u32, out_meta: crate::PAddr) -> i32,
+    pub bpf_effective: extern "C" fn(pid: i32, ty: u32, out_ids: crate::PAddr, cap: u32) -> i32,
 }
 
 static REMOTE: OnceLock<Remote> = OnceLock::new();
@@ -856,6 +861,20 @@ const MAX_PROGS: usize = 64;
 
 /// `__cgroup_bpf_attach`.
 pub fn bpf_attach(id: u64, ty: u32, prog: Arc<crate::bpfprog::Prog>, replace: Option<Arc<crate::bpfprog::Prog>>, flags: u32, revision: u64) -> Result<(), Errno> {
+    if let Some(r) = REMOTE.get() {
+        let blob = crate::bpf::serialize_prog(&prog)?;
+        let ret = (r.bpf_attach)(
+            id,
+            ty,
+            prog.id,
+            blob.as_ptr() as crate::PAddr,
+            blob.len() as u32,
+            replace.map_or(0, |p| p.id),
+            flags,
+            revision,
+        );
+        return if ret < 0 { Err(Errno(-ret)) } else { Ok(()) };
+    }
     use bpf_flag::*;
     let saved = flags & (ALLOW_OVERRIDE | ALLOW_MULTI);
     if (flags & ALLOW_OVERRIDE != 0 && flags & ALLOW_MULTI != 0) || (flags & REPLACE != 0 && flags & ALLOW_MULTI == 0) {
@@ -918,6 +937,10 @@ pub fn bpf_attach(id: u64, ty: u32, prog: Arc<crate::bpfprog::Prog>, replace: Op
 
 /// `__cgroup_bpf_detach`.
 pub fn bpf_detach(id: u64, ty: u32, prog: Option<Arc<crate::bpfprog::Prog>>, revision: u64) -> Result<(), Errno> {
+    if let Some(r) = REMOTE.get() {
+        let ret = (r.bpf_detach)(id, ty, prog.map_or(0, |p| p.id), revision);
+        return if ret < 0 { Err(Errno(-ret)) } else { Ok(()) };
+    }
     let mut t = tree();
     let g = t.groups.get_mut(&id).ok_or(Errno::ENOENT)?;
     if revision != 0 && revision != g.bpf_revision.get(&ty).copied().unwrap_or(1) {
@@ -958,9 +981,53 @@ pub fn bpf_effective(t: &Tree, id: u64, ty: u32) -> Vec<Arc<crate::bpfprog::Prog
     out
 }
 
+/// The effective programs for `pid` at `ty`, consulting the remote cgroup tree
+/// when present.
+pub fn bpf_effective_for(pid: i32, ty: u32) -> Vec<Arc<crate::bpfprog::Prog>> {
+    if let Some(r) = REMOTE.get() {
+        if (r.bpf_any)() == 0 {
+            return Vec::new();
+        }
+        let mut ids = [0u32; MAX_PROGS];
+        let n = (r.bpf_effective)(pid, ty, ids.as_mut_ptr() as crate::PAddr, ids.len() as u32);
+        if n <= 0 {
+            return Vec::new();
+        }
+        return ids[..(n as usize).min(ids.len())]
+            .iter()
+            .filter_map(|&id| crate::bpf::prog_or_fetch(id))
+            .collect();
+    }
+    let t = tree();
+    let g = t.group_of(pid);
+    bpf_effective(&t, g, ty)
+}
+
 /// `__cgroup_bpf_query`'s answer: the flags, the programs (attached, or
 /// those that run), and the revision.
 pub fn bpf_query(id: u64, ty: u32, effective: bool) -> Result<(u32, Vec<Arc<crate::bpfprog::Prog>>, u64), Errno> {
+    if let Some(r) = REMOTE.get() {
+        let mut ids = [0u32; MAX_PROGS];
+        let mut meta = [0u8; 16];
+        let n = (r.bpf_query)(
+            id,
+            ty,
+            effective as i32,
+            ids.as_mut_ptr() as crate::PAddr,
+            ids.len() as u32,
+            meta.as_mut_ptr() as crate::PAddr,
+        );
+        if n < 0 {
+            return Err(Errno(-n));
+        }
+        let flags = u32::from_le_bytes(meta[0..4].try_into().unwrap());
+        let rev = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+        let progs = ids[..(n as usize).min(ids.len())]
+            .iter()
+            .filter_map(|&pid| crate::bpf::prog_or_fetch(pid))
+            .collect();
+        return Ok((flags, progs, rev));
+    }
     let t = tree();
     let g = t.groups.get(&id).ok_or(Errno::ENOENT)?;
     if effective {

@@ -83,6 +83,7 @@ pub(crate) fn on_fork(ppid: i32, child: i32) {
 pub(crate) fn on_exit(pid: i32) {
     mnt_state().lock().unwrap_or_else(|e| e.into_inner()).by_pid.remove(&pid);
     quiescent_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+    bpf_on_exit(pid);
 }
 
 // -- cgroup exports ----------------------------------------------------------
@@ -989,4 +990,226 @@ pub extern "C" fn k_mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64 {
         7 => h.device_size().map_or(-1, |s| s as i64),
         _ => 0,
     }
+}
+
+// -- cross-worker BPF store & cgroup BPF hooks -------------------------------
+
+struct BpfStore {
+    next_blob: i32,
+    blobs: HashMap<i32, Vec<u8>>,
+    prog_blobs: HashMap<u32, Vec<u8>>,
+    progs: HashMap<u32, Arc<gex_kernel::bpfprog::Prog>>,
+    writers: HashMap<u32, HashMap<i32, u32>>,
+}
+
+static BPF_ATTACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BPF_NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn bpf_store() -> &'static Mutex<BpfStore> {
+    crate::note_panics();
+    static S: OnceLock<Mutex<BpfStore>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(BpfStore {
+            next_blob: 1,
+            blobs: HashMap::new(),
+            prog_blobs: HashMap::new(),
+            progs: HashMap::new(),
+            writers: HashMap::new(),
+        })
+    })
+}
+
+fn bpf_on_exit(pid: i32) {
+    let mut s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    for by_pid in s.writers.values_mut() {
+        by_pid.remove(&pid);
+    }
+    s.writers.retain(|_, by_pid| !by_pid.is_empty());
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_next_id() -> u32 {
+    BPF_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_blob_put(at: gex_kmem::PAddr, len: u32) -> i32 {
+    let mut buf = vec![0u8; len as usize];
+    if len > 0 {
+        unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };
+    }
+    let mut s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    let id = s.next_blob;
+    s.next_blob = s.next_blob.wrapping_add(1).max(1);
+    s.blobs.insert(id, buf);
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_blob_get(id: i32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = s.blobs.get(&id) else { return -Errno::ENOENT.0 };
+    let n = b.len().min(cap as usize);
+    if n > 0 && out != 0 {
+        unsafe { gex_kmem::push_checked(out, b.as_ptr(), n as u32) };
+    }
+    b.len() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_prog_blob_get(prog_id: u32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = s.prog_blobs.get(&prog_id) else { return -Errno::ENOENT.0 };
+    let n = b.len().min(cap as usize);
+    if n > 0 && out != 0 {
+        unsafe { gex_kmem::push_checked(out, b.as_ptr(), n as u32) };
+    }
+    b.len() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_writer_inc(map_id: u32, pid: i32) {
+    let mut s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    *s.writers.entry(map_id).or_default().entry(pid).or_insert(0) += 1;
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_writer_dec(map_id: u32, pid: i32) {
+    let mut s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(by_pid) = s.writers.get_mut(&map_id) {
+        if let Some(c) = by_pid.get_mut(&pid) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                by_pid.remove(&pid);
+            }
+        }
+        if by_pid.is_empty() {
+            s.writers.remove(&map_id);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_bpf_writers(map_id: u32) -> i32 {
+    let s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+    s.writers
+        .get(&map_id)
+        .map_or(0, |by_pid| by_pid.values().copied().sum::<u32>() as i32)
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_bpf_any() -> i32 {
+    (BPF_ATTACHED.load(std::sync::atomic::Ordering::Relaxed) != 0) as i32
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_cgroup_bpf_attach(
+    id: u64,
+    ty: u32,
+    prog_id: u32,
+    blob: gex_kmem::PAddr,
+    blob_len: u32,
+    replace_id: u32,
+    flags: u32,
+    revision: u64,
+) -> i32 {
+    let _ = crate::procs();
+    let mut buf = vec![0u8; blob_len as usize];
+    if blob_len > 0 {
+        unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), blob, blob_len) };
+    }
+    let (prog, replace) = {
+        let mut s = bpf_store().lock().unwrap_or_else(|e| e.into_inner());
+        let prog = if let Some(p) = s.progs.get(&prog_id) {
+            Arc::clone(p)
+        } else {
+            let Ok(p) = gex_kernel::bpf::deserialize_prog(&buf) else {
+                return -Errno::EINVAL.0;
+            };
+            s.progs.insert(prog_id, Arc::clone(&p));
+            p
+        };
+        s.prog_blobs.insert(prog_id, buf);
+        let replace = if replace_id != 0 {
+            match s.progs.get(&replace_id) {
+                Some(p) => Some(Arc::clone(p)),
+                None => return -Errno::ENOENT.0,
+            }
+        } else {
+            None
+        };
+        (prog, replace)
+    };
+    match gex_kernel::cgroup::bpf_attach(id, ty, prog, replace, flags, revision) {
+        Ok(()) => {
+            BPF_ATTACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_bpf_detach(id: u64, ty: u32, prog_id: u32, revision: u64) -> i32 {
+    let _ = crate::procs();
+    let prog = if prog_id != 0 {
+        bpf_store().lock().unwrap_or_else(|e| e.into_inner()).progs.get(&prog_id).cloned()
+    } else {
+        None
+    };
+    match gex_kernel::cgroup::bpf_detach(id, ty, prog, revision) {
+        Ok(()) => {
+            BPF_ATTACHED.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |v| Some(v.saturating_sub(1)),
+            ).ok();
+            0
+        }
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_bpf_query(
+    id: u64,
+    ty: u32,
+    effective: i32,
+    out_ids: gex_kmem::PAddr,
+    cap: u32,
+    out_meta: gex_kmem::PAddr,
+) -> i32 {
+    let _ = crate::procs();
+    match gex_kernel::cgroup::bpf_query(id, ty, effective != 0) {
+        Ok((flags, progs, rev)) => {
+            let mut meta = [0u8; 16];
+            meta[0..4].copy_from_slice(&flags.to_le_bytes());
+            meta[8..16].copy_from_slice(&rev.to_le_bytes());
+            if out_meta != 0 {
+                unsafe { gex_kmem::push_checked(out_meta, meta.as_ptr(), 16) };
+            }
+            let n = progs.len().min(cap as usize);
+            if n > 0 && out_ids != 0 {
+                let ids: Vec<u32> = progs.iter().take(n).map(|p| p.id).collect();
+                unsafe { gex_kmem::push_checked(out_ids, ids.as_ptr() as *const u8, (n * 4) as u32) };
+            }
+            progs.len() as i32
+        }
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_bpf_effective(pid: i32, ty: u32, out_ids: gex_kmem::PAddr, cap: u32) -> i32 {
+    let _ = crate::procs();
+    let t = gex_kernel::cgroup::tree();
+    let g = t.group_of(pid);
+    let progs = gex_kernel::cgroup::bpf_effective(&t, g, ty);
+    let n = progs.len().min(cap as usize);
+    if n > 0 && out_ids != 0 {
+        let ids: Vec<u32> = progs.iter().take(n).map(|p| p.id).collect();
+        unsafe { gex_kmem::push_checked(out_ids, ids.as_ptr() as *const u8, (n * 4) as u32) };
+    }
+    progs.len() as i32
 }

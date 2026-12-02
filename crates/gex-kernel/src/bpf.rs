@@ -211,7 +211,7 @@ fn htab_hash(key: &[u8], hashrnd: u32) -> u32 {
 /// A map.
 #[derive(Debug)]
 pub struct Map {
-    id: u32,
+    pub id: u32,
     ty: u32,
     key_size: u32,
     value_size: u32,
@@ -318,9 +318,117 @@ impl Ring {
     }
 }
 
-fn next_map_id() -> u32 {
+/// Cross-worker BPF blob storage, ID allocation, and writable-mmap writer counts.
+#[derive(Clone, Copy)]
+pub struct Remote {
+    pub next_id: extern "C" fn() -> u32,
+    pub blob_put: extern "C" fn(at: crate::PAddr, len: u32) -> i32,
+    pub blob_get: extern "C" fn(id: i32, out: crate::PAddr, cap: u32) -> i32,
+    pub prog_blob_get: extern "C" fn(prog_id: u32, out: crate::PAddr, cap: u32) -> i32,
+    pub writer_inc: extern "C" fn(map_id: u32, pid: i32),
+    pub writer_dec: extern "C" fn(map_id: u32, pid: i32),
+    pub writers: extern "C" fn(map_id: u32) -> i32,
+}
+
+static REMOTE: std::sync::OnceLock<Remote> = std::sync::OnceLock::new();
+
+pub fn set_remote(r: Remote) {
+    let _ = REMOTE.set(r);
+}
+
+pub fn remote() -> Option<&'static Remote> {
+    REMOTE.get()
+}
+
+pub fn next_global_id() -> u32 {
+    if let Some(r) = REMOTE.get() {
+        return (r.next_id)();
+    }
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn next_map_id() -> u32 {
+    next_global_id()
+}
+
+fn remote_writers(map_id: u32) -> i32 {
+    REMOTE.get().map_or(0, |r| (r.writers)(map_id))
+}
+
+pub fn map_by_id(id: u32) -> Option<Arc<Map>> {
+    MAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|w| w.upgrade())
+}
+
+pub fn prog_by_id(id: u32) -> Option<Arc<crate::bpfprog::Prog>> {
+    PROGS.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|w| w.upgrade())
+}
+
+pub fn prog_or_fetch(id: u32) -> Option<Arc<crate::bpfprog::Prog>> {
+    if let Some(p) = prog_by_id(id) {
+        return Some(p);
+    }
+    let r = REMOTE.get()?;
+    let need = (r.prog_blob_get)(id, 0, 0);
+    if need <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; need as usize];
+    let got = (r.prog_blob_get)(id, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+    if got <= 0 {
+        return None;
+    }
+    buf.truncate((got as usize).min(buf.len()));
+    deserialize_prog(&buf).ok()
+}
+
+struct LocalRestore {
+    shared: BTreeMap<u32, Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl crate::snap::Restore for LocalRestore {
+    fn shared(&self, id: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.shared.get(&id).cloned()
+    }
+    fn keep(&mut self, id: u32, obj: Arc<dyn std::any::Any + Send + Sync>) {
+        self.shared.insert(id, obj);
+    }
+    fn desc(&mut self, _r: &mut crate::snap::R<'_>) -> Result<Arc<crate::file::OpenFile>, crate::snap::Refused> {
+        Err(crate::snap::Refused::new("no descriptions in local BPF restore"))
+    }
+    fn socket_names(&self) -> Arc<crate::unix::SocketNames> {
+        Arc::new(crate::unix::SocketNames::new())
+    }
+}
+
+pub fn serialize_prog(p: &Arc<crate::bpfprog::Prog>) -> Result<Vec<u8>, Errno> {
+    let mut w = crate::snap::W::new();
+    let mut ids = crate::snap::Ids::default();
+    snap_prog(p, &mut w, &mut ids).map_err(|_| Errno::EINVAL)?;
+    Ok(w.into_bytes())
+}
+
+pub fn deserialize_prog(bytes: &[u8]) -> Result<Arc<crate::bpfprog::Prog>, Errno> {
+    let mut r = crate::snap::R::new(bytes);
+    let mut cx = LocalRestore { shared: BTreeMap::new() };
+    unsnap_prog(&mut r, &mut cx).map_err(|_| Errno::EINVAL)
+}
+
+pub fn serialize_map(m: &Arc<Map>) -> Result<Vec<u8>, Errno> {
+    let mut w = crate::snap::W::new();
+    let mut ids = crate::snap::Ids::default();
+    snap_map(m, &mut w, &mut ids).map_err(|_| Errno::EINVAL)?;
+    Ok(w.into_bytes())
+}
+
+pub fn deserialize_map(bytes: &[u8]) -> Result<Arc<Map>, Errno> {
+    let mut r = crate::snap::R::new(bytes);
+    let mut cx = LocalRestore { shared: BTreeMap::new() };
+    unsnap_map(&mut r, &mut cx).map_err(|_| Errno::EINVAL)
+}
+
+pub fn make_map_file(map: Arc<Map>, read: bool, write: bool) -> Arc<MapFile> {
+    Arc::new(MapFile { map, read, write })
 }
 
 /// Every map there is, by id, for `BPF_MAP_GET_NEXT_ID` and
@@ -487,6 +595,10 @@ pub fn unsnap_map(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore)
         other => return Err(Refused::new(format!("a BPF map's contents of kind {other}"))),
     };
     *m.data.lock().unwrap_or_else(|e| e.into_inner()) = data;
+    if let Some(existing) = map_by_id(num) {
+        cx.keep(id, Arc::clone(&existing) as Arc<dyn std::any::Any + Send + Sync>);
+        return Ok(existing);
+    }
     let m = Arc::new(m);
     register(&m);
     if !sk_pending.is_empty() {
@@ -1431,6 +1543,7 @@ pub struct Caller<'a> {
     /// The real group and user, as `bpf_get_current_uid_gid` gives them.
     pub real_uid_gid: u64,
     pub umask: u32,
+    pub clock: crate::syscalls::ClockFn,
 }
 
 fn install(c: &Caller<'_>, obj: Object, read: bool, write: bool) -> crate::errno::SysResult {
@@ -1890,7 +2003,7 @@ pub fn call(c: &Caller<'_>, m: &mut GuestMem<'_>, cmd: u64, attr: u64, size: u64
                 return Err(Errno::EPERM);
             }
             let n = map.writers.lock().unwrap_or_else(|e| e.into_inner());
-            if *n != 0 || map.is_frozen() {
+            if *n != 0 || remote_writers(map.id) > 0 || map.is_frozen() {
                 return Err(Errno::EBUSY);
             }
             map.frozen.store(true, std::sync::atomic::Ordering::Release);
@@ -2036,7 +2149,7 @@ pub fn call(c: &Caller<'_>, m: &mut GuestMem<'_>, cmd: u64, attr: u64, size: u64
             let packet = m.read(data_in, size_in as usize)?.to_vec();
             let mut skb = crate::bpfskb::for_test(prog.ty, &packet, given.then_some(&ctx[..]))?;
             skb.uid_gid = c.real_uid_gid;
-            let start = crate::syscalls::clock_ns(crate::syscalls::system_clock, 1);
+            let start = crate::syscalls::clock_ns(c.clock, 1);
             let mut retval = 0u32;
             for _ in 0..repeat.max(1) {
                 retval = crate::bpfrun::run(&prog, &mut skb).map_err(|_| Errno::EINVAL)? as u32;
@@ -2317,7 +2430,9 @@ fn prog_load(c: &Caller<'_>, m: &mut GuestMem<'_>, attr: u64, a: &[u8]) -> crate
             return Err(Errno::ENOSPC);
         }
     }
-    let prog = Arc::new(prog?);
+    let mut prog = prog?;
+    prog.load_time = crate::syscalls::clock_ns(c.clock, 7);
+    let prog = Arc::new(prog);
     register_prog(&prog);
     install(c, Object::Prog(prog), true, true)
 }

@@ -245,8 +245,7 @@ pub fn last_reason() -> String {
 }
 
 fn next_id() -> u32 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    crate::bpf::next_global_id()
 }
 
 /// `license_is_gpl_compatible`.

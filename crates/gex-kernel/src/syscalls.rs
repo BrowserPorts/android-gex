@@ -3967,6 +3967,7 @@ impl PathIo<'_> {
                     gid: self.creds.gid(),
                     real_uid_gid: (self.creds.rgid() as u64) << 32 | self.creds.ruid() as u64,
                     umask: self.fs.umask(),
+                    clock: self.clock,
                 };
                 crate::bpf::call(&caller, m, a[0], a[1], a[2])
             }

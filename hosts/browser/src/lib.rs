@@ -974,6 +974,34 @@ extern "C" {
     fn k_cgroup_freezing(pid: i32) -> i32;
     fn k_cgroup_set_quiescent(pid: i32, q: i32);
     fn k_cgroup_freeze_queue() -> u32;
+    fn k_bpf_next_id() -> u32;
+    fn k_bpf_blob_put(at: gex_kernel::PAddr, len: u32) -> i32;
+    fn k_bpf_blob_get(id: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_bpf_prog_blob_get(prog_id: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_bpf_writer_inc(map_id: u32, pid: i32);
+    fn k_bpf_writer_dec(map_id: u32, pid: i32);
+    fn k_bpf_writers(map_id: u32) -> i32;
+    fn k_cgroup_bpf_any() -> i32;
+    fn k_cgroup_bpf_attach(
+        id: u64,
+        ty: u32,
+        prog_id: u32,
+        blob: gex_kernel::PAddr,
+        blob_len: u32,
+        replace_id: u32,
+        flags: u32,
+        revision: u64,
+    ) -> i32;
+    fn k_cgroup_bpf_detach(id: u64, ty: u32, prog_id: u32, revision: u64) -> i32;
+    fn k_cgroup_bpf_query(
+        id: u64,
+        ty: u32,
+        effective: i32,
+        out_ids: gex_kernel::PAddr,
+        cap: u32,
+        out_meta: gex_kernel::PAddr,
+    ) -> i32;
+    fn k_cgroup_bpf_effective(pid: i32, ty: u32, out_ids: gex_kernel::PAddr, cap: u32) -> i32;
     /// Internet sockets moved to the global kernel (`net::InetRemote`).
     fn k_inet_adopt(state: gex_kernel::PAddr, len: u32) -> i32;
     fn k_inet_op(id: i32, op: u32, a: u64, b: u64, buf: gex_kernel::PAddr, len: u32) -> i64;
@@ -2848,6 +2876,58 @@ extern "C" fn rcg_proc_cgroups(out: gex_kernel::PAddr, cap: u32) -> i32 {
 extern "C" fn rcg_group_of(pid: i32) -> u64 {
     unsafe { k_cgroup_group_of(pid) }
 }
+extern "C" fn rcg_bpf_any() -> i32 {
+    unsafe { k_cgroup_bpf_any() }
+}
+extern "C" fn rcg_bpf_attach(
+    id: u64,
+    ty: u32,
+    prog_id: u32,
+    blob: gex_kernel::PAddr,
+    blob_len: u32,
+    replace_id: u32,
+    flags: u32,
+    revision: u64,
+) -> i32 {
+    unsafe { k_cgroup_bpf_attach(id, ty, prog_id, blob, blob_len, replace_id, flags, revision) }
+}
+extern "C" fn rcg_bpf_detach(id: u64, ty: u32, prog_id: u32, revision: u64) -> i32 {
+    unsafe { k_cgroup_bpf_detach(id, ty, prog_id, revision) }
+}
+extern "C" fn rcg_bpf_query(
+    id: u64,
+    ty: u32,
+    effective: i32,
+    out_ids: gex_kernel::PAddr,
+    cap: u32,
+    out_meta: gex_kernel::PAddr,
+) -> i32 {
+    unsafe { k_cgroup_bpf_query(id, ty, effective, out_ids, cap, out_meta) }
+}
+extern "C" fn rcg_bpf_effective(pid: i32, ty: u32, out_ids: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_cgroup_bpf_effective(pid, ty, out_ids, cap) }
+}
+extern "C" fn rbpf_next_id() -> u32 {
+    unsafe { k_bpf_next_id() }
+}
+extern "C" fn rbpf_blob_put(at: gex_kernel::PAddr, len: u32) -> i32 {
+    unsafe { k_bpf_blob_put(at, len) }
+}
+extern "C" fn rbpf_blob_get(id: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_bpf_blob_get(id, out, cap) }
+}
+extern "C" fn rbpf_prog_blob_get(prog_id: u32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_bpf_prog_blob_get(prog_id, out, cap) }
+}
+extern "C" fn rbpf_writer_inc(map_id: u32, pid: i32) {
+    unsafe { k_bpf_writer_inc(map_id, pid) }
+}
+extern "C" fn rbpf_writer_dec(map_id: u32, pid: i32) {
+    unsafe { k_bpf_writer_dec(map_id, pid) }
+}
+extern "C" fn rbpf_writers(map_id: u32) -> i32 {
+    unsafe { k_bpf_writers(map_id) }
+}
 
 pub(crate) fn cgroup_any_freezing() -> bool {
     unsafe { k_present() != 0 && k_cgroup_any_freezing() != 0 }
@@ -2956,6 +3036,20 @@ fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
         proc_file: rcg_proc_file,
         proc_cgroups: rcg_proc_cgroups,
         group_of: rcg_group_of,
+        bpf_any: rcg_bpf_any,
+        bpf_attach: rcg_bpf_attach,
+        bpf_detach: rcg_bpf_detach,
+        bpf_query: rcg_bpf_query,
+        bpf_effective: rcg_bpf_effective,
+    });
+    gex_kernel::bpf::set_remote(gex_kernel::bpf::Remote {
+        next_id: rbpf_next_id,
+        blob_put: rbpf_blob_put,
+        blob_get: rbpf_blob_get,
+        prog_blob_get: rbpf_prog_blob_get,
+        writer_inc: rbpf_writer_inc,
+        writer_dec: rbpf_writer_dec,
+        writers: rbpf_writers,
     });
     gex_kernel::inotify::set_remote(gex_kernel::inotify::Remote {
         create: ri_create,
@@ -11660,6 +11754,13 @@ pub(crate) fn stage_fork_fds(h: &Host, child: i32, maps: bool) {
     // (`adopt_fds_text`; a line no descriptor number starts).
     let maps: Vec<_> = if maps { h.kernel.mem.lock().log.shared_maps.iter().cloned().collect() } else { Vec::new() };
     for s in &maps {
+        if !s.hold.0.is_empty() {
+            if let Some(gex_kernel::bpf::Object::Map(m)) = s.file.handle.bpf_object() {
+                if unsafe { k_present() } != 0 {
+                    unsafe { k_bpf_writer_inc(m.id, child) };
+                }
+            }
+        }
         if let Some(name) = carry_name(&s.file, child) {
             out.push_str(&format!("m {} {}\n", gex_kernel::syscalls::SharedMaps::carry(s), name));
         }
@@ -11729,6 +11830,26 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
     }
     if let Some(nl) = Arc::clone(&file.handle).as_netlink() {
         return Some(format!("netlink:{}", nl.describe()));
+    }
+    if unsafe { k_present() } != 0 {
+        if let Some(obj) = file.handle.bpf_object() {
+            match obj {
+                gex_kernel::bpf::Object::Prog(p) => {
+                    if let Ok(bytes) = gex_kernel::bpf::serialize_prog(&p) {
+                        let id = unsafe { k_bpf_blob_put(bytes.as_ptr() as gex_kernel::PAddr, bytes.len() as u32) };
+                        return Some(format!("bpfprog:{id}"));
+                    }
+                }
+                gex_kernel::bpf::Object::Map(m) => {
+                    if let Ok(bytes) = gex_kernel::bpf::serialize_map(&m) {
+                        let id = unsafe { k_bpf_blob_put(bytes.as_ptr() as gex_kernel::PAddr, bytes.len() as u32) };
+                        let (r, w) = file.handle.bpf_access().unwrap_or((true, true));
+                        return Some(format!("bpfmap:{id}:{}:{}", r as u8, w as u8));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     // A process descriptor, by its pid; a fork's child does not get the one
     // its parent made for it in the same `clone` (`forget_own_pidfds`).
@@ -12016,6 +12137,39 @@ fn rebuild_carried(
     } else if let Some(rest) = path.strip_prefix("netlink:") {
         let nl = gex_kernel::netlink::Socket::adopt_carried(rest).ok_or("bad netlink")?;
         OpenFile::new(nl, "socket:[netlink]".to_string(), flags, true, true)
+    } else if let Some(id_str) = path.strip_prefix("bpfprog:") {
+        global_root().ok_or("no global kernel")?;
+        let id = id_str.parse::<i32>().map_err(|_| "bad bpfprog id")?;
+        let need = unsafe { k_bpf_blob_get(id, 0, 0) };
+        if need <= 0 {
+            return Err("missing bpfprog blob".into());
+        }
+        let mut buf = vec![0u8; need as usize];
+        let got = unsafe { k_bpf_blob_get(id, buf.as_mut_ptr() as gex_kernel::PAddr, buf.len() as u32) };
+        if got <= 0 {
+            return Err("short bpfprog blob".into());
+        }
+        buf.truncate((got as usize).min(buf.len()));
+        let p = gex_kernel::bpf::deserialize_prog(&buf).map_err(|_| "bad bpfprog blob")?;
+        OpenFile::new(Arc::new(gex_kernel::bpf::ProgFile(p)), "anon_inode:bpf-prog".to_string(), flags, true, false)
+    } else if let Some(rest) = path.strip_prefix("bpfmap:") {
+        global_root().ok_or("no global kernel")?;
+        let mut parts = rest.split(':');
+        let id = parts.next().and_then(|s| s.parse::<i32>().ok()).ok_or("bad bpfmap id")?;
+        let r = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1) != 0;
+        let w = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1) != 0;
+        let need = unsafe { k_bpf_blob_get(id, 0, 0) };
+        if need <= 0 {
+            return Err("missing bpfmap blob".into());
+        }
+        let mut buf = vec![0u8; need as usize];
+        let got = unsafe { k_bpf_blob_get(id, buf.as_mut_ptr() as gex_kernel::PAddr, buf.len() as u32) };
+        if got <= 0 {
+            return Err("short bpfmap blob".into());
+        }
+        buf.truncate((got as usize).min(buf.len()));
+        let m = gex_kernel::bpf::deserialize_map(&buf).map_err(|_| "bad bpfmap blob")?;
+        OpenFile::new(gex_kernel::bpf::make_map_file(m, r, w), "anon_inode:bpf-map".to_string(), flags, r, w)
     } else if let Some(rest) = path.strip_prefix("mntns:") {
         global_root().ok_or("no global kernel")?;
         let (h, id) = rest.split_once(':').ok_or("bad mntns name")?;
