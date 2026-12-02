@@ -5381,6 +5381,10 @@ struct Jit {
     /// predate the change, so it is never served here again; see
     /// `gex_jit_installed` for the pending side.
     pub(crate) retired_pages: std::collections::HashSet<u64>,
+    /// Last-translated 4 KiB page bytes for writable+executable pages, so
+    /// redundant `IC IVAU` flushes over unchanged bytes do not retire the
+    /// page's dispatch table and leak slots.
+    icache_snap: std::collections::HashMap<u64, Box<[u8; 4096]>>,
     /// Pages (keys, either mode) retired since whose every translation was
     /// made while the page was writable and executable, so each block of it
     /// checks its bytes (`Block::guard`): made writable again while it
@@ -13311,6 +13315,7 @@ fn fresh_jit(meta: &gex_xlate::Metadata) -> Jit {
         own_bases: Default::default(),
         stale_again: Default::default(),
         retired_pages: Default::default(),
+        icache_snap: Default::default(),
         guarded_pages: Default::default(),
         base_pages: Default::default(),
         dense_on_page: Default::default(),
@@ -18712,7 +18717,22 @@ pub extern "C" fn gex_cache_op(_ctx: i32, _pc: i64, op: i32, addr: i64) {
         // the page's block records. The old slots leak, which is harmless: they
         // are never reused and, once the directory is cleared, unreachable.
         let page = gex_abi::dispatch_page(addr as u64);
+        let lo = page * gex_abi::DISPATCH_PAGE;
+        let mut cur_bytes = [0u8; 4096];
+        let have_bytes = guest().read(lo, 4096).map(|s| cur_bytes.copy_from_slice(s)).is_ok();
         with_jit_only(|j| {
+            // If this page's bytes have not changed since its current
+            // translation was lifted, its cached blocks are still valid; skip
+            // retiring so tight IC IVAU loops (e.g. ART JIT flushes) do not
+            // leak 4096 dispatch slots per flush.
+            if have_bytes
+                && j.icache_snap
+                    .get(&page)
+                    .is_some_and(|prev| prev.as_ref() == &cur_bytes)
+            {
+                return;
+            }
+            j.icache_snap.remove(&page);
             // The page in either mode: a WoW64 process's 32-bit blocks are
             // under the other mode's key alone (`gex_abi::ALT_PAGE`), so a
             // guard of theirs found no page of the process's own mode, and
@@ -19780,6 +19800,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             started: u64,
             epoch: (u32, u32),
             volatile: Vec<(u64, u64)>,
+            snap_page: bool,
         },
     }
     let pre = with_px(|px| with_jit_only(|j| {
@@ -20200,6 +20221,14 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             jitout::EPOCH.load(std::sync::atomic::Ordering::Acquire),
             jitout::EXEC_EPOCH.load(std::sync::atomic::Ordering::Acquire),
         );
+        let page_base_addr = (page & !gex_abi::ALT_PAGE) * gex_abi::DISPATCH_PAGE;
+        let snap_page = j.retired_pages.contains(&page)
+            || px.mm.lock().vmas().iter().any(|v| {
+                v.prot & (gex_kernel::mem::prot::WRITE | gex_kernel::mem::prot::EXEC)
+                    == (gex_kernel::mem::prot::WRITE | gex_kernel::mem::prot::EXEC)
+                    && v.start <= page_base_addr
+                    && page_base_addr < v.end
+            });
         let go = MissPre::Go {
             exec,
             known: std::mem::take(&mut j.translated),
@@ -20209,13 +20238,14 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             started,
             epoch,
             volatile,
+            snap_page,
         };
         jitout::OUT.store(jit_me(), std::sync::atomic::Ordering::Release);
         go
     }));
     let translated = match pre {
         MissPre::Done(t) => t,
-        MissPre::Go { exec, mut known, table, intr, page, started, epoch, volatile } => {
+        MissPre::Go { exec, mut known, table, intr, page, started, epoch, volatile, snap_page } => {
     // A provider's address counts as known: a miss there is bridged again
     // (`cgen::provider_serves`), its bytes may be a `ud2` stub; in the other
     // mode, a function of that mode bound there (`cgen::alt_serves`).
@@ -20227,6 +20257,22 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
     let hot_page = gex_abi::page_key(pc, alt);
     let hot = smc_hot(hot_page) || smc_hot(gex_abi::page_key(pc + gex_abi::DISPATCH_PAGE, alt));
     let lift_t0 = if hot && jit_diag() { now_ns() } else { 0 };
+    // Snapshot writable+executable (or previously retired) page bytes before
+    // lifting so redundant IC_INVALIDATE flushes over unchanged bytes can be
+    // skipped safely.
+    let page_base_addr = (page & !gex_abi::ALT_PAGE) * gex_abi::DISPATCH_PAGE;
+    let pre_snap = if snap_page {
+        let mut buf = Box::new([0u8; 4096]);
+        guest()
+            .read(page_base_addr, 4096)
+            .ok()
+            .map(|s| {
+                buf.copy_from_slice(s);
+                buf
+            })
+    } else {
+        None
+    };
     // Hot: the block and its straight-line run on the page, in one module
     // (`SMC_HOT_RUN`); else what discovery reaches.
     let lift: fn(&[u8], u64, &(dyn Fn(u64) -> bool + Sync), &(dyn Fn(u64) -> bool + Sync), _, _, usize, bool, &_) -> _ =
@@ -20439,6 +20485,9 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             if !volatile.iter().any(|&(s, e)| s <= at && at + gex_abi::DISPATCH_PAGE <= e) {
                 j.guarded_pages.remove(&p);
             }
+        }
+        if let Some(snap) = pre_snap {
+            j.icache_snap.insert(page & !gex_abi::ALT_PAGE, snap);
         }
         // The entries the install publishes: the pages this unit numbered,
         // and every other page it covers whose directory entry this process
@@ -21197,6 +21246,7 @@ fn retire_ranges(j: &mut Jit, ranges: &[(u64, u64)]) {
             }
             pwatch_say(page, || format!("retired [{start:#x}, {end:#x})"));
             j.page_table.forget(page);
+            j.icache_snap.remove(&page);
             j.retired_pages.insert(page);
             // Nothing of it translated now: what is next is the next lift's.
             j.guarded_pages.insert(page);
