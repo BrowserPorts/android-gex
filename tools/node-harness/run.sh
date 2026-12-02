@@ -29,6 +29,7 @@ export GEX_SHARED=${GEX_SHARED:-1}
 export GEX_MEM64=${GEX_MEM64:-1}
 export GEX_BIG64=${GEX_BIG64:-1}
 export GEX_GL_NATIVE=${GEX_GL_NATIVE:-1}
+export GEX_ACCESS_CHECKS=${GEX_ACCESS_CHECKS:-1}
 
 if [ -z "${GEX_GL_ADDON:-}" ]; then
     for cand in \

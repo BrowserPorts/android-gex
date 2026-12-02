@@ -496,6 +496,7 @@ extern "C" {
     fn k_take_signals(pid: i32) -> u64;
     fn k_take_kill_signals(pid: i32, taken: u64) -> u64;
     fn k_kill_sender(pid: i32, signo: u32) -> i32;
+    fn k_take_child_end(pid: i32, out: gex_kernel::PAddr) -> i32;
     fn k_has_signals(pid: i32) -> i32;
     fn k_tkill(caller: i32, pid: i32, tid: i32, signo: u32) -> i32;
     fn k_take_thread_signal(pid: i32, tid: i32) -> i64;
@@ -1058,6 +1059,9 @@ extern "C" fn r_take_kill_signals(pid: i32, taken: u64) -> u64 {
 extern "C" fn r_kill_sender(pid: i32, signo: u32) -> i32 {
     unsafe { k_kill_sender(pid, signo) }
 }
+extern "C" fn r_take_child_end(pid: i32, out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_take_child_end(pid, out) }
+}
 extern "C" fn r_tkill(caller: i32, pid: i32, tid: i32, signo: u32) -> i32 {
     signal_note("tid", caller, pid, signo);
     unsafe { k_tkill(caller, pid, tid, signo) }
@@ -1177,6 +1181,7 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
             take_signals: r_take_signals,
             take_kill_signals: r_take_kill_signals,
             kill_sender: r_kill_sender,
+            take_child_end: r_take_child_end,
             has_signals: r_has_signals,
             tkill: r_tkill,
             take_thread_signal: r_take_thread_signal,
@@ -6327,6 +6332,11 @@ pub extern "C" fn gex_adopt_vma_blob(ptr: u32, len: u32) -> i32 {
             ADOPTED_TOP.fetch_max(end, std::sync::atomic::Ordering::Release);
             mm.lock().adopt(start, end, prot, &name, code);
         }
+        if gex_abi::access_checks() {
+            let end = gex_abi::perm_table() + (gex_abi::perm_limit() >> gex_abi::PERM_PAGE_SHIFT);
+            let _ = grow_memory_to(end);
+            gex_kernel::syscalls::flush_perms(&mm, &mut guest(), my_pid());
+        }
         0
     }
 }
@@ -6760,6 +6770,12 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     );
     kernel.mem.lock().set_start_stack(layout.sp);
     kernel.mem.lock().set_strings(layout.strings);
+    if gex_abi::access_checks() {
+        let end = gex_abi::perm_table() + (gex_abi::perm_limit() >> gex_abi::PERM_PAGE_SHIFT);
+        let _ = grow_memory_to(end);
+        data = guest();
+    }
+    kernel.flush_perms(&mut data);
 
     let c = gex_abi::ctx_addr(0) as usize;
     // Registers first, then the stack pointer: on x86-64 `SP` is one of them.
@@ -9056,7 +9072,8 @@ fn syscall_entry(ctx: i32, pc: i64) {
     }
     gex_kernel::phase::mark(0);
     // The clock calls, which never take the kernel lock (`clock_syscall`).
-    if !IN_PROVIDER.with(|c| c.get()) && clock_syscall(ctx) {
+    // Under seccomp every call goes through `Kernel::syscall` so filters run.
+    if !IN_PROVIDER.with(|c| c.get()) && !sigs::seccomp_on() && clock_syscall(ctx) {
         // Not through `enter_guest`: a loop that reads the clock takes a
         // sibling's grow here.
         MY_RUN.with(|c| grow_refresh(c.borrow().as_deref()));
@@ -9409,7 +9426,7 @@ fn syscall_entry(ctx: i32, pc: i64) {
         // thread exit clearing its tid, a robust-list wake -- all go through the
         // kernel's `FutexTable::wake`, which recorded them.
         if unsafe { k_present() } != 0 {
-            for addr in h.kernel.futexes.take_woken() {
+            for addr in h.kernel.futexes.take_woken().into_iter().chain(gex_kernel::futex::shared().take_woken()) {
                 waitq::split_woke(addr);
                 unsafe { k_futex_wake(addr) };
             }
@@ -10025,9 +10042,12 @@ fn clock_syscall(ctx: i32) -> bool {
     // `times`, `getrusage(RUSAGE_CHILDREN)`: what the table keeps of the
     // reaped children (asked only by those).
     let children = || crate::sigs::home().map_or(0, |h| gex_kernel::syscalls::child_cpu_of(h.procs(), h.pid));
-    if !gex_kernel::syscalls::clock_call(&mut gm, at, abi == 1, browser_clock, started, &children)
-        && !ident_syscall(&mut gm, at, abi == 1)
-    {
+    let user = gex_abi::access_checks() && !gex_abi::X86 && abi != 1 && !WASM32.load(Acquire);
+    gm.set_user(user);
+    let handled = gex_kernel::syscalls::clock_call(&mut gm, at, abi == 1, browser_clock, started, &children)
+        || ident_syscall(&mut gm, at, abi == 1);
+    gm.set_user(false);
+    if !handled {
         return false;
     }
     SYS_CALLS.fetch_add(1, Relaxed);
@@ -12417,6 +12437,11 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
 pub extern "C" fn gex_adopt_vma(start: i64, end: i64, prot: i32) {
     // The map locks itself (no kernel lock).
     sigs::proc_home().mm().lock().insert(start as u64, end as u64, prot as u32, "[forked]");
+    if gex_abi::access_checks() {
+        let end = gex_abi::perm_table() + (gex_abi::perm_limit() >> gex_abi::PERM_PAGE_SHIFT);
+        let _ = grow_memory_to(end);
+        gex_kernel::syscalls::flush_perms(&sigs::proc_home().mm(), &mut guest(), my_pid());
+    }
 }
 
 /// End the running process. Always returns 2: this Worker ran one process and
@@ -12958,6 +12983,12 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     );
     h.kernel.mem.lock().set_start_stack(layout.sp);
     h.kernel.mem.lock().set_strings(layout.strings);
+    if gex_abi::access_checks() {
+        let end = gex_abi::perm_table() + (gex_abi::perm_limit() >> gex_abi::PERM_PAGE_SHIFT);
+        let _ = grow_memory_to(end);
+        data = guest();
+    }
+    h.kernel.flush_perms(&mut data);
 
     // The new program has nothing translated, and the old directory points at
     // other code at the same addresses. Clearing it sends every branch back
@@ -15189,7 +15220,7 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
         // another Worker sees the wake.
         if unsafe { k_present() } != 0 {
             if let Some(home) = sigs::home() {
-                for addr in home.futexes.take_woken() {
+                for addr in home.futexes.take_woken().into_iter().chain(gex_kernel::futex::shared().take_woken()) {
                     waitq::split_woke(addr);
                     unsafe { k_futex_wake(addr) };
                 }
@@ -16432,6 +16463,10 @@ pub extern "C" fn gex_illegal(_ctx: i32, pc: i64, raw: i32) {
     let returns = pc as u64 & gex_abi::ILLEGAL_RETURNS_PC != 0;
     let resumable = pc as u64 & gex_cgen::RESUMABLE_PC != 0;
     let pc = fault_pc((pc as u64 & !(gex_cgen::RESUMABLE_PC | gex_abi::ILLEGAL_RETURNS_PC)) as i64);
+    if !gex_abi::X86 && sigs::home().is_some_and(|h| h.mm().lock().exec_fault(pc as u64).is_some()) {
+        branch_fault(pc as u64);
+        trap();
+    }
     // A process with a guest fault hook (Wine's ntdll.so): the hook takes
     // the illegal instruction, as hosts/native's `deliver_guest_fault` does.
     // 64-bit native Wine's system and Unix calls are a ud2 at a fixed

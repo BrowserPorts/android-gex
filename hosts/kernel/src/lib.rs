@@ -2297,6 +2297,19 @@ pub extern "C" fn k_kill_sender(pid: i32, signo: u32) -> i32 {
     procs().kill_sender(pid, signo)
 }
 
+/// The child whose end raised the SIGCHLD that `pid` just took.
+#[no_mangle]
+pub extern "C" fn k_take_child_end(pid: i32, out: gex_kmem::PAddr) -> i32 {
+    let Some(s) = procs().take_child_end(pid) else { return 0 };
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&s.code.to_le_bytes());
+    buf[4..8].copy_from_slice(&s.pid.to_le_bytes());
+    buf[8..12].copy_from_slice(&s.uid.to_le_bytes());
+    buf[12..16].copy_from_slice(&(s.value as u32).to_le_bytes());
+    unsafe { gex_kmem::push_checked(out, buf.as_ptr(), 16) };
+    1
+}
+
 /// Whether anything is pending for `pid`, without taking it.
 #[no_mangle]
 pub extern "C" fn k_has_signals(pid: i32) -> i32 {

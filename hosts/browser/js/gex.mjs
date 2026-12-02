@@ -2976,6 +2976,10 @@ export class Gex {
       free?.(bp, b.length);
     }
 
+    if (globalThis.GEX_ACCESS_CHECKS || globalThis.process?.env?.GEX_ACCESS_CHECKS === '1') {
+      this.#shim.exports.gex_set_access_checks?.(1);
+    }
+
     const ptr = this.#shim.exports.gex_alloc(elf.length) >>> 0;
     this.#bytes().set(elf, ptr);
     const argvBlob = new TextEncoder().encode(args.join('\0'));
@@ -3979,6 +3983,9 @@ export class Gex {
     if (uid !== undefined) e.gex_set_identity(uid, o.gid ?? child.gid ?? uid);
     if (child.cwd) this.#putBytes(new TextEncoder().encode(child.cwd), e.gex_set_cwd);
     if (child.state?.length) this.#putBytes(child.state, e.gex_set_child_state);
+    if (globalThis.GEX_ACCESS_CHECKS || globalThis.process?.env?.GEX_ACCESS_CHECKS === '1') {
+      e.gex_set_access_checks?.(1);
+    }
     e.gex_adopt_child(child.pid, child.ctx, 0n, 0n, 0n, 0n);
     // Dense unless asked not to (`dense: false`), as for a process booted
     // fresh: an exec whose options never said is not a classic one.
@@ -4164,6 +4171,9 @@ export class Gex {
     step(`instantiated, ${live()} non-zero bytes in the context`);
     const e = this.#shim.exports;
     // The test switch `load` sets, for a child: it is this instance's.
+    if (globalThis.GEX_ACCESS_CHECKS || globalThis.process?.env?.GEX_ACCESS_CHECKS === '1') {
+      e.gex_set_access_checks?.(1);
+    }
     if (globalThis.GEX_TEST_FORK_REBASE || globalThis.process?.env?.GEX_TEST_FORK_REBASE) e.gex_test_fork_rebase?.(1);
     // Before the kernel is built, not after: the metadata is what the child's
     // dispatch table starts from, and `gex_adopt_child` reads it as it builds.

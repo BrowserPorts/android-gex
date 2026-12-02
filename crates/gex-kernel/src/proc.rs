@@ -94,6 +94,7 @@ pub struct Remote {
     /// Of `taken`, the signals `kill` sent (see [`ProcTable::take_kill_senders`]).
     pub take_kill_signals: extern "C" fn(pid: i32, taken: u64) -> u64,
     pub kill_sender: extern "C" fn(pid: i32, signo: u32) -> i32,
+    pub take_child_end: extern "C" fn(pid: i32, out: crate::PAddr) -> i32,
     pub has_signals: extern "C" fn(pid: i32) -> i32,
     /// `tgkill` to a thread of another process (see [`ProcTable::tkill`]).
     pub tkill: extern "C" fn(caller: i32, pid: i32, tid: i32, signo: u32) -> i32,
@@ -1629,7 +1630,7 @@ impl ProcTable {
                     if was & (1u64 << (SIGCHLD - 1)) == 0 {
                         // CLD_EXITED with the exit code, CLD_KILLED or
                         // CLD_DUMPED with the signal.
-                        let word = status as u32;
+                        let word = word as u32;
                         let (code, value) = if word & 0x7f == 0 {
                             (1, (word >> 8) & 0xff)
                         } else if word & 0x80 != 0 {
@@ -2115,8 +2116,16 @@ impl ProcTable {
     /// something else raised it, and where the table is another kernel's,
     /// which does not say.
     pub fn take_child_end(&self, pid: i32) -> Option<crate::signal::Source> {
-        if self.remote.is_some() {
-            return None;
+        if let Some(r) = self.remote {
+            let mut buf = [0u8; 16];
+            if (r.take_child_end)(pid, buf.as_mut_ptr() as usize as crate::PAddr) == 0 {
+                return None;
+            }
+            let code = i32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let child = i32::from_le_bytes(buf[4..8].try_into().unwrap());
+            let uid = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+            let value = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+            return Some(crate::signal::Source { code, pid: child, uid, value: value as u64, errno: 0 });
         }
         let mut t = self.lock();
         let (code, pid, uid, value) = t.procs.iter_mut().find(|p| p.pid == pid)?.child_end.take()?;
