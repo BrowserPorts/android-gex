@@ -40,6 +40,7 @@ use gex_kernel::{GuestMem, Kernel, SyscallOutcome, ThreadState};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 pub mod gl;
+pub mod gfxstream;
 pub mod wl;
 mod xwm;
 pub(crate) mod memmap;

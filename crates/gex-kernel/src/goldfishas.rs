@@ -71,6 +71,23 @@ const HOST_MEMORY_ALLOCATOR: u64 = 5;
 const ALLOCATE: u64 = 1;
 const UNALLOCATE: u64 = 2;
 
+/// Optional host backing for the address-space blocks (used on wasm hosts
+/// where `gex-gfxstream`'s renderer runs in the host process and performs DMA
+/// directly against these blocks).
+pub trait Host: Send + Sync {
+    fn alloc_block(&self, size: u64) -> Option<u64>;
+    fn free_block(&self, offset: u64);
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool;
+    fn write(&self, offset: u64, buf: &[u8]) -> bool;
+    fn changes(&self) -> u64;
+}
+
+static HOST: OnceLock<Box<dyn Host>> = OnceLock::new();
+
+pub fn set_host(h: Box<dyn Host>) -> bool {
+    HOST.set(h).is_ok()
+}
+
 /// Whether the kernel has the device.
 pub fn present() -> bool {
     crate::vsock::enabled()
@@ -205,10 +222,16 @@ impl AddressSpace {
                 if size == 0 {
                     return Err(Errno::EINVAL);
                 }
-                let mut a = lock(area());
-                let off = a.place(size).ok_or(Errno::ENOMEM)?;
-                a.blocks.insert(off, Arc::new(Block { size, data: Mutex::new(vec![0; size as usize]), host: Mutex::new(false) }));
-                drop(a);
+                let off = if let Some(h) = HOST.get() {
+                    let off = h.alloc_block(size).ok_or(Errno::ENOMEM)?;
+                    lock(area()).blocks.insert(off, Arc::new(Block { size, data: Mutex::new(Vec::new()), host: Mutex::new(false) }));
+                    off
+                } else {
+                    let mut a = lock(area());
+                    let off = a.place(size).ok_or(Errno::ENOMEM)?;
+                    a.blocks.insert(off, Arc::new(Block { size, data: Mutex::new(vec![0; size as usize]), host: Mutex::new(false) }));
+                    off
+                };
                 lock(&self.open).own.push((off, size));
                 k[0..8].copy_from_slice(&size.to_le_bytes());
                 k[8..16].copy_from_slice(&off.to_le_bytes());
@@ -222,6 +245,9 @@ impl AddressSpace {
                 o.own.swap_remove(i);
                 drop(o);
                 lock(area()).blocks.remove(&off);
+                if let Some(h) = HOST.get() {
+                    h.free_block(off);
+                }
                 Ok(())
             }
             CLAIM_SHARED => {
@@ -327,8 +353,14 @@ impl Drop for AddressSpace {
     fn drop(&mut self) {
         let own = std::mem::take(&mut lock(&self.open).own);
         let mut a = lock(area());
-        for (off, _) in own {
-            a.blocks.remove(&off);
+        for (off, _) in &own {
+            a.blocks.remove(off);
+        }
+        drop(a);
+        if let Some(h) = HOST.get() {
+            for (off, _) in own {
+                h.free_block(off);
+            }
         }
     }
 }
@@ -360,6 +392,12 @@ impl FileHandle for AddressSpace {
     }
 
     fn read_mapped(&self, offset: u64, buf: &mut [u8]) -> SysResult {
+        if let Some(h) = HOST.get() {
+            if !h.read(offset, buf) {
+                buf.fill(0);
+            }
+            return Ok(buf.len() as u64);
+        }
         match lock(area()).find(offset, buf.len() as u64) {
             Some((b, at)) => {
                 buf.copy_from_slice(&lock(&b.data)[at as usize..at as usize + buf.len()]);
@@ -374,6 +412,10 @@ impl FileHandle for AddressSpace {
     }
 
     fn write_mapped(&self, offset: u64, buf: &[u8]) -> SysResult {
+        if let Some(h) = HOST.get() {
+            let _ = h.write(offset, buf);
+            return Ok(buf.len() as u64);
+        }
         match lock(area()).find(offset, buf.len() as u64) {
             Some((b, at)) => {
                 lock(&b.data)[at as usize..at as usize + buf.len()].copy_from_slice(buf);
@@ -390,6 +432,9 @@ impl FileHandle for AddressSpace {
     }
 
     fn changes(&self) -> u64 {
+        if let Some(h) = HOST.get() {
+            return h.changes();
+        }
         CHANGES.load(std::sync::atomic::Ordering::Relaxed)
     }
 

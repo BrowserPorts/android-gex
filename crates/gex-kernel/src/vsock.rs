@@ -69,7 +69,20 @@ pub const SOCKADDR_LEN: usize = 16;
 
 /// Whether the kernel has vsock, with the emulator behind it
 /// (`GEX_EMULATOR_HOST=1`).
+static ENABLED_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Explicitly enable or disable emulator-host devices (`GEX_EMULATOR_HOST`)
+/// on hosts without OS environment variables (such as wasm).
+pub fn set_enabled(on: bool) {
+    ENABLED_OVERRIDE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+}
+
 pub fn enabled() -> bool {
+    match ENABLED_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("GEX_EMULATOR_HOST").is_ok_and(|v| v == "1"))
 }

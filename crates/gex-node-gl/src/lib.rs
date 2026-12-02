@@ -12,10 +12,10 @@
 //!   matching `hosts/native/src/gfxstream.rs`.
 
 use gex_gfxstream::host::compose::Frame as GfxFrame;
-use gex_gfxstream::host::{DisplaySize, Features, Renderer, Thread as GfxThread};
+use gex_gfxstream::host::{DisplaySize, Dma, Features, Renderer, Thread as GfxThread};
 use gex_gl::host::{read_header, Gl};
 use gex_gl::proto::{error, Header, MAGIC};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -372,6 +372,69 @@ fn gfx_state() -> &'static Mutex<GfxState> {
     STATE.get_or_init(|| Mutex::new(GfxState { renderer: None, pipes: HashMap::new() }))
 }
 
+const DMA_AREA_BASE: u64 = 0x40_0000_0000;
+const DMA_AREA_SIZE: u64 = 16 << 30;
+
+#[derive(Default)]
+struct DmaArea {
+    blocks: BTreeMap<u64, Vec<u8>>,
+}
+
+static DMA_CHANGES: AtomicU64 = AtomicU64::new(1);
+
+fn dma_area() -> &'static Mutex<DmaArea> {
+    static A: OnceLock<Mutex<DmaArea>> = OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+impl DmaArea {
+    fn place(&self, size: u64) -> Option<u64> {
+        let mut at = 0u64;
+        for (&off, b) in &self.blocks {
+            if off >= at + size {
+                break;
+            }
+            at = off + b.len() as u64;
+        }
+        (at + size <= DMA_AREA_SIZE).then_some(at)
+    }
+
+    fn read_off(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let Some((&start, b)) = self.blocks.range(..=offset).next_back() else { return false };
+        let at = (offset - start) as usize;
+        if at.checked_add(buf.len()).is_none_or(|end| end > b.len()) {
+            return false;
+        }
+        buf.copy_from_slice(&b[at..at + buf.len()]);
+        true
+    }
+
+    fn write_off(&mut self, offset: u64, buf: &[u8]) -> bool {
+        let Some((&start, b)) = self.blocks.range_mut(..=offset).next_back() else { return false };
+        let at = (offset - start) as usize;
+        if at.checked_add(buf.len()).is_none_or(|end| end > b.len()) {
+            return false;
+        }
+        b[at..at + buf.len()].copy_from_slice(buf);
+        DMA_CHANGES.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+struct NodeDma;
+
+impl Dma for NodeDma {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(off) = addr.checked_sub(DMA_AREA_BASE) else { return false };
+        dma_area().lock().unwrap_or_else(|e| e.into_inner()).read_off(off, buf)
+    }
+
+    fn write(&self, addr: u64, buf: &[u8]) -> bool {
+        let Some(off) = addr.checked_sub(DMA_AREA_BASE) else { return false };
+        dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, buf)
+    }
+}
+
 fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<String>) -> Result<Arc<Mutex<Renderer>>, String> {
     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = &st.renderer {
@@ -386,6 +449,7 @@ fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<Str
             dpi_y: dpi as i32,
         },
     )?;
+    r.set_dma(Box::new(NodeDma));
     if let Some(path) = frame_path.filter(|s| !s.is_empty()) {
         let path = std::path::PathBuf::from(path);
         let mut last: Option<std::time::Instant> = None;
@@ -469,22 +533,23 @@ unsafe extern "C" fn napi_gfxstream_open(env: NapiEnv, info: NapiCallbackInfo) -
     js_u32(env, handle)
 }
 
-/// `gfxstreamWrite(handle: number, data: Uint8Array) -> number` (bytes written, or -1 on error)
+/// `gfxstreamWrite(handle: number, data: Uint8Array) -> number`
+/// Returns bytes written (>= 0), or -5 (EIO) on error.
 unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 2usize;
     let mut argv = [NapiValue(std::ptr::null_mut()); 2];
     if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 2 {
-        return js_i32(env, -1);
+        return js_i32(env, -5);
     }
-    let Some(handle) = arg_u32(env, argv[0]) else { return js_i32(env, -1) };
-    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, -1) };
+    let Some(handle) = arg_u32(env, argv[0]) else { return js_i32(env, -5) };
+    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, -5) };
     let data = buf.to_vec();
     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -1) };
+    let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -5) };
     let r = match pipe {
         GfxPipe::OpenGles { to, from, out, broken } => {
             if broken.is_some() {
-                -1
+                -5
             } else if let Some((answer, err)) = to.as_ref().and_then(|t| t.send(data.clone()).ok()).and_then(|()| from.recv().ok()) {
                 out.extend(answer);
                 if let Some(e) = err {
@@ -493,7 +558,7 @@ unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) 
                 data.len() as i32
             } else {
                 *broken = Some("render thread ended".into());
-                -1
+                -5
             }
         }
         GfxPipe::ProcessPipe { has_data, .. } => {
@@ -514,21 +579,22 @@ unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) 
     js_i32(env, r)
 }
 
-/// `gfxstreamRead(handle: number, out: Uint8Array) -> number` (bytes read, 0 on EAGAIN, -1 on error)
+/// `gfxstreamRead(handle: number, out: Uint8Array) -> number`
+/// Returns bytes read (> 0), 0 on EOF, -11 on EAGAIN, or -5 on EIO.
 unsafe extern "C" fn napi_gfxstream_read(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 2usize;
     let mut argv = [NapiValue(std::ptr::null_mut()); 2];
     if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 2 {
-        return js_i32(env, -1);
+        return js_i32(env, -5);
     }
-    let Some(handle) = arg_u32(env, argv[0]) else { return js_i32(env, -1) };
-    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, -1) };
+    let Some(handle) = arg_u32(env, argv[0]) else { return js_i32(env, -5) };
+    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, -5) };
     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -1) };
+    let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -5) };
     let r = match pipe {
         GfxPipe::OpenGles { out, broken, .. } => {
             if out.is_empty() {
-                if broken.is_some() { -1 } else { 0 }
+                if broken.is_some() { -5 } else { -11 }
             } else {
                 let n = buf.len().min(out.len());
                 for (b, o) in buf.iter_mut().zip(out.drain(..n)) {
@@ -546,9 +612,33 @@ unsafe extern "C" fn napi_gfxstream_read(env: NapiEnv, info: NapiCallbackInfo) -
                 8
             }
         }
-        GfxPipe::Refcount { .. } => -1,
+        GfxPipe::Refcount { .. } => -5,
     };
     js_i32(env, r)
+}
+
+/// `gfxstreamPoll(handle: number) -> number`
+/// Bit 0: readable, bit 1: hung_up, bit 2: recv_waits.
+unsafe extern "C" fn napi_gfxstream_poll(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
+        return js_u32(env, 2);
+    }
+    let Some(handle) = arg_u32(env, argv[0]) else { return js_u32(env, 2) };
+    let st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+    let bits = match st.pipes.get(&handle) {
+        Some(GfxPipe::OpenGles { out, broken, .. }) => {
+            let readable = !out.is_empty();
+            let hup = broken.is_some();
+            let waits = !readable && !hup;
+            (readable as u32) | ((hup as u32) << 1) | ((waits as u32) << 2)
+        }
+        Some(GfxPipe::ProcessPipe { .. }) => 1,
+        Some(GfxPipe::Refcount { .. }) => 0,
+        None => 2,
+    };
+    js_u32(env, bits)
 }
 
 /// `gfxstreamClose(handle: number)`
@@ -579,6 +669,69 @@ unsafe extern "C" fn napi_gfxstream_wait_fence(env: NapiEnv, info: NapiCallbackI
     js_undefined(env)
 }
 
+/// `gfxstreamDmaAlloc(size: number) -> number` (offset in DMA area, or -1)
+unsafe extern "C" fn napi_gfxstream_dma_alloc(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
+        return js_i32(env, -1);
+    }
+    let Some(size) = arg_u32(env, argv[0]).map(|v| v as u64) else { return js_i32(env, -1) };
+    if size == 0 || size > (512 << 20) {
+        return js_i32(env, -1);
+    }
+    let mut a = dma_area().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(off) = a.place(size) else { return js_i32(env, -1) };
+    if off > i32::MAX as u64 {
+        return js_i32(env, -1);
+    }
+    a.blocks.insert(off, vec![0u8; size as usize]);
+    js_i32(env, off as i32)
+}
+
+/// `gfxstreamDmaFree(offset: number)`
+unsafe extern "C" fn napi_gfxstream_dma_free(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 1 {
+        if let Some(off) = arg_u32(env, argv[0]) {
+            dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.remove(&(off as u64));
+        }
+    }
+    js_undefined(env)
+}
+
+/// `gfxstreamDmaRead(offset: number, out: Uint8Array) -> number` (1 if ok, 0 if unmapped)
+unsafe extern "C" fn napi_gfxstream_dma_read(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 2usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 2];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 2 {
+        return js_i32(env, 0);
+    }
+    let Some(off) = arg_u32(env, argv[0]) else { return js_i32(env, 0) };
+    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, 0) };
+    let ok = dma_area().lock().unwrap_or_else(|e| e.into_inner()).read_off(off as u64, buf);
+    js_i32(env, if ok { 1 } else { 0 })
+}
+
+/// `gfxstreamDmaWrite(offset: number, data: Uint8Array) -> number` (1 if ok, 0 if unmapped)
+unsafe extern "C" fn napi_gfxstream_dma_write(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 2usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 2];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 2 {
+        return js_i32(env, 0);
+    }
+    let Some(off) = arg_u32(env, argv[0]) else { return js_i32(env, 0) };
+    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, 0) };
+    let ok = dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off as u64, buf);
+    js_i32(env, if ok { 1 } else { 0 })
+}
+
+/// `gfxstreamDmaChanges() -> number`
+unsafe extern "C" fn napi_gfxstream_dma_changes(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    js_u32(env, DMA_CHANGES.load(Ordering::Relaxed) as u32)
+}
+
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)
 unsafe extern "C" fn napi_gfxstream_pipe_count(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     let n = gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.len() as i32;
@@ -603,8 +756,14 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"gfxstreamOpen", napi_gfxstream_open);
     export_fn(env, exports, c"gfxstreamWrite", napi_gfxstream_write);
     export_fn(env, exports, c"gfxstreamRead", napi_gfxstream_read);
+    export_fn(env, exports, c"gfxstreamPoll", napi_gfxstream_poll);
     export_fn(env, exports, c"gfxstreamClose", napi_gfxstream_close);
     export_fn(env, exports, c"gfxstreamWaitFence", napi_gfxstream_wait_fence);
+    export_fn(env, exports, c"gfxstreamDmaAlloc", napi_gfxstream_dma_alloc);
+    export_fn(env, exports, c"gfxstreamDmaFree", napi_gfxstream_dma_free);
+    export_fn(env, exports, c"gfxstreamDmaRead", napi_gfxstream_dma_read);
+    export_fn(env, exports, c"gfxstreamDmaWrite", napi_gfxstream_dma_write);
+    export_fn(env, exports, c"gfxstreamDmaChanges", napi_gfxstream_dma_changes);
     export_fn(env, exports, c"gfxstreamPipeCount", napi_gfxstream_pipe_count);
     exports
 }

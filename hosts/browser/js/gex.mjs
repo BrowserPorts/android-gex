@@ -1560,7 +1560,7 @@ export class Gex {
    *  constructor is told. Per runtime, not a global: the single-thread
    *  build's processes of both flavours share one realm. */
   #wide = false;
-  #memory; #shim; #guest; #env; #u8; #imports; #net = null; #netShared = false; #gl = null; #d3d = false; #wl = null;
+  #memory; #shim; #guest; #env; #u8; #imports; #net = null; #netShared = false; #gl = null; #d3d = false; #gfxstream = null; #emulatorHost = false; #wl = null;
   // The channel `#turn` posts to itself on, made once and kept.
   #tick = null;
   // Translated modules this Worker has put into its own dispatch tables. Per
@@ -2606,6 +2606,31 @@ export class Gex {
             (this.#gl
               ? this.#gl.submit(this.#memory, ring, this.wlToken(), true, this.#glWaitNote)
               : -1),
+        gfxstream_open: (name, len) =>
+          (this.#gfxstream ? this.#gfxstream.open(this.#memory, name, len) : 0),
+        gfxstream_write: (handle, buf, len) =>
+          (this.#gfxstream ? this.#gfxstream.write(this.#memory, handle, buf, len) : -5),
+        gfxstream_read: (handle, buf, len) =>
+          (this.#gfxstream ? this.#gfxstream.read(this.#memory, handle, buf, len) : -5),
+        gfxstream_poll: (handle) =>
+          (this.#gfxstream ? this.#gfxstream.poll(handle) : 2),
+        gfxstream_close: (handle) => {
+          this.#gfxstream?.close(handle);
+        },
+        gfxstream_wait_fence: (lo, hi) => {
+          this.#gfxstream?.waitFence(lo, hi);
+        },
+        gfxstream_dma_alloc: (size) =>
+          (this.#gfxstream ? this.#gfxstream.dmaAlloc(size) : -1),
+        gfxstream_dma_free: (offset) => {
+          this.#gfxstream?.dmaFree(offset);
+        },
+        gfxstream_dma_read: (offset, buf, len) =>
+          (this.#gfxstream ? this.#gfxstream.dmaRead(this.#memory, offset, buf, len) : 0),
+        gfxstream_dma_write: (offset, buf, len) =>
+          (this.#gfxstream ? this.#gfxstream.dmaWrite(this.#memory, offset, buf, len) : 0),
+        gfxstream_dma_changes: () =>
+          (this.#gfxstream ? this.#gfxstream.dmaChanges() : 0),
         // This pump's scene: `count` surface records at `ptr` in this memory,
         // saying where each surface's pixels are rather than carrying them. The
         // compositor reads those addresses out of this same memory, so a frame
@@ -2695,6 +2720,10 @@ export class Gex {
     // Whatever `useGl` was told before the shim existed.
     this.#shim.exports.gex_set_gl?.(this.#gl ? 1 : 0);
     this.#shim.exports.gex_set_d3d?.(this.#d3d ? 1 : 0);
+    if (this.#emulatorHost || globalThis.process?.env?.GEX_EMULATOR_HOST === '1') {
+      this.#shim.exports.gex_set_emulator_host?.(1);
+    }
+    this.#shim.exports.gex_set_gfxstream?.(this.#gfxstream ? 1 : 0);
     // And `useCgen`, before the process boots: the exe and ntdll are mapped
     // there, and their units are looked up then.
     if (this.#cgenMode) this.#shim.exports.gex_cgen_set_mode?.(this.#cgenMode);
@@ -3357,6 +3386,10 @@ export class Gex {
     if (devices) {
       this.#shim.exports.gex_set_gl?.(this.#gl ? 1 : 0);
       this.#shim.exports.gex_set_d3d?.(this.#d3d ? 1 : 0);
+      if (this.#emulatorHost || globalThis.process?.env?.GEX_EMULATOR_HOST === '1') {
+        this.#shim.exports.gex_set_emulator_host?.(1);
+      }
+      this.#shim.exports.gex_set_gfxstream?.(this.#gfxstream ? 1 : 0);
       this.#shim.exports.gex_set_wl?.(this.#wl ? 1 : 0);
       if (this.#wlOut) this.#shim.exports.gex_set_wl_output?.(...this.#wlOut);
       if (this.#wlOut) this.#shim.exports.gex_set_wl_scale?.(this.#wlScale);
@@ -8750,6 +8783,16 @@ export class Gex {
   useD3d(on) {
     this.#d3d = !!on;
     this.#shim?.exports?.gex_set_d3d?.(on ? 1 : 0);
+  }
+
+  useGfxstream(gfx) {
+    this.#gfxstream = gfx;
+    this.#shim?.exports?.gex_set_gfxstream?.(gfx ? 1 : 0);
+  }
+
+  useEmulatorHost(on) {
+    this.#emulatorHost = !!on;
+    this.#shim?.exports?.gex_set_emulator_host?.(on ? 1 : 0);
   }
 
   /**

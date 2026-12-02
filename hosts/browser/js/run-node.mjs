@@ -52,6 +52,7 @@ import { spareMemories } from './lazy-fetch.mjs';
 import { pageHosts } from './page-host.mjs';
 import { envOptions } from './options.mjs';
 import { makeGlChannel, serveGl } from './gl-bridge.mjs';
+import { makeGfxstreamChannel, serveGfxstream } from './gfxstream-bridge.mjs';
 
 /** GEX_PAGE_HOSTS's `name=DIR_OR_URL,...` as page-host.mjs's `pageHosts`,
  *  a directory against this one. */
@@ -552,6 +553,8 @@ function snapRead(dir) {
 let glAddon = null;
 let glChannel = undefined;
 let glServer = null;
+let gfxstreamChannel = undefined;
+let gfxstreamServer = null;
 if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   const addonPath = process.env.GEX_GL_ADDON
     || resolve(process.env.CARGO_TARGET_DIR || 'target', 'release/gex_node_gl.node');
@@ -564,6 +567,8 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
       return glAddon.glSubmit(new Uint8Array(asMemory.buffer), ring, client);
     },
   }, glChannel);
+  gfxstreamChannel = makeGfxstreamChannel();
+  gfxstreamServer = serveGfxstream(glAddon, gfxstreamChannel);
 } else if (process.env.GEX_GL_CHANNEL === '1') {
   glChannel = makeGlChannel();
 }
@@ -630,6 +635,8 @@ const host = new ProcessHost({
     // GEX_GL_CHANNEL=1: every process gets a GL ring; GEX_GL_ADDON / GEX_GL_NATIVE=1
     // serves it on the host GPU (metalgldrv on macOS, Mesa on Linux).
     glChannel,
+    gfxstreamChannel,
+    emulatorHost: process.env.GEX_EMULATOR_HOST === '1' || undefined,
     // GEX_TEST_BREAK_STACK_GUARD=1: each Worker's shim stack guard broken at
     // its start (a test-only switch).
     testBreakStackGuard: process.env.GEX_TEST_BREAK_STACK_GUARD === '1' || undefined,
@@ -1016,6 +1023,7 @@ try {
 // `process.stdout`/`process.stderr` (async when a pipe), and `process.exit`
 // does not wait for them to drain. Setting the code lets node finish the writes.
 if (glServer) glServer.stop();
+if (gfxstreamServer) gfxstreamServer.stop();
 if (SINGLE && process.env.GEX_SINGLE_STATS) {
   process.stderr.write(`[single] fibers ${FiberWorker.count}, sched ${JSON.stringify(sched.stats)}\n`);
 }

@@ -246,6 +246,7 @@ const runs = (carry?.runs ?? 0) + 1;
 /// fork child's start on the demo page.
 const bridgeImports = {
   gl: () => import('./gl-bridge.mjs'),
+  gfxstream: () => import('./gfxstream-bridge.mjs'),
   wl: () => import('./wl-bridge.mjs'),
   net: () => import('./net-bridge.mjs'),
 };
@@ -1027,6 +1028,11 @@ async function handle(msg) {
   }
   // The GL device runs D3D too: /dev/gex-d3d beside /dev/gex-gl.
   if (msg.glChannel?.d3d) gex.useD3d(true);
+  if (msg.emulatorHost) gex.useEmulatorHost(true);
+  if (msg.gfxstreamChannel) {
+    const { GfxstreamProxy } = await bridge('gfxstream');
+    gex.useGfxstream(new GfxstreamProxy(msg.gfxstreamChannel));
+  }
   // The Wayland compositor: this process's window into the scene arena the
   // compositor worker draws from. `useWl` sets the flag `gex_set_wl` reads at
   // load, so it must run before `load` -- which binds `wayland-0` only when it
