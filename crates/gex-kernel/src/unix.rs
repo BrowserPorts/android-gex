@@ -2065,13 +2065,24 @@ impl MemFd {
             return Ok(());
         }
         file.truncate(data.len() as u64)?;
+        // Only what is not zero: the truncated file reads zeros already,
+        // and writing them would give it every page of a cache that is
+        // mostly empty.
+        const PIECE: usize = 64 << 10;
         let mut at = 0;
         while at < data.len() {
-            let n = file.write_at(at as u64, &data[at..])? as usize;
-            if n == 0 {
-                return Err(Errno::EIO);
+            let end = (at + PIECE).min(data.len());
+            if data[at..end].iter().any(|&b| b != 0) {
+                let mut w = at;
+                while w < end {
+                    let n = file.write_at(w as u64, &data[w..end])? as usize;
+                    if n == 0 {
+                        return Err(Errno::EIO);
+                    }
+                    w += n;
+                }
             }
-            at += n;
+            at = end;
         }
         let _ = self.backing.set(file);
         *data = Vec::new();
@@ -2150,8 +2161,23 @@ fn mem_len(len: u64) -> Result<usize, Errno> {
 /// `data` grown to `len` zero-filled, or ENOSPC when the kernel's memory
 /// cannot hold it.
 fn grow_to(data: &mut Vec<u8>, len: usize) -> Result<(), Errno> {
-    data.try_reserve(len.saturating_sub(data.len())).map_err(|_| Errno::ENOSPC)?;
-    data.resize(len, 0);
+    if len <= data.capacity() {
+        data.resize(len, 0);
+        return Ok(());
+    }
+    // A new buffer of zeros the host gives as they are written, the bytes
+    // there were copied in: `resize` writes every new byte, and ART sizes
+    // each process's JIT code cache memfd at its whole 64 MiB with
+    // `ftruncate` (a booted system held 3 GB of such zeros).
+    // (Reserved first so a length the host cannot give is ENOSPC, not an
+    // abort: `vec!` has no fallible form, and this crate has no `unsafe`
+    // for `alloc_zeroed`. Nothing reserved is written, so it costs nothing.)
+    let mut grown: Vec<u8> = Vec::new();
+    grown.try_reserve_exact(len).map_err(|_| Errno::ENOSPC)?;
+    drop(grown);
+    let mut grown = vec![0u8; len];
+    grown[..data.len()].copy_from_slice(data);
+    *data = grown;
     Ok(())
 }
 
