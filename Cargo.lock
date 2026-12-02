@@ -862,6 +862,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gex-node-gl"
+version = "0.0.1"
+dependencies = [
+ "gex-gfxstream",
+ "gex-gl",
+]
+
+[[package]]
 name = "gex-split"
 version = "0.0.1"
 dependencies = [
