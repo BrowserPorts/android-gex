@@ -719,6 +719,7 @@ export class ProcessHost {
   #recycleTimer = null;
   /** TEST_FORK_RECORDS: each fork child's record, weakly, by pid. */
   #forkRecords = new Map();
+  #forkReady = new Map();
   /** TEST_FORK_RECORDS: said a moment after the child's Worker has its
    *  record. A scope of its own, so the timer holds nothing of the caller's. */
   #checkForkRecord(pid) {
@@ -2101,13 +2102,28 @@ export class ProcessHost {
         // outlives this call by the child's whole life, so it holds the pid
         // alone, and the message is let go (see `#spawn`).
         const child = m.child.pid;
+        const syncFork = !m.child.exec;
+        if (syncFork) this.#forkReady.set(child, w);
         this.#spawn(child, { kind: 'adopt', child: m.child }).catch((e) => {
+          if (syncFork) {
+            const p = this.#forkReady.get(child);
+            this.#forkReady.delete(child);
+            try { p?.postMessage({ kind: 'fork-ready', pid: child }); } catch {}
+          }
           this.#onOutput(2, `gex: process ${child} failed: ${e.message}\n`, pid);
           // As an event too: this is caught, so no `error` fires and a harness
           // may miss the line above. See task 146.
           crashed(`pid ${child}: ${e.message}`);
         });
         m = null;
+        break;
+      }
+      case 'fork-ready': {
+        const parent = this.#forkReady.get(m.pid);
+        if (parent) {
+          this.#forkReady.delete(m.pid);
+          try { parent.postMessage({ kind: 'fork-ready', pid: m.pid }); } catch {}
+        }
         break;
       }
       case 'execAway': {

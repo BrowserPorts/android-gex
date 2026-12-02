@@ -484,7 +484,12 @@ extern "C" {
     fn k_reap(pid: i32);
     /// pid in the high 32 bits, wait status in the low 32; zero for none.
     fn k_wait(ppid: i32, want: i32, nowait: i32) -> i64;
+    fn k_wait_ex(ppid: i32, want: i32, flags: i32) -> i64;
     fn k_wait_ready(ppid: i32, want: i32) -> i32;
+    fn k_wait_ready_ex(ppid: i32, want: i32, flags: i32) -> i32;
+    fn k_proc_stop(pid: i32, signal: u32) -> i32;
+    fn k_proc_is_stopped(pid: i32) -> i32;
+    fn k_proc_any_stopped() -> i32;
     fn k_has_children(ppid: i32) -> i32;
     fn k_kill(caller: i32, target: i32, signo: u32) -> i32;
     fn k_kill_group(caller: i32, pgid: i32, signo: u32) -> i32;
@@ -1259,8 +1264,23 @@ extern "C" fn r_reap(pid: i32) {
 extern "C" fn r_wait(ppid: i32, want: i32, nowait: i32) -> i64 {
     unsafe { k_wait(ppid, want, nowait) }
 }
+extern "C" fn r_wait_ex(ppid: i32, want: i32, flags: i32) -> i64 {
+    unsafe { k_wait_ex(ppid, want, flags) }
+}
 extern "C" fn r_wait_ready(ppid: i32, want: i32) -> i32 {
     unsafe { k_wait_ready(ppid, want) }
+}
+extern "C" fn r_wait_ready_ex(ppid: i32, want: i32, flags: i32) -> i32 {
+    unsafe { k_wait_ready_ex(ppid, want, flags) }
+}
+extern "C" fn r_proc_stop(pid: i32, signal: u32) -> i32 {
+    unsafe { k_proc_stop(pid, signal) }
+}
+extern "C" fn r_proc_is_stopped(pid: i32) -> i32 {
+    unsafe { k_proc_is_stopped(pid) }
+}
+extern "C" fn r_proc_any_stopped() -> i32 {
+    unsafe { k_proc_any_stopped() }
 }
 extern "C" fn r_has_children(ppid: i32) -> i32 {
     unsafe { k_has_children(ppid) }
@@ -1404,6 +1424,7 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
     // Every waitable object's queue lives in the global kernel, where a
     // waiter in another process can be on it. Before anything that makes one.
     gex_kernel::proc::set_cpu_clock(usage::cpu_ns);
+    gex_kernel::signal::enable_job_control();
     gex_kernel::wait::set_hooks(gex_kernel::wait::Hooks {
         new: || unsafe { k_wq_new() },
         free: |id| unsafe { k_wq_free(id) },
@@ -1423,7 +1444,12 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
             exit: r_exit,
             reap: r_reap,
             wait: r_wait,
+            wait_ex: r_wait_ex,
             wait_ready: r_wait_ready,
+            wait_ready_ex: r_wait_ready_ex,
+            stop: r_proc_stop,
+            is_stopped: r_proc_is_stopped,
+            any_stopped: r_proc_any_stopped,
             has_children: r_has_children,
             kill: r_kill,
             kill_group: r_kill_group,
@@ -2836,21 +2862,44 @@ pub(crate) fn cgroup_set_quiescent(on: bool) {
     }
 }
 
-pub(crate) fn check_cgroup_freeze() {
-    if !cgroup_any_freezing() {
-        return;
+pub(crate) fn check_cgroup_freeze() -> bool {
+    let stop_asked = gex_kernel::signal::stops_asked();
+    let any_stop = unsafe { k_present() != 0 && k_proc_any_stopped() != 0 };
+    let any_freeze = cgroup_any_freezing();
+    if !stop_asked && !any_stop && !any_freeze {
+        return false;
     }
     let pid = my_pid();
-    if pid <= 0 || unsafe { k_cgroup_freezing(pid) } == 0 {
-        return;
+    if pid <= 0 {
+        return false;
+    }
+    if stop_asked {
+        if let Some(home) = sigs::home() {
+            if let Some(sig) = home.sig.take_stop() {
+                unsafe { k_proc_stop(pid, sig) };
+            }
+        }
+    }
+    let is_held = || unsafe { k_cgroup_freezing(pid) != 0 || k_proc_is_stopped(pid) != 0 };
+    if !is_held() {
+        return false;
     }
     unsafe { k_cgroup_set_quiescent(pid, 1) };
     let fq = unsafe { k_cgroup_freeze_queue() };
     let pq = unsafe { k_proc_queue(pid) };
-    while unsafe { k_cgroup_freezing(pid) } != 0 && unsafe { k_has_signals(pid) } == 0 && !exited() {
+    while is_held() && !exited() {
+        if unsafe { k_has_signals(pid) } != 0 {
+            if let Some(home) = sigs::home() {
+                home.collect_signals();
+                if home.sig.kill_pending() {
+                    break;
+                }
+            }
+        }
         waitq::park_frozen(fq, pq);
     }
     unsafe { k_cgroup_set_quiescent(pid, 0) };
+    true
 }
 
 fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
@@ -10733,6 +10782,29 @@ fn syscall_entry(ctx: i32, pc: i64) {
     } else {
         stop
     };
+    let stop = if stop == 0
+        && (gex_kernel::signal::stops_asked()
+            || unsafe { k_present() != 0 && k_proc_any_stopped() != 0 })
+        && check_cgroup_freeze()
+    {
+        let mut gm = guest();
+        let ctx_addr = my_ctx();
+        let ret_pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
+        let _ = gm.write_u64(ctx_addr + ctx::PC as u64, ret_pc);
+        match sigs::finish(&mut gm, ctx_addr, None, false) {
+            gex_kernel::signal::Delivery::None => 0,
+            gex_kernel::signal::Delivery::Resume(target) => {
+                set_resume(target);
+                set_resume_ctx(ctx_addr);
+                1
+            }
+            gex_kernel::signal::Delivery::Terminate { signal, .. } => {
+                exit_here(-(signal as i32), Some(ret_pc))
+            }
+        }
+    } else {
+        stop
+    };
     // The answer, into the slot the entry took: the ring is written before the
     // call (a call that never returns is the one worth seeing); this fills in
     // the answer for the ones that do.
@@ -15485,6 +15557,9 @@ fn wait_ready(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
                 procs,
                 ppid,
                 want,
+                stops,
+                continues,
+                exits,
                 ..
             }) => {
                 // The child is another Worker, so its status is not in this
@@ -15492,7 +15567,7 @@ fn wait_ready(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
                 // that holds it is asked instead. Asking must not reap --
                 // this runs on every turn of the run queue.
                 if procs.is_shared() {
-                    return procs.wait_ready(*ppid, *want);
+                    return procs.wait_ready_ex(*ppid, *want, *stops, *continues, *exits);
                 }
                 let mut any = false;
                 for c in children.iter().filter(|c| *want <= 0 || c.pid == *want) {
@@ -17001,14 +17076,16 @@ fn finish_parked(
             wstatus,
             nohang,
             waitid,
-            ..
+            stops,
+            continues,
+            exits,
         } => {
             let nowait = waitid.is_some_and(|w| w.nowait);
             // A shared table already holds the status in the form `wait4`
             // reports it, because the child's own Worker published it there
             // as it exited. Nothing here has to reconstruct it.
             if procs.is_shared() {
-                if let Some((pid, word)) = procs.collect(*ppid, *want, nowait) {
+                if let Some((pid, word)) = procs.collect_ex(*ppid, *want, nowait, *stops, *continues, *exits) {
                     if let Some(w) = waitid {
                         return w.report(gm, pid, word as u32);
                     }

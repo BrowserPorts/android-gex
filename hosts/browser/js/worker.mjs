@@ -220,6 +220,7 @@ if (!(SP_CODE && single.on)) setNoteSink((note) => port.post({ kind: 'note', not
 // This Worker's runtime, once its start message builds it. Module-scope so a
 // `sharedModule` message (relayed sibling-Worker compiles) can reach it.
 let workerGex = null;
+const forkReadyWaiters = new Map();
 /// The host's USD clock, in the one Worker the host keeps for it.
 let usdClock = null;
 /// The unit cache's small files the page's Workers read before this one
@@ -515,6 +516,14 @@ async function handle(msg) {
     workerGex?.setDoor(msg.door);
     return;
   }
+  if (msg?.kind === 'fork-ready') {
+    const r = forkReadyWaiters.get(msg.pid);
+    if (r) {
+      forkReadyWaiters.delete(msg.pid);
+      r();
+    }
+    return;
+  }
   if (msg?.kind !== 'run' && msg?.kind !== 'adopt' && msg?.kind !== 'thread') return;
   if (msg.kind === 'adopt') await forkBulkIn(msg.child);
   if (msg.kind === 'thread') await forkBulkIn(msg);
@@ -662,6 +671,9 @@ async function handle(msg) {
     }
     // The guest forked. Handed up: only the host makes Workers.
     async spawnProcess(child) {
+      const waitReady = !child.exec
+        ? new Promise((r) => { forkReadyWaiters.set(child.pid, r); })
+        : null;
       if (forkDirect()) {
         const ch = new MessageChannel();
         const bulk = {};
@@ -670,9 +682,10 @@ async function handle(msg) {
         for (const k of FORK_BULK) delete head[k];
         ch.port1.postMessage(bulk, forkTransfer(bulk));
         port.post({ kind: 'fork', child: head }, [ch.port2]);
-        return;
+      } else {
+        port.post({ kind: 'fork', child }, forkTransfer(child));
       }
-      port.post({ kind: 'fork', child }, forkTransfer(child));
+      if (waitReady) await waitReady;
     }
     // A thread carries the memory itself, not a copy: a shared
     // `WebAssembly.Memory` crosses `postMessage` as itself, so the other Worker
@@ -1272,6 +1285,9 @@ async function handle(msg) {
         closure: msg.closure ?? (await closureModules(msg.closureCount ?? 0)),
         wantLibrary,
       });
+      if (!msg.child?.exec && msg.child?.pid) {
+        port.post({ kind: 'fork-ready', pid: msg.child.pid });
+      }
       // On the forking thread's registers, which the child's kernel keeps
       // where the parent had them (`gex_adopt_child`): `run`'s default is the
       // first thread's. A fork from any other thread entered with the first

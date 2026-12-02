@@ -318,6 +318,21 @@ impl ProcSig {
         self.shared.load(Ordering::Acquire)
     }
 
+    /// Take a pending stop signal recorded by default-action stop delivery.
+    pub fn take_stop(&self) -> Option<u32> {
+        let s = self.stop.swap(0, Ordering::AcqRel);
+        if s == 0 {
+            return None;
+        }
+        STOPS_ASKED.fetch_sub(1, Ordering::AcqRel);
+        (self.shared.load(Ordering::Acquire) & bit(sig::SIGCONT) == 0).then_some(s)
+    }
+
+    /// Whether `SIGKILL` is pending for the process.
+    pub fn kill_pending(&self) -> bool {
+        self.shared.load(Ordering::Acquire) & bit(sig::SIGKILL) != 0
+    }
+
     pub fn action(&self, signal: u32) -> SigAction {
         self.actions.read()[(signal as usize).min(sig::MAX as usize)]
     }

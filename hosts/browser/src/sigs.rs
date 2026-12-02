@@ -161,6 +161,10 @@ impl Home {
         self.pid
     }
 
+    pub(crate) fn collect_signals(&self) {
+        self.sig.collect(&self.procs, self.pid, self.creds.ruid());
+    }
+
     pub(crate) fn thread_fs_files(&self, ctx_addr: u64) -> Option<Arc<gex_kernel::file::FdTable>> {
         self.thread_fs.files_of(ctx_addr)
     }
@@ -521,7 +525,7 @@ pub(crate) fn ready() -> bool {
 pub(crate) fn deliver(gm: &mut GuestMem<'_>, ctx_addr: u64) -> Delivery {
     let Some(home) = home() else { return Delivery::None };
     let Some(view) = view(home) else { return Delivery::None };
-    dispatch(&view, gm, ctx_addr)
+    dispatch(home, &view, gm, ctx_addr)
 }
 
 /// A synchronous fault against this Worker's thread (the kernel's
@@ -604,11 +608,21 @@ pub(crate) fn namespace(home: &Home) -> Rc<Arc<gex_kernel::vfs::Namespace>> {
     ns
 }
 
-fn dispatch(view: &Signals, gm: &mut GuestMem<'_>, ctx_addr: u64) -> Delivery {
+fn dispatch(home: &Home, view: &Signals, gm: &mut GuestMem<'_>, ctx_addr: u64) -> Delivery {
     // The ABI the frame is in: an i386 process's, or the native one's
     // (`clock_constants` publishes it at load and exec).
     let compat = crate::CLOCK_ABI.load(Ordering::Acquire) == 1;
-    signal::dispatch(view, gm, ctx_addr, compat).unwrap_or(Delivery::None)
+    loop {
+        let d = signal::dispatch(view, gm, ctx_addr, compat).unwrap_or(Delivery::None);
+        if matches!(d, Delivery::None) && signal::stops_asked() {
+            crate::check_cgroup_freeze();
+            gather(home);
+            if view.has_pending() {
+                continue;
+            }
+        }
+        return d;
+    }
 }
 
 /// The signal half of finishing this Worker's thread's parked call, whose
@@ -631,7 +645,7 @@ pub(crate) fn finish(gm: &mut GuestMem<'_>, ctx_addr: u64, suspended: Option<u64
     if suspended.is_some() {
         view.set_suspend_restore(suspended);
     }
-    let delivery = if view.has_pending() { dispatch(&view, gm, ctx_addr) } else { Delivery::None };
+    let delivery = if view.has_pending() { dispatch(home, &view, gm, ctx_addr) } else { Delivery::None };
     // Nothing was delivered, so no frame took the mask: put it back here.
     if let Some(mask) = view.take_suspend_restore() {
         view.set_blocked(mask);

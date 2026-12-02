@@ -2103,6 +2103,93 @@ pub extern "C" fn k_wait_ready(ppid: i32, want: i32) -> i32 {
     procs().wait_ready(ppid, want) as i32
 }
 
+/// Extended `k_wait` supporting `WUNTRACED`/`WSTOPPED`, `WCONTINUED`, and
+/// `WEXITED` in `flags`: bit 0 = `nowait`, bit 1 = `stops`, bit 2 =
+/// `continues`, bit 3 = `exits`.
+#[no_mangle]
+pub extern "C" fn k_wait_ex(ppid: i32, want: i32, flags: i32) -> i64 {
+    let nowait = flags & 1 != 0;
+    let stops = flags & 2 != 0;
+    let continues = flags & 4 != 0;
+    let exits = flags & 8 != 0;
+    for c in procs().children(ppid) {
+        if want > 0 && c.pid != want {
+            continue;
+        }
+        if exits {
+            let mut st = c.status.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = if nowait { *st } else { st.take() } {
+                if !nowait {
+                    c.reaped.store(true, std::sync::atomic::Ordering::Release);
+                    procs().reap(c.pid);
+                }
+                let word = if code < 0 {
+                    (-code) as u32 & 0x7f
+                } else {
+                    ((code as u32) & 0xff) << 8
+                };
+                return ((c.pid as i64) << 32) | word as i64;
+            }
+        }
+        if stops || continues {
+            let mut j = c.job.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(word) = j.report {
+                let want_it = (word == gex_kernel::proc::JobState::CONTINUED && continues)
+                    || (word & 0xff == 0x7f && stops);
+                if want_it {
+                    if !nowait {
+                        j.report = None;
+                    }
+                    return ((c.pid as i64) << 32) | word as i64;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn k_wait_ready_ex(ppid: i32, want: i32, flags: i32) -> i32 {
+    let stops = flags & 2 != 0;
+    let continues = flags & 4 != 0;
+    let exits = flags & 8 != 0;
+    let mut any = false;
+    for c in procs().children(ppid) {
+        if want > 0 && c.pid != want {
+            continue;
+        }
+        any = true;
+        if exits && c.status.lock().map(|st| st.is_some()).unwrap_or(true) {
+            return 1;
+        }
+        if stops || continues {
+            if let Some(word) = c.job.lock().unwrap_or_else(|e| e.into_inner()).report {
+                if (word == gex_kernel::proc::JobState::CONTINUED && continues)
+                    || (word & 0xff == 0x7f && stops)
+                {
+                    return 1;
+                }
+            }
+        }
+    }
+    (!any) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_proc_stop(pid: i32, signal: u32) -> i32 {
+    procs().stop(pid, signal) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_proc_is_stopped(pid: i32) -> i32 {
+    procs().is_stopped(pid) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_proc_any_stopped() -> i32 {
+    gex_kernel::proc::any_stopped() as i32
+}
+
 /// Whether `ppid` has any live children, which is what tells `wait4` the
 /// difference between "nothing ready yet" and `ECHILD`.
 #[no_mangle]

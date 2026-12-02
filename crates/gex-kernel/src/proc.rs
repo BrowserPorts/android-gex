@@ -79,6 +79,7 @@ pub struct Remote {
     /// last. `nowait` non-zero (`waitid`'s `WNOWAIT`) reports the child and
     /// leaves it to be collected.
     pub wait: extern "C" fn(ppid: i32, want: i32, nowait: i32) -> i64,
+    pub wait_ex: extern "C" fn(ppid: i32, want: i32, flags: i32) -> i64,
     pub has_children: extern "C" fn(ppid: i32) -> i32,
     pub kill: extern "C" fn(caller: i32, target: i32, signo: u32) -> i32,
     /// Signal every process in a group, naming it *positively*.
@@ -108,6 +109,10 @@ pub struct Remote {
     pub setpgid: extern "C" fn(caller: i32, target: i32, pgid: i32) -> i32,
     /// Would a `wait4` answer now? See [`ProcTable::wait_ready`].
     pub wait_ready: extern "C" fn(ppid: i32, want: i32) -> i32,
+    pub wait_ready_ex: extern "C" fn(ppid: i32, want: i32, flags: i32) -> i32,
+    pub stop: extern "C" fn(pid: i32, signal: u32) -> i32,
+    pub is_stopped: extern "C" fn(pid: i32) -> i32,
+    pub any_stopped: extern "C" fn() -> i32,
     pub request_halt: extern "C" fn(code: i32),
     pub halt_code: extern "C" fn() -> i32,
     /// The process's wait queue. See [`ProcTable::queue`].
@@ -2185,8 +2190,8 @@ impl ProcTable {
     /// keeps no stops. The host then holds its threads while
     /// [`Self::is_stopped`].
     pub fn stop(&self, pid: i32, signal: u32) -> bool {
-        if self.remote.is_some() {
-            return false;
+        if let Some(r) = self.remote {
+            return (r.stop)(pid, signal) != 0;
         }
         let virtual_init = self.virtual_init.load(Ordering::Acquire);
         let mut t = self.lock();
@@ -2217,7 +2222,10 @@ impl ProcTable {
 
     /// Whether `pid` is stopped ([`Self::stop`]) and not yet continued.
     pub fn is_stopped(&self, pid: i32) -> bool {
-        if !any_stopped() || self.remote.is_some() {
+        if let Some(r) = self.remote {
+            return (r.any_stopped)() != 0 && (r.is_stopped)(pid) != 0;
+        }
+        if !any_stopped() {
             return false;
         }
         let job = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| Arc::clone(&p.child.job));
@@ -2544,6 +2552,40 @@ impl ProcTable {
         let packed = (r.wait)(ppid, want, nowait as i32);
         let pid = (packed >> 32) as i32;
         (pid > 0).then(|| (pid, packed as u32 as i32))
+    }
+
+    pub fn collect_ex(
+        &self,
+        ppid: i32,
+        want: i32,
+        nowait: bool,
+        stops: bool,
+        continues: bool,
+        exits: bool,
+    ) -> Option<(i32, i32)> {
+        let r = self.remote?;
+        let flags = (nowait as i32)
+            | ((stops as i32) << 1)
+            | ((continues as i32) << 2)
+            | ((exits as i32) << 3);
+        let packed = (r.wait_ex)(ppid, want, flags);
+        let pid = (packed >> 32) as i32;
+        (pid > 0).then(|| (pid, packed as u32 as i32))
+    }
+
+    pub fn wait_ready_ex(
+        &self,
+        ppid: i32,
+        want: i32,
+        stops: bool,
+        continues: bool,
+        exits: bool,
+    ) -> bool {
+        if let Some(r) = self.remote {
+            let flags = ((stops as i32) << 1) | ((continues as i32) << 2) | ((exits as i32) << 3);
+            return (r.wait_ready_ex)(ppid, want, flags) != 0;
+        }
+        self.wait_ready(ppid, want)
     }
 }
 
