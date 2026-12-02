@@ -639,6 +639,10 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
         (f.glGetError)();
         if blits {
             let draw = int(f, gl::GL_DRAW_FRAMEBUFFER_BINDING);
+            let scissor = (f.glIsEnabled)(gl::GL_SCISSOR_TEST) != 0;
+            if scissor {
+                (f.glDisable)(gl::GL_SCISSOR_TEST);
+            }
             let mut fbo = 0;
             (f.glGenFramebuffers)(1, &mut fbo);
             (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, fbo);
@@ -646,10 +650,17 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
             if samples > 0 {
                 // Resolved into a texture of its own as it is, then turned:
                 // a multisampled blit cannot also mirror.
+                let unpack_buf = int(f, gl::GL_PIXEL_UNPACK_BUFFER_BINDING);
+                if unpack_buf != 0 {
+                    (f.glBindBuffer)(gl::GL_PIXEL_UNPACK_BUFFER, 0);
+                }
                 let mut resolved = 0;
                 (f.glGenTextures)(1, &mut resolved);
                 (f.glBindTexture)(gl::GL_TEXTURE_2D, resolved);
                 (f.glTexImage2D)(gl::GL_TEXTURE_2D, 0, gl::GL_RGBA8 as i32, w, h, 0, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, std::ptr::null());
+                if unpack_buf != 0 {
+                    (f.glBindBuffer)(gl::GL_PIXEL_UNPACK_BUFFER, unpack_buf as u32);
+                }
                 let mut rfbo = 0;
                 (f.glGenFramebuffers)(1, &mut rfbo);
                 (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, rfbo);
@@ -664,6 +675,9 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
                 (f.glBindTexture)(gl::GL_TEXTURE_2D, tmp);
             } else {
                 (f.glBlitFramebuffer)(0, 0, w, h, 0, h, w, 0, gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+            }
+            if scissor {
+                (f.glEnable)(gl::GL_SCISSOR_TEST);
             }
             (f.glBindFramebuffer)(gl::GL_DRAW_FRAMEBUFFER, draw as u32);
             (f.glDeleteFramebuffers)(1, &fbo);

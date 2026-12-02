@@ -30,6 +30,9 @@ pub const GL_SAMPLE_BUFFERS: u32 = 0x80A8;
 pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 pub const GL_NEAREST: u32 = 0x2600;
 pub const GL_VIEWPORT: u32 = 0x0BA2;
+pub const GL_SCISSOR_TEST: u32 = 0x0C11;
+pub const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
+pub const GL_PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
 pub const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
 pub const GL_BLEND: u32 = 0x0BE2;
 pub const GL_ONE: u32 = 1;
@@ -134,6 +137,7 @@ pub struct Fns {
     pub glClear: unsafe extern "C" fn(u32),
     pub glEnable: unsafe extern "C" fn(u32),
     pub glDisable: unsafe extern "C" fn(u32),
+    pub glIsEnabled: unsafe extern "C" fn(u32) -> u8,
     pub glBlendFunc: unsafe extern "C" fn(u32, u32),
     pub glActiveTexture: unsafe extern "C" fn(u32),
 }
@@ -200,6 +204,7 @@ pub fn fns() -> Result<&'static Fns, String> {
             glClear,
             glEnable,
             glDisable,
+            glIsEnabled,
             glBlendFunc,
             glActiveTexture,
         ))
