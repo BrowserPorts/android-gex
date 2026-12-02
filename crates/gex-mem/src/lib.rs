@@ -146,20 +146,7 @@ impl GuestMemory {
     /// The host's page size where [`Self::alias`] can make two ranges of
     /// this memory one, else `None`.
     pub fn alias_page() -> Option<u64> {
-        #[cfg(target_os = "macos")]
-        {
-            extern "C" {
-                fn sysconf(name: i32) -> i64;
-            }
-            const SC_PAGESIZE: i32 = 29;
-            // SAFETY: a read of a constant of the system's.
-            let page = unsafe { sysconf(SC_PAGESIZE) };
-            (page > 0 && (page as u64).is_power_of_two()).then_some(page as u64)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
+        Self::discard_page()
     }
 
     /// Make `[dst, dst + len)` the same memory as `[src, src + len)`: the
@@ -218,7 +205,68 @@ impl GuestMemory {
             }
             true
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Linux maps one memory twice only where it is shared: `src`
+            // becomes shared anonymous memory with the bytes it held (unless
+            // an earlier alias made it so), and `mremap` with an old size of
+            // 0 maps the same pages again at `dst`.
+            use std::ffi::c_void;
+            extern "C" {
+                fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+                fn mremap(old: *mut c_void, old_len: usize, new_len: usize, flags: i32, new: *mut c_void) -> *mut c_void;
+            }
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_SHARED: i32 = 1;
+            const MAP_FIXED: i32 = 0x10;
+            const MAP_ANON: i32 = 0x20;
+            const MREMAP_MAYMOVE: i32 = 1;
+            const MREMAP_FIXED: i32 = 2;
+            let base = self.inner.data().as_ptr() as usize;
+            let (from, to, n) = (base + src as usize, base + dst as usize, len as usize);
+            let mut shared = SHARED_ANON.lock().unwrap_or_else(|e| e.into_inner());
+            match shared_anon_at(&shared, from, n) {
+                Some(true) => {}
+                // Partly shared already: not a range made one piece here.
+                None => return false,
+                Some(false) => {
+                    let keep = self.bytes()[src as usize..(src + len) as usize].to_vec();
+                    // SAFETY: `[from, from + n)` is inside this memory's own
+                    // mapping (checked above); fresh shared pages replace it,
+                    // read and write as before, and its bytes are put back
+                    // below. A write by another thread meanwhile may be lost,
+                    // as for `unalias`.
+                    let r = unsafe { mmap(from as *mut c_void, n, PROT_RW, MAP_SHARED | MAP_FIXED | MAP_ANON, -1, 0) };
+                    if r as usize != from {
+                        eprintln!("gex: making {len:#x} bytes at {src:#x} shared failed");
+                        return false;
+                    }
+                    forget_file_backed(from, n);
+                    let bytes = self.bytes();
+                    for (i, chunk) in keep.chunks(page as usize).enumerate() {
+                        if chunk.iter().any(|&b| b != 0) {
+                            let at = src as usize + i * page as usize;
+                            bytes[at..at + chunk.len()].copy_from_slice(chunk);
+                        }
+                    }
+                    shared.insert(from, from + n);
+                }
+            }
+            // SAFETY: `from` is the start of shared pages at least `n` long
+            // (just made, or found in the record); the new mapping of them
+            // replaces `[to, to + n)`, inside this memory and apart from
+            // `from` (checked above).
+            let r = unsafe { mremap(from as *mut c_void, 0, n, MREMAP_MAYMOVE | MREMAP_FIXED, to as *mut c_void) };
+            if r as usize != to {
+                eprintln!("gex: mapping {len:#x} bytes of {src:#x} again at {dst:#x} failed");
+                return false;
+            }
+            forget_file_backed(to, n);
+            forget_shared_anon_locked(&mut shared, to, n);
+            shared.insert(to, to + n);
+            true
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -396,6 +444,7 @@ impl GuestMemory {
                 return false;
             }
             forget_file_backed(at as usize, len as usize);
+            forget_shared_anon(at as usize, len as usize);
             true
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -505,7 +554,7 @@ impl GuestMemory {
         if len == 0 || !start.is_multiple_of(page) || !len.is_multiple_of(page) || start.checked_add(len).is_none_or(|e| e > self.len() as u64) {
             return false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::ffi::c_void;
             extern "C" {
@@ -514,7 +563,10 @@ impl GuestMemory {
             const PROT_RW: i32 = 1 | 2;
             const MAP_PRIVATE: i32 = 2;
             const MAP_FIXED: i32 = 0x10;
+            #[cfg(target_os = "macos")]
             const MAP_ANON: i32 = 0x1000;
+            #[cfg(target_os = "linux")]
+            const MAP_ANON: i32 = 0x20;
             let (s, e) = (start as usize, (start + len) as usize);
             let keep = self.bytes()[s..e].to_vec();
             let at = self.bytes()[s..].as_mut_ptr() as *mut c_void;
@@ -528,6 +580,7 @@ impl GuestMemory {
                 return false;
             }
             forget_file_backed(at as usize, len as usize);
+            forget_shared_anon(at as usize, len as usize);
             let bytes = self.bytes();
             for (i, chunk) in keep.chunks(page as usize).enumerate() {
                 // A page of zeros stays untouched, and costs nothing.
@@ -538,7 +591,7 @@ impl GuestMemory {
             }
             true
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -554,6 +607,33 @@ pub mod hostthread;
 /// bytes, not zero, so a copy that skips untouched pages
 /// ([`host_pages_touched`]) must not skip it.
 static FILE_BACKED: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Host address ranges [`GuestMemory::alias`] made shared anonymous memory
+/// on Linux, start to end, each one mapping of one shared object (never
+/// merged: `mremap` maps pages again only from within one).
+static SHARED_ANON: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether `[addr, addr + len)` lies inside one recorded shared range
+/// (`Some(true)`), touches none (`Some(false)`), or only some (`None`).
+#[cfg(target_os = "linux")]
+fn shared_anon_at(m: &std::collections::BTreeMap<usize, usize>, addr: usize, len: usize) -> Option<bool> {
+    let hi = addr.saturating_add(len);
+    let hits: Vec<(usize, usize)> = m.range(..hi).rev().take_while(|(_, &e)| e > addr).map(|(&s, &e)| (s, e)).collect();
+    match hits.as_slice() {
+        [] => Some(false),
+        [(s, e)] if *s <= addr && *e >= hi => Some(true),
+        _ => None,
+    }
+}
+
+fn forget_shared_anon_locked(m: &mut std::collections::BTreeMap<usize, usize>, addr: usize, len: usize) {
+    forget_file_backed_locked(m, addr, len);
+}
+
+fn forget_shared_anon(addr: usize, len: usize) {
+    let mut m = SHARED_ANON.lock().unwrap_or_else(|e| e.into_inner());
+    forget_shared_anon_locked(&mut m, addr, len);
+}
 
 fn note_file_backed_locked(m: &mut std::collections::BTreeMap<usize, usize>, addr: usize, len: usize) {
     if len == 0 {
@@ -604,7 +684,8 @@ pub fn file_backed(addr: usize, len: usize) -> bool {
 }
 
 /// A copy-on-write copy of `[from, from + len)` made at `to`: the parts of
-/// the source that were a file's are noted at the copy too.
+/// the source that were a file's are noted at the copy too (macOS's fork).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn inherit_file_backed(from: usize, to: usize, len: usize) {
     let mut m = FILE_BACKED.lock().unwrap_or_else(|e| e.into_inner());
     let parts: Vec<(usize, usize)> = m.range(..from.saturating_add(len)).rev().take_while(|(_, &e)| e > from).map(|(&s, &e)| (s.max(from), e.min(from.saturating_add(len)))).collect();
