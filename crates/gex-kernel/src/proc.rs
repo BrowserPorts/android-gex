@@ -2489,6 +2489,9 @@ impl ProcTable {
     /// Whether `pid` is in the table and has not exited: [`ProcTable::exists`]
     /// without the zombies, which are in the table until reaped.
     pub fn alive(&self, pid: i32) -> bool {
+        if self.remote.is_some() {
+            return self.entries().iter().any(|e| e.pid == pid && !e.zombie);
+        }
         // (the status read after the table is let go, as in `entries`)
         let st = self.lock().procs.iter().find(|p| p.pid == pid).map(|p| Arc::clone(&p.child.status));
         st.is_some_and(|st| st.lock().map(|s| s.is_none()).unwrap_or(true))

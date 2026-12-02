@@ -663,6 +663,9 @@ pub fn proc_lines(tid: i32) -> String {
 
 /// `/proc/cgroups`.
 pub fn proc_cgroups() -> Vec<u8> {
+    if let Some(b) = crate::cgroup::remote_proc_cgroups() {
+        return b;
+    }
     let hs = hierarchies();
     let v2 = crate::cgroup::tree().groups.len();
     let mut out = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");

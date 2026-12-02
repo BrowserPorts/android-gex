@@ -381,6 +381,9 @@ fn xattr_name_in_memory(name: &str) -> Result<(), Errno> {
     if name.is_empty() || name.len() > XATTR_NAME_MAX {
         return Err(Errno::ERANGE);
     }
+    if name == crate::posix_acl::ACCESS || name == crate::posix_acl::DEFAULT {
+        return Ok(());
+    }
     if name.strip_prefix("user.").or(name.strip_prefix("security.")).is_none_or(str::is_empty) {
         return Err(Errno::EOPNOTSUPP);
     }

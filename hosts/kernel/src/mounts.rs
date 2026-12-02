@@ -82,6 +82,79 @@ pub(crate) fn on_fork(ppid: i32, child: i32) {
 
 pub(crate) fn on_exit(pid: i32) {
     mnt_state().lock().unwrap_or_else(|e| e.into_inner()).by_pid.remove(&pid);
+    quiescent_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+}
+
+// -- cgroup exports ----------------------------------------------------------
+
+fn quiescent_map() -> &'static Mutex<HashMap<i32, Arc<std::sync::atomic::AtomicBool>>> {
+    crate::note_panics();
+    static Q: OnceLock<Mutex<HashMap<i32, Arc<std::sync::atomic::AtomicBool>>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_proc_file(pid: i32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let _ = crate::procs();
+    let b = gex_kernel::cgroup::proc_file(pid);
+    let n = b.len().min(cap as usize);
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(out, b.as_ptr(), n as u32) };
+    }
+    b.len() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_proc_cgroups(out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let _ = crate::procs();
+    let b = gex_kernel::cgroup1::proc_cgroups();
+    let n = b.len().min(cap as usize);
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(out, b.as_ptr(), n as u32) };
+    }
+    b.len() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_group_of(pid: i32) -> u64 {
+    let _ = crate::procs();
+    gex_kernel::cgroup::tree().group_of(pid)
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_any_freezing() -> i32 {
+    gex_kernel::cgroup::any_freezing() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_freezing(pid: i32) -> i32 {
+    gex_kernel::cgroup::freezing(pid) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_set_quiescent(pid: i32, q: i32) {
+    let flag = {
+        let mut m = quiescent_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = m.get(&pid) {
+            Arc::clone(f)
+        } else {
+            let f = Arc::new(std::sync::atomic::AtomicBool::new(q != 0));
+            let f2 = Arc::clone(&f);
+            gex_kernel::cgroup::set_quiescent(
+                pid,
+                Arc::new(move || f2.load(std::sync::atomic::Ordering::Acquire)),
+            );
+            m.insert(pid, Arc::clone(&f));
+            f
+        }
+    };
+    flag.store(q != 0, std::sync::atomic::Ordering::Release);
+    gex_kernel::cgroup::frozen_changed();
+}
+
+#[no_mangle]
+pub extern "C" fn k_cgroup_freeze_queue() -> u32 {
+    gex_kernel::cgroup::freeze_queue().id()
 }
 
 // -- mount namespace exports -------------------------------------------------

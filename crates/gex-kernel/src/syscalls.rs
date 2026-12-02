@@ -7268,7 +7268,7 @@ impl NetIo<'_> {
         let sock = Arc::new(net::Socket::new(kind, net, Arc::clone(self.resolver), Arc::clone(self.ports), self.unix_remote));
         sock.v6.store(domain == AF_INET6, std::sync::atomic::Ordering::Relaxed);
         sock.uid.store(io.creds.uid(), std::sync::atomic::Ordering::Relaxed);
-        sock.cgroup.store(crate::cgroup::tree().group_of(io.pid), std::sync::atomic::Ordering::Relaxed);
+        sock.cgroup.store(crate::cgroup::group_of(io.pid), std::sync::atomic::Ordering::Relaxed);
         sock.set_self();
         sock.set_nonblocking(ty & SOCK_NONBLOCK != 0);
         let flags = if ty & SOCK_NONBLOCK != 0 { oflags::O_NONBLOCK } else { 0 };

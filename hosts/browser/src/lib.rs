@@ -962,6 +962,13 @@ extern "C" {
         sid: u32,
     ) -> i32;
     fn k_mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64;
+    fn k_cgroup_proc_file(pid: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_cgroup_proc_cgroups(out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_cgroup_group_of(pid: i32) -> u64;
+    fn k_cgroup_any_freezing() -> i32;
+    fn k_cgroup_freezing(pid: i32) -> i32;
+    fn k_cgroup_set_quiescent(pid: i32, q: i32);
+    fn k_cgroup_freeze_queue() -> u32;
     /// Internet sockets moved to the global kernel (`net::InetRemote`).
     fn k_inet_adopt(state: gex_kernel::PAddr, len: u32) -> i32;
     fn k_inet_op(id: i32, op: u32, a: u64, b: u64, buf: gex_kernel::PAddr, len: u32) -> i64;
@@ -2806,6 +2813,46 @@ fn make_remote_fs(fs_id: u32) -> Arc<dyn gex_kernel::vfs::FileSystem> {
     Arc::new(gex_kernel::vfs::RemoteFs::for_id(fs_id, remote_fs_ops()))
 }
 
+extern "C" fn rcg_proc_file(pid: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_cgroup_proc_file(pid, out, cap) }
+}
+extern "C" fn rcg_proc_cgroups(out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_cgroup_proc_cgroups(out, cap) }
+}
+extern "C" fn rcg_group_of(pid: i32) -> u64 {
+    unsafe { k_cgroup_group_of(pid) }
+}
+
+pub(crate) fn cgroup_any_freezing() -> bool {
+    unsafe { k_present() != 0 && k_cgroup_any_freezing() != 0 }
+}
+
+pub(crate) fn cgroup_set_quiescent(on: bool) {
+    if unsafe { k_present() } != 0 {
+        let pid = my_pid();
+        if pid > 0 {
+            unsafe { k_cgroup_set_quiescent(pid, on as i32) };
+        }
+    }
+}
+
+pub(crate) fn check_cgroup_freeze() {
+    if !cgroup_any_freezing() {
+        return;
+    }
+    let pid = my_pid();
+    if pid <= 0 || unsafe { k_cgroup_freezing(pid) } == 0 {
+        return;
+    }
+    unsafe { k_cgroup_set_quiescent(pid, 1) };
+    let fq = unsafe { k_cgroup_freeze_queue() };
+    let pq = unsafe { k_proc_queue(pid) };
+    while unsafe { k_cgroup_freezing(pid) } != 0 && unsafe { k_has_signals(pid) } == 0 && !exited() {
+        waitq::park_frozen(fq, pq);
+    }
+    unsafe { k_cgroup_set_quiescent(pid, 0) };
+}
+
 fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
     if unsafe { k_present() } == 0 {
         return None;
@@ -2855,6 +2902,11 @@ fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
         close_ns: rm_close_ns,
         setns: rm_setns,
         make_fs: make_remote_fs,
+    });
+    gex_kernel::cgroup::set_remote(gex_kernel::cgroup::Remote {
+        proc_file: rcg_proc_file,
+        proc_cgroups: rcg_proc_cgroups,
+        group_of: rcg_group_of,
     });
     gex_kernel::inotify::set_remote(gex_kernel::inotify::Remote {
         create: ri_create,
@@ -12606,6 +12658,7 @@ const HOLD_MAX_NS: u64 = 10_000_000_000;
 /// This Worker's thread goes back to guest code: first, while another
 /// thread's fork copies the memory ([`ThreadCell::hold`]), it parks.
 pub(crate) fn enter_guest() {
+    check_cgroup_freeze();
     use std::sync::atomic::Ordering::SeqCst;
     let held = MY_RUN.with(|c| {
         let b = c.borrow();

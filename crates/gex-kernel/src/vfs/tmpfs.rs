@@ -899,6 +899,10 @@ struct Inner {
     /// program's call made, or `chown` gave. One the kernel or its host
     /// put here has none, and reads as its reader's own.
     owners: BTreeMap<u64, (u32, u32)>,
+    /// Inode flags and project id (`FS_IOC_GETFLAGS` / `FS_IOC_FSGETXATTR`).
+    fileattrs: BTreeMap<u64, (u32, u32)>,
+    /// fs-verity descriptor + optional signature (`FS_IOC_ENABLE_VERITY`).
+    verity: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Inner {
@@ -1009,6 +1013,8 @@ impl Inner {
                 self.links.remove(&ino);
                 self.xattrs.remove(&ino);
                 self.owners.remove(&ino);
+                self.fileattrs.remove(&ino);
+                self.verity.remove(&ino);
             }
         }
     }
@@ -2620,6 +2626,15 @@ impl TmpFs {
                     if matches!(node, Node::Dir) && (acc == oflags::O_WRONLY || acc == oflags::O_RDWR) {
                         return Err(Errno::EISDIR);
                     }
+                    // A file with fs-verity is never opened for writing
+                    // (`fsverity_file_open`).
+                    let want_write = acc == oflags::O_WRONLY || acc == oflags::O_RDWR;
+                    if (want_write || flags & oflags::O_TRUNC != 0) && matches!(node, Node::File(_)) {
+                        let ino = TmpFs::ino_of(&inner, &path);
+                        if inner.verity.contains_key(&ino) {
+                            return Err(Errno::EPERM);
+                        }
+                    }
                     if matches!(node, Node::Dir) {
                         dir = Some(TmpFs::ino_of(&inner, &path));
                     }
@@ -2709,6 +2724,54 @@ impl TmpFs {
 }
 
 impl FileSystem for TmpFs {
+    fn posix_acl(&self) -> bool {
+        true
+    }
+
+    fn verity_get(&self, path: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        let inner = self.inner.read().unwrap();
+        if !inner.nodes.contains_key(path) {
+            return Some(Err(inner.missing(path)));
+        }
+        let ino = TmpFs::ino_of(&inner, path);
+        Some(Ok(inner.verity.get(&ino).cloned()))
+    }
+
+    fn verity_set(&self, path: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.nodes.contains_key(path) {
+            return Some(Err(inner.missing(path)));
+        }
+        let ino = TmpFs::ino_of(&inner, path);
+        inner.verity.insert(ino, desc.to_vec());
+        Some(Ok(()))
+    }
+
+    fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {
+        let inner = self.inner.read().unwrap();
+        let Some(node) = inner.nodes.get(path) else {
+            return Some(Err(inner.missing(path)));
+        };
+        let is_file = matches!(node, Node::File(_));
+        let is_dir = matches!(node, Node::Dir);
+        let ino = TmpFs::ino_of(&inner, path);
+        let (flags, projid) = inner.fileattrs.get(&ino).copied().unwrap_or((0, 0));
+        let extents = if is_file || is_dir { 0x0008_0000 } else { 0 };
+        let verity = if is_file && inner.verity.contains_key(&ino) { crate::fileattr::VERITY } else { 0 };
+        Some(Ok((flags | extents | verity, projid)))
+    }
+
+    fn fileattr_set(&self, path: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.nodes.contains_key(path) {
+            return Some(Err(inner.missing(path)));
+        }
+        let ino = TmpFs::ino_of(&inner, path);
+        let stored = (v.0 & !(0x0008_0000 | crate::fileattr::VERITY), v.1);
+        inner.fileattrs.insert(ino, stored);
+        Some(Ok(()))
+    }
+
     fn watch_fs(&self) -> Option<usize> {
         Some(fs_key(&self.inner))
     }

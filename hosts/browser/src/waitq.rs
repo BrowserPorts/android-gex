@@ -461,6 +461,27 @@ pub(crate) fn park_ns(now: u64) -> Option<u64> {
 /// it can wake is looked at again, to confirm the deadlock it reports.
 const DEADLOCK_LOOK_NS: u64 = 20_000_000;
 
+/// Park this Worker on `freeze_q` and `proc_q` while its cgroup is frozen.
+pub(crate) fn park_frozen(freeze_q: u32, proc_q: u32) {
+    let s = slot();
+    let su = s as u32;
+    let seq = unsafe { k_ws_seq(s) };
+    if freeze_q != 0 {
+        unsafe { k_wq_add(freeze_q, su) };
+    }
+    if proc_q != 0 {
+        unsafe { k_wq_add(proc_q, su) };
+    }
+    let _ = crate::usage::parked(|| unsafe { k_ws_park(s, seq, 20_000_000) });
+    if freeze_q != 0 {
+        unsafe { k_wq_del(freeze_q, su) };
+    }
+    if proc_q != 0 {
+        unsafe { k_wq_del(proc_q, su) };
+    }
+    stale_now();
+}
+
 /// Park this Worker on its slot: until a notify, or `park_ns`. Returns the
 /// wait instruction's answer (0 woken, 1 moved already, 2 timed out).
 pub(crate) fn park() -> i32 {
@@ -468,9 +489,17 @@ pub(crate) fn park() -> i32 {
     let ns = park_ns(now).map_or(-1, |n| n as i64);
     let seq = SEQ.with(|q| q.get());
     let t = split_begin();
+    let freezing = crate::cgroup_any_freezing();
+    if freezing {
+        crate::cgroup_set_quiescent(true);
+    }
     let r = crate::usage::parked(|| unsafe { k_ws_park(slot(), seq, ns) });
+    if freezing {
+        crate::cgroup_set_quiescent(false);
+    }
     split_end(t, r);
     stale_now();
+    crate::check_cgroup_freeze();
     r
 }
 

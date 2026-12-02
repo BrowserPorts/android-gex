@@ -387,8 +387,46 @@ pub fn tree() -> std::sync::MutexGuard<'static, Tree> {
     TREE.get_or_init(|| Mutex::new(Tree::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Cross-process cgroup queries backed by the global kernel (`hosts/kernel`).
+#[derive(Clone, Copy)]
+pub struct Remote {
+    pub proc_file: extern "C" fn(pid: i32, out: crate::PAddr, cap: u32) -> i32,
+    pub proc_cgroups: extern "C" fn(out: crate::PAddr, cap: u32) -> i32,
+    pub group_of: extern "C" fn(pid: i32) -> u64,
+}
+
+static REMOTE: OnceLock<Remote> = OnceLock::new();
+
+pub fn set_remote(r: Remote) {
+    let _ = REMOTE.set(r);
+}
+
+pub fn remote_proc_cgroups() -> Option<Vec<u8>> {
+    let r = REMOTE.get()?;
+    let mut buf = vec![0u8; 4096];
+    let n = (r.proc_cgroups)(buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+    if n < 0 {
+        return None;
+    }
+    buf.truncate((n as usize).min(buf.len()));
+    Some(buf)
+}
+
+pub fn group_of(pid: i32) -> u64 {
+    if let Some(r) = REMOTE.get() {
+        return (r.group_of)(pid);
+    }
+    tree().group_of(pid)
+}
+
 /// Where a change of a group's `cgroup.events` is announced.
 pub fn events_queue() -> &'static crate::wait::Queue {
+    static Q: OnceLock<crate::wait::Queue> = OnceLock::new();
+    Q.get_or_init(crate::wait::Queue::new)
+}
+
+/// Notified whenever any group's `cgroup.freeze` changes (wakes frozen Workers).
+pub fn freeze_queue() -> &'static crate::wait::Queue {
     static Q: OnceLock<crate::wait::Queue> = OnceLock::new();
     Q.get_or_init(crate::wait::Queue::new)
 }
@@ -511,6 +549,7 @@ fn set_freeze(id: u64, on: bool) -> Result<(), Errno> {
         }
     }
     frozen_changed();
+    freeze_queue().notify();
     Ok(())
 }
 
@@ -565,6 +604,14 @@ pub fn exit(pid: i32, cpu_ns: u64) {
 /// `/proc/<pid>/cgroup`: a line for each version 1 hierarchy, then the
 /// version 2 one's.
 pub fn proc_file(pid: i32) -> Vec<u8> {
+    if let Some(r) = REMOTE.get() {
+        let mut buf = vec![0u8; 4096];
+        let n = (r.proc_file)(pid, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+        if n >= 0 {
+            buf.truncate((n as usize).min(buf.len()));
+            return buf;
+        }
+    }
     let v1 = crate::cgroup1::proc_lines(pid);
     let t = tree();
     format!("{v1}0::{}\n", t.path_of(t.group_of(pid))).into_bytes()
