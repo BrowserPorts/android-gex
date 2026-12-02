@@ -129,6 +129,16 @@ impl ProcSource for KernelProcSource {
         let l = self.0.get().ok_or(crate::errno::Errno::ESRCH)?;
         l.creds.set_oom_score_adj(value)
     }
+    fn oom_score_adj_of(&self, pid: i32) -> Option<i32> {
+        let vm = self.0.get()?.procs.vm(pid).ok()?;
+        Some(vm.creds.as_ref()?.upgrade()?.oom_score_adj())
+    }
+    fn set_oom_score_adj_of(&self, pid: i32, value: i32) -> Result<(), crate::errno::Errno> {
+        let l = self.0.get().ok_or(crate::errno::Errno::ESRCH)?;
+        let vm = l.procs.vm(pid)?;
+        let theirs = vm.creds.as_ref().and_then(std::sync::Weak::upgrade).ok_or(crate::errno::Errno::ESRCH)?;
+        theirs.set_oom_score_adj_by(value, &l.creds)
+    }
     fn set_attr_id(&self, which: usize, sid: u32) {
         if let Some(l) = self.0.get() {
             l.creds.set_sec(which, sid);

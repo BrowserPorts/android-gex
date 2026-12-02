@@ -8691,12 +8691,18 @@ impl Creds {
     /// the least it has been set to by one with `CAP_SYS_RESOURCE`
     /// unless the writer has it too (`EACCES`), who moves that least.
     pub fn set_oom_score_adj(&self, value: i32) -> Result<(), Errno> {
+        self.set_oom_score_adj_by(value, self)
+    }
+
+    /// The same written by `writer`, whose capability is the one asked
+    /// about (lmkd's and the activity manager's writes to apps').
+    pub fn set_oom_score_adj_by(&self, value: i32, writer: &Creds) -> Result<(), Errno> {
         const CAP_SYS_RESOURCE: u64 = 24;
         use std::sync::atomic::Ordering::Relaxed;
         if !(-1000..=1000).contains(&value) {
             return Err(Errno::EINVAL);
         }
-        let privileged = self.capable(CAP_SYS_RESOURCE);
+        let privileged = writer.capable(CAP_SYS_RESOURCE);
         if value < self.oom[1].load(Relaxed) && !privileged {
             return Err(Errno::EACCES);
         }
@@ -18252,7 +18258,7 @@ mod tests {
         let mut bytes = vec![0u8; (b + 0x3000) as usize];
         bytes[b as usize..(b + 0x2000) as usize].iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
         let pm = Arc::new(BufPeer(std::sync::Mutex::new(bytes)));
-        let vm = crate::proc::PeerVm { mm: peer.mem.shared(), mem: pm.clone(), fs: None, rlimits: None };
+        let vm = crate::proc::PeerVm { mm: peer.mem.shared(), mem: pm.clone(), fs: None, rlimits: None, creds: None };
         k.procs.set_vm(peer.pid, Some(Arc::new(vm)));
         let mut m = GuestMem::new(&mut mem);
         // Local iovec at 0x100, remote at 0x200: (base, len) pairs.

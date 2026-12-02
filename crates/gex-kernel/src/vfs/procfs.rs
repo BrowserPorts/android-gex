@@ -44,6 +44,14 @@ pub trait ProcSource: Send + Sync {
     fn set_oom_score_adj(&self, _value: i32) -> Result<(), Errno> {
         Err(Errno::ENOENT)
     }
+    /// Another process's `oom_score_adj`, where the source can reach it.
+    fn oom_score_adj_of(&self, _pid: i32) -> Option<i32> {
+        None
+    }
+    /// A write of `value` to another process's, by this one.
+    fn set_oom_score_adj_of(&self, _pid: i32, _value: i32) -> Result<(), Errno> {
+        Err(Errno::ESRCH)
+    }
     /// Set one of the process's SELinux ids.
     fn set_attr_id(&self, which: usize, sid: u32) {
         let _ = (which, sid);
@@ -395,6 +403,8 @@ struct Generated {
 /// write every app's.
 struct OomScoreAdj {
     source: Arc<dyn ProcSource>,
+    /// Another process's (`/proc/<pid>/oom_score_adj`), or the opener's own.
+    pid: Option<i32>,
 }
 
 impl std::fmt::Debug for OomScoreAdj {
@@ -405,7 +415,11 @@ impl std::fmt::Debug for OomScoreAdj {
 
 impl FileHandle for OomScoreAdj {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
-        Generated { data: format!("{}\n", self.source.oom_score_adj().unwrap_or(0)).into_bytes() }.read_at(offset, buf)
+        let now = match self.pid {
+            Some(pid) => self.source.oom_score_adj_of(pid),
+            None => self.source.oom_score_adj(),
+        };
+        Generated { data: format!("{}\n", now.unwrap_or(0)).into_bytes() }.read_at(offset, buf)
     }
     fn write_at(&self, _offset: u64, buf: &[u8]) -> SysResult {
         // `PROC_NUMBUF` less one is all that is looked at.
@@ -427,7 +441,10 @@ impl FileHandle for OomScoreAdj {
         }
         let value = i64::from_str_radix(digits, base).map_err(|_| Errno::EINVAL)?;
         let value = i32::try_from(if negative { -value } else { value }).map_err(|_| Errno::EINVAL)?;
-        self.source.set_oom_score_adj(value)?;
+        match self.pid {
+            Some(pid) => self.source.set_oom_score_adj_of(pid, value)?,
+            None => self.source.set_oom_score_adj(value)?,
+        }
         Ok(buf.len() as u64)
     }
     fn metadata(&self) -> Result<Metadata, Errno> {
@@ -1170,6 +1187,30 @@ impl ProcFs {
         (same && !e.undumpable) || my_caps >> CAP_SYS_PTRACE & 1 != 0
     }
 
+    /// Whether the opener may write a file of `e`'s directory whose mode is
+    /// 0644: its owner (the process's effective user, root's while it is
+    /// not dumpable) by the opener's filesystem user, or `CAP_DAC_OVERRIDE`.
+    fn may_write_owned(&self, e: &crate::proc::ProcEntry) -> bool {
+        const CAP_DAC_OVERRIDE: u64 = 1;
+        let me = self.source.pid();
+        if e.pid == me {
+            return true;
+        }
+        let ids = |b: &[u8]| -> Option<(u32, u64)> {
+            let euid = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?);
+            let caps = u64::from_le_bytes(b.get(24..32)?.try_into().ok()?);
+            Some((euid, caps))
+        };
+        let Some(mine) = self.source.others().into_iter().find(|o| o.pid == me) else {
+            return true;
+        };
+        let (Some((my_uid, my_caps)), Some((its_uid, _))) = (ids(&mine.creds), ids(&e.creds)) else {
+            return true;
+        };
+        let owner = if e.undumpable { 0 } else { its_uid };
+        my_uid == owner || my_caps >> CAP_DAC_OVERRIDE & 1 != 0
+    }
+
     /// Another process's `/proc/<pid>/…`: its entry and the rest of the path.
     fn other(&self, path: &str) -> Option<(crate::proc::ProcEntry, String)> {
         let (first, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -1404,7 +1445,7 @@ impl FileSystem for ProcFs {
             return Ok(Arc::new(Pressure::new(path == "pressure/irq")));
         }
         if path == "self/oom_score_adj" && self.source.oom_score_adj().is_some() {
-            return Ok(Arc::new(OomScoreAdj { source: Arc::clone(&self.source) }));
+            return Ok(Arc::new(OomScoreAdj { source: Arc::clone(&self.source), pid: None }));
         }
         // The kernel's log, read once (`super::kmsg::ProcKmsg`): who may
         // is its mode's to say.
@@ -1427,12 +1468,21 @@ impl FileSystem for ProcFs {
             if matches!(rest.as_str(), "maps" | "environ") && !self.may_read_mm(&e) {
                 return Err(Errno::EACCES);
             }
+            if rest == "oom_score_adj" && self.source.oom_score_adj_of(e.pid).is_some() {
+                // Mode 0644, the process's (root's while it is not
+                // dumpable): a write is its owner's, or one who may pass
+                // over a file's mode (`CAP_DAC_OVERRIDE`).
+                if super::writes(flags) && !self.may_write_owned(&e) {
+                    return Err(Errno::EACCES);
+                }
+                return Ok(Arc::new(OomScoreAdj { source: Arc::clone(&self.source), pid: Some(e.pid) }));
+            }
             if let Some(data) = self.generate_other(&e, &rest, tid) {
                 return Ok(Arc::new(Generated { data }));
             }
             let mut out = base_entries();
             let names: &[&str] = match rest.as_str() {
-                "" => &["stat", "status", "statm", "cmdline", "comm", "environ", "maps", "task", "attr", "cgroup"],
+                "" => &["stat", "status", "statm", "cmdline", "comm", "environ", "maps", "task", "attr", "cgroup", "oom_score_adj"],
                 "task" => {
                     for t in e.tasks() {
                         out.push(DirEntry { name: t.to_string(), file_type: FileType::Directory, ino: 1 });
@@ -1576,6 +1626,11 @@ impl FileSystem for ProcFs {
         if let Some((e, rest)) = self.other(&path) {
             return match rest.as_str() {
                 "" | "task" => Ok(Metadata::dir()),
+                "oom_score_adj" if self.source.oom_score_adj_of(e.pid).is_some() => {
+                    let id = |i: usize| e.creds.get(i * 4..i * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                    let owner = if e.undumpable { (0, 0) } else { (id(1), id(4)) };
+                    Ok(Metadata { mode: 0o644, owner: Some(owner), ..Generated { data: Vec::new() }.metadata()? })
+                }
                 r if self.generate_other(&e, r, tid).is_some() => Ok(Metadata {
                     file_type: FileType::Regular,
                     size: 0,

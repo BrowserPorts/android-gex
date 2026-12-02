@@ -484,6 +484,9 @@ pub struct PeerVm {
     /// Its resource limits, for its `limits`; `None` where the host has
     /// not given them.
     pub rlimits: Option<std::sync::Weak<crate::syscalls::Rlimits>>,
+    /// Its ids, live, for what another process may write of it (its
+    /// `oom_score_adj`); `None` where the host has not given them.
+    pub creds: Option<std::sync::Weak<crate::syscalls::Creds>>,
 }
 
 /// `/proc/<pid>/cmdline` from the process's own memory
@@ -2346,7 +2349,7 @@ mod tests {
     fn a_command_line_is_read_from_the_processs_memory() {
         let mem = Arc::new(Bytes(std::sync::Mutex::new(b"app_process64\0-Xzygote\0A=1\0B=2\0".to_vec())));
         let mut map = crate::mem::MemoryMap::new(0x10_0000);
-        let vm = |map: crate::mem::MemoryMap, mem: &Arc<Bytes>| PeerVm { mm: crate::mem::Mm::new(map), mem: Arc::clone(mem) as Arc<dyn PeerMem>, fs: None, rlimits: None };
+        let vm = |map: crate::mem::MemoryMap, mem: &Arc<Bytes>| PeerVm { mm: crate::mem::Mm::new(map), mem: Arc::clone(mem) as Arc<dyn PeerMem>, fs: None, rlimits: None, creds: None };
         assert_eq!(cmdline_from(&vm(map.clone(), &mem)), None);
         map.set_strings([0x1000, 0x1000 + 23, 0x1000 + 23, 0x1000 + 31]);
         assert_eq!(cmdline_from(&vm(map.clone(), &mem)).unwrap(), b"app_process64\0-Xzygote\0");
