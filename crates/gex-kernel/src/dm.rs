@@ -866,6 +866,12 @@ impl FileHandle for Control {
         Some(self)
     }
 
+    /// Made again by its path ([`crate::snap::KIND_REOPEN`]): the devices
+    /// are the driver's ([`snap`]), not the open file's.
+    fn snap(&self, _w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
+        Ok(crate::snap::KIND_REOPEN)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
         Err(Errno::EINVAL)
     }
