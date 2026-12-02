@@ -655,7 +655,11 @@ pub(crate) fn seccomp_on() -> bool {
 pub(crate) fn free_call(gm: &mut GuestMem<'_>, ctx_addr: u64, call: FreeCall, compat: bool, pc: u64) -> FreeOutcome {
     let home = home().expect("a syscall before its process was published");
     let view = view(home).expect("a syscall from a Worker with no thread bound");
-    let fds = crate::fds_free().expect("a syscall before its descriptor table was published");
+    let own_fds = home.thread_fs.files_of(ctx_addr);
+    let fds = match own_fds.as_ref() {
+        Some(f) => f,
+        None => crate::fds_free().expect("a syscall before its descriptor table was published"),
+    };
     gather(home);
     // Whether a futex word is mapped: the map's published view where other
     // Workers may be changing the map; the map itself in the single-threaded

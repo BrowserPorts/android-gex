@@ -6759,6 +6759,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
         "[stack]",
     );
     kernel.mem.lock().set_start_stack(layout.sp);
+    kernel.mem.lock().set_strings(layout.strings);
 
     let c = gex_abi::ctx_addr(0) as usize;
     // Registers first, then the stack pointer: on x86-64 `SP` is one of them.
@@ -12956,6 +12957,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
         "[stack]",
     );
     h.kernel.mem.lock().set_start_stack(layout.sp);
+    h.kernel.mem.lock().set_strings(layout.strings);
 
     // The new program has nothing translated, and the old directory points at
     // other code at the same addresses. Clearing it sends every branch back
