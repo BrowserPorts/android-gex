@@ -165,7 +165,7 @@ pub fn unsnap_fs(kind: crate::snap::Kind, r: &mut crate::snap::R<'_>, cx: &mut d
         crate::snap::FS_BPF => Arc::new(bpffs::BpfFs::unsnap(r, cx)?),
         crate::snap::FS_TRACEFS => tracefs::instance(),
         crate::snap::FS_SELINUXFS => Arc::new(SelinuxFs::of_kernel()),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         crate::snap::FS_HOSTFS => {
             let root = r.str()?.to_string();
             if r.bool()? {
