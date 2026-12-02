@@ -30,6 +30,7 @@ members = [
     "crates/gex-gpu",
     "crates/gex-gl",
     "crates/gex-gfxstream",
+    "crates/gex-node-gl",
     "crates/gex-eject",
     "crates/gexc",
     "hosts/browser",
