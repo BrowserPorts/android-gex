@@ -1667,7 +1667,8 @@ impl MemoryMap {
                 return Ok(());
             }
         }
-        let Some(back) = self.back.filter(|_| end <= MMAP_TOP) else {
+        let low_max = if gex_abi::mem64() { gex_abi::DISPATCH_DIR64 } else { MMAP_TOP };
+        let Some(back) = self.back.filter(|_| end <= low_max) else {
             return Err(Errno::ENOMEM);
         };
         let Some(prev) = back(start, end) else {

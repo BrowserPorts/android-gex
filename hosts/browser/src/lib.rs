@@ -4728,7 +4728,8 @@ fn arena_back(start: u64, end: u64) -> Option<u64> {
     // faults. Wine's reservation of everything above 0x7ffe0000 (32-bit Wine) then
     // shrinks to what the guest can name, as reserve_area halves on a
     // failure.
-    if end > GUEST_LIMIT {
+    let max_end = if gex_abi::mem64() { gex_abi::DISPATCH_DIR64 } else { GUEST_LIMIT };
+    if end > max_end {
         return None;
     }
     // 32-bit Wine's compact space: KUSER_SHARED_DATA's island at 0x7ffe0000 takes the
@@ -4760,6 +4761,18 @@ fn arena_back(start: u64, end: u64) -> Option<u64> {
         // Backed, and never the kernel's arena: a pinned image's slot stays
         // free for it once it is unmapped.
         return Some(gex_kernel::mem::BACKED_ISLAND);
+    }
+    if gex_abi::mem64() {
+        let floor = if cur != 0 { cur } else { gex_kernel::mem::arena_bottom().max(used_top()) };
+        if start >= floor
+            && (memmap::within_island(start, end)
+                || memmap::claim_island(start, end, &ARENA_NEXT, "guest mem64 hint above the arena"))
+        {
+            return Some(gex_kernel::mem::BACKED_ISLAND);
+        }
+        if end > gex_abi::MMAP_TOP {
+            return None;
+        }
     }
     let prev = ARENA_NEXT.fetch_max(end, std::sync::atomic::Ordering::Relaxed);
     if end > prev {
