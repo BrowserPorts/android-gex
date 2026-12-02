@@ -30,6 +30,8 @@ impl Drop for FileBackedRangeGuard {
     fn drop(&mut self) {
         if self.len > 0 {
             forget_file_backed(self.base, self.len);
+            forget_shared_anon(self.base, self.len);
+            forget_snapshots(self.base, self.len);
         }
     }
 }
@@ -242,6 +244,7 @@ impl GuestMemory {
                         return false;
                     }
                     forget_file_backed(from, n);
+                    forget_snapshots(from, n);
                     let bytes = self.bytes();
                     for (i, chunk) in keep.chunks(page as usize).enumerate() {
                         if chunk.iter().any(|&b| b != 0) {
@@ -262,6 +265,7 @@ impl GuestMemory {
                 return false;
             }
             forget_file_backed(to, n);
+            forget_snapshots(to, n);
             forget_shared_anon_locked(&mut shared, to, n);
             shared.insert(to, to + n);
             true
@@ -333,7 +337,11 @@ impl GuestMemory {
             inherit_file_backed((src_base + at) as usize, (base + at) as usize, len as usize);
             true
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_cow::cow_from(self, src, at, len, page)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = src;
             false
@@ -445,6 +453,7 @@ impl GuestMemory {
             }
             forget_file_backed(at as usize, len as usize);
             forget_shared_anon(at as usize, len as usize);
+            forget_snapshots(at as usize, len as usize);
             true
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -465,6 +474,15 @@ impl GuestMemory {
         let fits = |a: u64| a.is_multiple_of(page) && a.checked_add(len).is_some_and(|e| e <= size);
         if len == 0 || !len.is_multiple_of(page) || !fits(dst) || !fits(src) || (dst < src + len && src < dst + len) {
             return false;
+        }
+        {
+            // A range a fork's snapshot backs is a private mapping of that
+            // file: moved on Linux, it would leave the file's bytes at
+            // `src`, not zeros. The caller copies instead.
+            let base = self.inner.data().as_ptr() as usize;
+            if has_snapshot(base + src as usize, len as usize) || has_snapshot(base + dst as usize, len as usize) {
+                return false;
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -581,6 +599,7 @@ impl GuestMemory {
             }
             forget_file_backed(at as usize, len as usize);
             forget_shared_anon(at as usize, len as usize);
+            forget_snapshots(at as usize, len as usize);
             let bytes = self.bytes();
             for (i, chunk) in keep.chunks(page as usize).enumerate() {
                 // A page of zeros stays untouched, and costs nothing.
@@ -607,6 +626,170 @@ pub mod hostthread;
 /// bytes, not zero, so a copy that skips untouched pages
 /// ([`host_pages_touched`]) must not skip it.
 static FILE_BACKED: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Host address ranges a fork made private mappings of a snapshot file on
+/// Linux ([`GuestMemory::cow_from`]), start to (end, file, the file's
+/// offset at the start). What is mapped over is cut out, the rest kept;
+/// all of a memory's go with it.
+type Snapshots = std::collections::BTreeMap<usize, (usize, Arc<std::fs::File>, u64)>;
+static SNAPSHOTS: std::sync::Mutex<Snapshots> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn forget_snapshots(addr: usize, len: usize) {
+    let hi = addr.saturating_add(len);
+    let mut m = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let hits: Vec<usize> = m.range(..hi).rev().take_while(|(_, (e, _, _))| *e > addr).map(|(&s, _)| s).collect();
+    for s in hits {
+        let (e, f, off) = m.remove(&s).expect("listed");
+        if s < addr {
+            m.insert(s, (addr, Arc::clone(&f), off));
+        }
+        if e > hi {
+            m.insert(hi, (e, f, off + (hi - s) as u64));
+        }
+    }
+}
+
+fn has_snapshot_locked(m: &Snapshots, addr: usize, len: usize) -> bool {
+    m.range(..addr.saturating_add(len)).next_back().is_some_and(|(_, (e, _, _))| *e > addr)
+}
+
+fn has_snapshot(addr: usize, len: usize) -> bool {
+    has_snapshot_locked(&SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()), addr, len)
+}
+
+/// Copy-on-write for a fork's child on Linux, which has no way to share a
+/// private anonymous page between two ranges: a range's pages go into a
+/// file once, and parent and child both map it privately, sharing every
+/// page until one of them writes it. A later fork of the same range maps
+/// the same file and is given only the pages the parent wrote since
+/// (`/proc/self/pagemap`: a private file mapping's written pages are
+/// anonymous). A zygote that forks every app writes little after it
+/// preloads, so its children share nearly all of it.
+#[cfg(target_os = "linux")]
+mod linux_cow {
+    use super::{GuestMemory, SNAPSHOTS};
+    use std::ffi::c_void;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const PROT_RW: i32 = 1 | 2;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    const MFD_CLOEXEC: u32 = 1;
+
+    fn map_private(at: usize, len: usize, file: &std::fs::File, offset: u64) -> bool {
+        // SAFETY: `[at, at + len)` is inside a guest memory's own mapping
+        // (the caller checked); the file's pages replace it, read and write
+        // as before, private, so a write is the writer's alone.
+        let r = unsafe { mmap(at as *mut c_void, len, PROT_RW, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset as i64) };
+        r as usize == at
+    }
+
+    /// The host pages of `[at, at + len)` (offsets from `at`) this process
+    /// wrote since they were mapped from a file: present or swapped, and
+    /// not the file's. None where the host will not say.
+    fn written_pages(at: usize, len: usize, page: usize) -> Option<Vec<usize>> {
+        let mut f = std::fs::File::open("/proc/self/pagemap").ok()?;
+        f.seek(SeekFrom::Start((at / 4096 * 8) as u64)).ok()?;
+        let mut raw = vec![0u8; len / 4096 * 8];
+        f.read_exact(&mut raw).ok()?;
+        let per = (page / 4096).max(1);
+        let mut out = Vec::new();
+        for (i, e) in raw.chunks_exact(8 * per).enumerate() {
+            let written = e.chunks_exact(8).any(|c| {
+                let v = u64::from_le_bytes(c.try_into().unwrap());
+                let (present, swapped, file) = (v >> 63 & 1 != 0, v >> 62 & 1 != 0, v >> 61 & 1 != 0);
+                (present || swapped) && !file
+            });
+            if written {
+                out.push(i * page);
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn cow_from(child: &GuestMemory, parent: &GuestMemory, at: u64, len: u64, page: u64) -> bool {
+        let (pbase, cbase) = (parent.inner.data().as_ptr() as usize, child.inner.data().as_ptr() as usize);
+        let (pa, ca, n, page) = (pbase + at as usize, cbase + at as usize, len as usize, page as usize);
+        let mut snaps = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if super::has_snapshot_locked(&snaps, ca, n) {
+            return false;
+        }
+        if super::has_snapshot_locked(&snaps, pa, n) {
+            // The parent forked this range before: the child maps what of
+            // it is still the file's (the rest, mapped over since, is the
+            // parent's own pages), then takes every page the parent wrote
+            // since, the file's or not. The child's memory is new, so what
+            // neither gives it is zero, as the parent's untouched pages are.
+            let Some(written) = written_pages(pa, n, page) else { return false };
+            let hi = pa + n;
+            let parts: Vec<(usize, usize, Arc<std::fs::File>, u64)> = snaps
+                .range(..hi)
+                .rev()
+                .take_while(|(_, (e, _, _))| *e > pa)
+                .map(|(&s, (e, f, off))| {
+                    let (a, b) = (s.max(pa), (*e).min(hi));
+                    (a, b, Arc::clone(f), off + (a - s) as u64)
+                })
+                .collect();
+            for (a, b, f, off) in parts {
+                if !map_private(ca + (a - pa), b - a, &f, off) {
+                    return false;
+                }
+                // A page there not yet read is the file's, not zero: what a
+                // copy or a snapshot that skips untouched pages must know.
+                super::note_file_backed(ca + (a - pa), b - a);
+            }
+            let (src, dst) = (parent.bytes(), child.bytes());
+            for off in written {
+                let at = at as usize + off;
+                dst[at..at + page].copy_from_slice(&src[at..at + page]);
+            }
+            return true;
+        }
+        // SAFETY: a name and flags; the descriptor is owned below.
+        let fd = unsafe { memfd_create(c"gex-fork".as_ptr(), MFD_CLOEXEC) };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: `fd` was just made and nothing else owns it.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if file.set_len(n as u64).is_err() {
+            return false;
+        }
+        // The parent's pages that are not zero, into the file (a zero page
+        // is the file's already). The parent's other threads are held for
+        // the fork, so what is copied is what it has.
+        let src = &parent.bytes()[at as usize..at as usize + n];
+        for (i, chunk) in src.chunks(page).enumerate() {
+            if chunk.iter().any(|&b| b != 0) && file.write_all_at(chunk, (i * page) as u64).is_err() {
+                return false;
+            }
+        }
+        // The parent's own pages become the file's (the same bytes), then
+        // the child's.
+        if !map_private(pa, n, &file, 0) {
+            eprintln!("gex: a fork's copy-on-write of {n:#x} bytes at {at:#x}: the parent's range was not remapped");
+            return false;
+        }
+        // A page of either not yet read is the file's, not zero: what a
+        // copy or a snapshot that skips untouched pages must know.
+        super::note_file_backed(pa, n);
+        let file = Arc::new(file);
+        snaps.insert(pa, (pa + n, Arc::clone(&file), 0));
+        if !map_private(ca, n, &file, 0) {
+            return false;
+        }
+        super::note_file_backed(ca, n);
+        true
+    }
+}
 
 /// Host address ranges [`GuestMemory::alias`] made shared anonymous memory
 /// on Linux, start to end, each one mapping of one shared object (never
