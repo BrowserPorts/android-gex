@@ -130,8 +130,10 @@ Linux)
     free_pct() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if (t) print int(a * 100 / t)}' /proc/meminfo; }
     # What macOS's footprint counts: anonymous and shared memory and swap,
     # not the cached translations' file pages, which the host drops and
-    # reads again (VmRSS counts them: a booted system maps gigabytes).
-    mem_mb() { awk '/^RssAnon:|^RssShmem:|^VmSwap:/{s+=$2} END{print int(s / 1024)}' "/proc/$1/status" 2>/dev/null; }
+    # reads again (VmRSS counts them: a booted system maps gigabytes). In
+    # proportion (Pss): a fork's copy-on-write maps one shared page in
+    # parent and child, and a resident count takes it once for each.
+    mem_mb() { awk '/^Pss_Anon:|^Pss_Shmem:|^SwapPss:/{s+=$2} END{print int(s / 1024)}' "/proc/$1/smaps_rollup" 2>/dev/null; }
     host_fds() { n=0; c=0; for f in /proc/"$1"/fd/*; do n=$((n + 1)); case $(readlink "$f") in *.cwasm) c=$((c + 1)) ;; esac; done; echo "$n $c"; }
     SWAP_DISK=$OUT
     ;;
