@@ -5842,7 +5842,17 @@ impl MapIo<'_> {
                     maps.retain(|s| s.start + s.len <= a[0] || s.start >= a[0] + a[1]);
                 }
                 self.retire_code_why(a[0], a[1], "munmap", 0);
-                flushed.and_then(|_| self.mem.lock().unmap(a[0], a[1])).map(|_| 0)
+                flushed.and_then(|_| self.mem.lock().unmap(a[0], a[1])).map(|_| {
+                    // The host pages wholly inside are given back: unmapped,
+                    // they held what was written there until something was
+                    // mapped over them, a booted system's processes some
+                    // 20 GB of them (ART maps and unmaps its collector's and
+                    // JIT's ranges again and again). Nothing shared or made
+                    // one with another is (`discard_pages`).
+                    let len = crate::mem::page_align_up(a[1]);
+                    let _ = self.mem.lock().discard_pages(a[0], a[0].saturating_add(len));
+                    0
+                })
             }
             // MS_INVALIDATE (2): and what other processes wrote back since
             // read in ([`sync_shared_file`]).
