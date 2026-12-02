@@ -7889,6 +7889,9 @@ fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]
         // IP_RECVERR. Checked and taken, not kept.
         (IPPROTO_IP, 32) if family == 2 || family == 10 => Some(4),
         (IPPROTO_IP, 11) if family == 2 || family == 10 => Some(4),
+        // IP_RECVTTL (mdnsd's): checked and taken, not kept; no TTL comes
+        // with what is received.
+        (IPPROTO_IP, 12) if family == 2 || family == 10 => Some(4),
         (IPPROTO_TCP, 1 | 2 | 4 | 5 | 6) if (family == 2 || family == 10) && ty == 1 => Some(4),
         // TCP_CORK, TCP_DEFER_ACCEPT, TCP_QUICKACK, TCP_USER_TIMEOUT,
         // TCP_FASTOPEN, TCP_FASTOPEN_CONNECT: checked and taken, not kept
@@ -7900,6 +7903,8 @@ fn setsockopt_kernel(io: &FdIo<'_>, fd: i32, level: u64, name: u64, value: &[u8]
         // IPV6_MULTICAST_IF, IPV6_RECVERR, IPV6_RECVPKTINFO, IPV6_TCLASS:
         // checked and taken, not kept.
         (IPPROTO_IPV6, 17 | 25 | 49 | 67) if family == 10 => Some(4),
+        // IPV6_2292PKTINFO, RFC 2292's name of it (mdnsd's): the same.
+        (IPPROTO_IPV6, 2) if family == 10 => Some(4),
         // SO_BINDTODEVICE: an interface's name (none: unbound), checked and
         // taken; this machine routes through the host either way.
         (SOL_SOCKET, 25) if family == 2 || family == 10 => {
