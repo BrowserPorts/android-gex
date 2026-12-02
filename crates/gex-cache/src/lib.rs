@@ -910,7 +910,7 @@ fn compile_here(engine: &Engine, wasm: &[u8]) -> Result<Module> {
         }
     }
     let m = {
-        let _slot = CompileSlot::take();
+        let _slot = (wasm.len() >= SLOT_MIN_BYTES).then(CompileSlot::take);
         new_module(engine, wasm)
     };
     if let Some(t0) = t0 {
@@ -926,6 +926,13 @@ fn compile_here(engine: &Engine, wasm: &[u8]) -> Result<Module> {
     }
     m
 }
+
+/// Below this many bytes of wasm a compile takes no slot: its working
+/// memory is small, and made to wait behind two large images' compiles a
+/// unit of 1 KiB waited two minutes (a cold boot on the Linux server, its
+/// guest threads stopped at that miss all the while).
+#[cfg(feature = "compile")]
+const SLOT_MIN_BYTES: usize = 256 << 10;
 
 /// How many compiles run at once in this process (`GEX_COMPILE_JOBS`, 2
 /// unless given; 0 for no limit). A compile's working memory is hundreds of
