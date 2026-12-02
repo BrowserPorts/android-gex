@@ -96,6 +96,9 @@ EXTRA=""
 # the run's GEX_PHASES=1. A measuring build, not a shipping one.
 [ -n "${GEX_PHASE_MARKS:-}" ] && { FEATURES="${FEATURES:---features }${FEATURES:+,}phases"; EXTRA="$EXTRA,phases"; }
 
+PUB=runtime/files/out/gex
+mkdir -p "$PUB"
+if [ -z "${GEX_MEM64_ONLY:-}" ]; then
 OUT="$TROOT/wasm32-unknown-unknown$TSUF/release/gex_browser.wasm"
 RUSTFLAGS="$LINK" cargo build -p gex-browser --target wasm32-unknown-unknown --release $FEATURES --target-dir "$TROOT${TSUF:+/x86-browser}"
 [ -n "$TSUF" ] && OUT="$TROOT/x86-browser/wasm32-unknown-unknown/release/gex_browser.wasm"
@@ -115,11 +118,10 @@ echo "hosts/browser: $(stat -c%s "$OUT") bytes${ARCH_FEAT:+ ($ARCH_FEAT)}${GEX_H
 #
 # One artefact now, produced here, and the glue check is part of producing it
 # rather than of copying it.
-PUB=runtime/files/out/gex
-mkdir -p "$PUB"
 if ! "$NODE" hosts/browser/js/check-glue.mjs "$OUT" hosts/browser/js/gex.mjs; then
     echo "hosts/browser: NOT installed -- the glue check failed" >&2
     exit 1
+fi
 fi
 # The kernel is a separate artefact and the shim imports from it, so it is
 # rebuilt here -- before the check below, which would otherwise be run against
@@ -157,12 +159,14 @@ fi
 # wedged. Adding one kernel function and rebuilding only the shim cost exactly
 # that, against a kernel seven hours stale; giving one an extra parameter cost
 # it again, against a check that compared names only.
+if [ -z "${GEX_MEM64_ONLY:-}" ]; then
 if [ -f "$PUB/gex_kernel$INFIX.plain.wasm" ] \
    && ! "$NODE" hosts/browser/js/check-kernel.mjs "$OUT" "$PUB/gex_kernel$INFIX.plain.wasm"; then
     echo "hosts/browser: NOT installed -- the kernel check failed" >&2
     exit 1
 fi
 cp "$OUT" "$PUB/gex_browser$INFIX.wasm"
+fi
 
 # And the same shim against a *shared* memory, when the toolchain can build
 # one. Two binaries rather than one because a memory import's `shared` flag is
@@ -181,7 +185,7 @@ cp "$OUT" "$PUB/gex_browser$INFIX.wasm"
 # `+atomics`, and the standard library it links has to have been built the
 # same way, which is `-Z build-std`. `GEX_NO_SHARED_MEMORY=1` skips it, and a
 # machine without nightly simply does not get the second binary.
-if [ -z "${GEX_NO_SHARED_MEMORY:-}" ] && rustup toolchain list 2>/dev/null | grep -q nightly; then
+if [ -z "${GEX_MEM64_ONLY:-}" ] && [ -z "${GEX_NO_SHARED_MEMORY:-}" ] && rustup toolchain list 2>/dev/null | grep -q nightly; then
     SHARED="$TROOT/wasm32-unknown-unknown/release/gex_browser$INFIX.shared.wasm"
     if RUSTFLAGS="$LINK \
         -C link-arg=--shared-memory \
@@ -238,15 +242,17 @@ if [ -n "$ARCH_FEAT" ]; then
 else
     cargo build --release -p gexc ${GEXC_FEATS:+--features "$GEXC_FEATS"} --target-dir "$TROOT" 2>&1 | grep -E "^error" && exit 1
 fi
+if [ -z "${GEX_MEM64_ONLY:-}" ]; then
 $GEXC seed -o runtime/files/out/gex/seed$INFIX.wasm --no-shared-memory >/dev/null
 $GEXC seed -o runtime/files/out/gex/seed$INFIX.shared.wasm >/dev/null
 echo "  seed: rebuilt from this emitter"
+fi
 
 # `GEX_MEM64=1`: also the wasm64 shim for a 64-bit guest memory (aarch64 or
 # x86-64). Same source, target wasm64-unknown-unknown (nightly, build-std),
 # shared memory only; its memory is a memory64 of LIMIT64 (16 GiB, or 64 GiB
 # with GEX_BIG64=1 for patched Node/V8 hosts). Artefacts get `.m64` after arch.
-if [ -n "${GEX_MEM64:-}" ]; then
+if [ -n "${GEX_MEM64:-}" ] || [ -n "${GEX_MEM64_ONLY:-}" ]; then
     M64_MAX=$((16 << 30))
     M64_EXTRA="$EXTRA"
     M64_TSUF="$TSUF"
@@ -272,6 +278,9 @@ if [ -n "${GEX_MEM64:-}" ]; then
         "$NODE" tools/node-harness/set-max-memory.mjs "$M64OUT" "$PUB/gex_browser$INFIX.m64.shared.wasm" $((M64_MAX / 65536))
     else
         cp "$M64OUT" "$PUB/gex_browser$INFIX.m64.shared.wasm"
+    fi
+    if ! "$NODE" hosts/browser/js/check-glue.mjs "$PUB/gex_browser$INFIX.m64.shared.wasm" hosts/browser/js/gex.mjs; then
+        echo "hosts/browser: the wasm64 shim failed the glue check"; exit 1
     fi
     if [ -f "$PUB/gex_kernel$INFIX.m64.wasm" ] \
        && ! "$NODE" hosts/browser/js/check-kernel.mjs "$PUB/gex_browser$INFIX.m64.shared.wasm" "$PUB/gex_kernel$INFIX.m64.wasm"; then
