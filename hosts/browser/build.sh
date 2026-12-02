@@ -64,16 +64,18 @@ LINK="$REMAP -C link-arg=--import-memory \
 INFIX=""
 ARCH_FEAT=""
 TSUF=""
-GEXC=target/release/gexc
+TROOT="${CARGO_TARGET_DIR:-target}"
+GEXC="$TROOT/release/gexc"
 if [ "${GEX_ARCH:-}" = "x86" ]; then
     INFIX=".x86"
     ARCH_FEAT="x86"
     TSUF="-x86"
-    GEXC=target/x86/release/gexc
+    GEXC="$TROOT/x86/release/gexc"
 fi
 # What this is built from, taken now, before the build: written beside it as
 # runtime/files/out/gex/.inputs once it is installed (runtime/files/build-inputs.mjs).
-INPUTS_KEY=$(node runtime/files/build-inputs.mjs key gex_browser$INFIX)
+NODE=${GEX_NODE:-node}
+INPUTS_KEY=$("$NODE" runtime/files/build-inputs.mjs key gex_browser$INFIX)
 FEATURES=""
 [ -n "$ARCH_FEAT" ] && FEATURES="--features $ARCH_FEAT"
 # And the same list for the shared build below, which takes `shared-memory`
@@ -94,9 +96,9 @@ EXTRA=""
 # the run's GEX_PHASES=1. A measuring build, not a shipping one.
 [ -n "${GEX_PHASE_MARKS:-}" ] && { FEATURES="${FEATURES:---features }${FEATURES:+,}phases"; EXTRA="$EXTRA,phases"; }
 
-OUT=target/wasm32-unknown-unknown$TSUF/release/gex_browser.wasm
-RUSTFLAGS="$LINK" cargo build -p gex-browser --target wasm32-unknown-unknown --release $FEATURES --target-dir target${TSUF:+/x86-browser}
-[ -n "$TSUF" ] && OUT=target/x86-browser/wasm32-unknown-unknown/release/gex_browser.wasm
+OUT="$TROOT/wasm32-unknown-unknown$TSUF/release/gex_browser.wasm"
+RUSTFLAGS="$LINK" cargo build -p gex-browser --target wasm32-unknown-unknown --release $FEATURES --target-dir "$TROOT${TSUF:+/x86-browser}"
+[ -n "$TSUF" ] && OUT="$TROOT/x86-browser/wasm32-unknown-unknown/release/gex_browser.wasm"
 echo "hosts/browser: $(stat -c%s "$OUT") bytes${ARCH_FEAT:+ ($ARCH_FEAT)}${GEX_HEAP_COUNTERS:+ (heap counters on)}"
 
 # Install it where *everything* loads it from, and check it before anything
@@ -115,7 +117,7 @@ echo "hosts/browser: $(stat -c%s "$OUT") bytes${ARCH_FEAT:+ ($ARCH_FEAT)}${GEX_H
 # rather than of copying it.
 PUB=runtime/files/out/gex
 mkdir -p "$PUB"
-if ! node hosts/browser/js/check-glue.mjs "$OUT" hosts/browser/js/gex.mjs; then
+if ! "$NODE" hosts/browser/js/check-glue.mjs "$OUT" hosts/browser/js/gex.mjs; then
     echo "hosts/browser: NOT installed -- the glue check failed" >&2
     exit 1
 fi
@@ -141,7 +143,7 @@ if [ -x hosts/kernel/build.sh ]; then
         echo "  kernel: nightly has no rust-src (-Z build-std needs it):" >&2
         echo "    rustup component add rust-src --toolchain nightly" >&2
         exit 1
-    elif kerr=$(GEX_ARCH="${GEX_ARCH:-}" hosts/kernel/build.sh 2>&1); then
+    elif kerr=$(GEX_ARCH="${GEX_ARCH:-}" GEX_BIG64="${GEX_BIG64:-}" GEX_NODE="$NODE" CARGO_TARGET_DIR="$TROOT" hosts/kernel/build.sh 2>&1); then
         echo "  kernel: rebuilt alongside the shim"
     else
         echo "$kerr" | grep -E "^(error|warning: unused)" -A 6 || echo "$kerr" | tail -20
@@ -156,7 +158,7 @@ fi
 # that, against a kernel seven hours stale; giving one an extra parameter cost
 # it again, against a check that compared names only.
 if [ -f "$PUB/gex_kernel$INFIX.plain.wasm" ] \
-   && ! node hosts/browser/js/check-kernel.mjs "$OUT" "$PUB/gex_kernel$INFIX.plain.wasm"; then
+   && ! "$NODE" hosts/browser/js/check-kernel.mjs "$OUT" "$PUB/gex_kernel$INFIX.plain.wasm"; then
     echo "hosts/browser: NOT installed -- the kernel check failed" >&2
     exit 1
 fi
@@ -180,15 +182,15 @@ cp "$OUT" "$PUB/gex_browser$INFIX.wasm"
 # same way, which is `-Z build-std`. `GEX_NO_SHARED_MEMORY=1` skips it, and a
 # machine without nightly simply does not get the second binary.
 if [ -z "${GEX_NO_SHARED_MEMORY:-}" ] && rustup toolchain list 2>/dev/null | grep -q nightly; then
-    SHARED=target/wasm32-unknown-unknown/release/gex_browser$INFIX.shared.wasm
+    SHARED="$TROOT/wasm32-unknown-unknown/release/gex_browser$INFIX.shared.wasm"
     if RUSTFLAGS="$LINK \
         -C link-arg=--shared-memory \
         -C target-feature=+atomics,+bulk-memory,+mutable-globals" \
         cargo +nightly build -p gex-browser --target wasm32-unknown-unknown \
           --release -Z build-std=std,panic_abort --features "shared-memory$EXTRA" \
-          --target-dir target/shared$TSUF >/dev/null 2>&1; then
-        mkdir -p target/wasm32-unknown-unknown/release
-        cp target/shared$TSUF/wasm32-unknown-unknown/release/gex_browser.wasm "$SHARED"
+          --target-dir "$TROOT/shared$TSUF" >/dev/null 2>&1; then
+        mkdir -p "$TROOT/wasm32-unknown-unknown/release"
+        cp "$TROOT/shared$TSUF/wasm32-unknown-unknown/release/gex_browser.wasm" "$SHARED"
         # And where the page can fetch it.
         #
         # It was built and left in `target/` for as long as the shared build
@@ -212,7 +214,7 @@ if [ -z "${GEX_NO_SHARED_MEMORY:-}" ] && rustup toolchain list 2>/dev/null | gre
             -C target-feature=+atomics,+bulk-memory,+mutable-globals" \
             cargo +nightly build -p gex-browser --target wasm32-unknown-unknown \
               --release -Z build-std=std,panic_abort --features "shared-memory$EXTRA" \
-              --target-dir target/shared$TSUF 2>&1 | grep -E "^error|error:" | head -5
+              --target-dir "$TROOT/shared$TSUF" 2>&1 | grep -E "^error|error:" | head -5
         echo "hosts/browser: (if that is 'can't find crate for std', install rust-src)"
     fi
 fi
@@ -229,41 +231,57 @@ fi
 # does not help; `gexc` has to be rebuilt.
 #
 # Cheap: the seed translates nothing and is under two kilobytes.
+GEXC_FEATS=""
+[ "${GEX_BIG64:-}" = "1" ] && GEXC_FEATS="big64"
 if [ -n "$ARCH_FEAT" ]; then
-    cargo build --release -p gexc --features x86 --target-dir target/x86 2>&1 | grep -E "^error" && exit 1
+    cargo build --release -p gexc --features "x86${GEXC_FEATS:+,$GEXC_FEATS}" --target-dir "$TROOT/x86" 2>&1 | grep -E "^error" && exit 1
 else
-    cargo build --release -p gexc 2>&1 | grep -E "^error" && exit 1
+    cargo build --release -p gexc ${GEXC_FEATS:+--features "$GEXC_FEATS"} --target-dir "$TROOT" 2>&1 | grep -E "^error" && exit 1
 fi
 $GEXC seed -o runtime/files/out/gex/seed$INFIX.wasm --no-shared-memory >/dev/null
 $GEXC seed -o runtime/files/out/gex/seed$INFIX.shared.wasm >/dev/null
 echo "  seed: rebuilt from this emitter"
 
-# `GEX_MEM64=1`: also the wasm64 shim for a 64-bit guest memory, x86-64
-# guests only. Same source, target wasm64-unknown-unknown (nightly, build-std),
-# shared memory only; its memory is a memory64 of LIMIT64 (16 GiB). The
-# layout below 4 GiB is the wasm32 one. Artefacts get `.m64` after the arch.
-if [ -n "${GEX_MEM64:-}" ] && [ -n "$ARCH_FEAT" ]; then
-    M64OUT=target/wine64$TSUF/wasm64-unknown-unknown/release/gex_browser.wasm
+# `GEX_MEM64=1`: also the wasm64 shim for a 64-bit guest memory (aarch64 or
+# x86-64). Same source, target wasm64-unknown-unknown (nightly, build-std),
+# shared memory only; its memory is a memory64 of LIMIT64 (16 GiB, or 64 GiB
+# with GEX_BIG64=1 for patched Node/V8 hosts). Artefacts get `.m64` after arch.
+if [ -n "${GEX_MEM64:-}" ]; then
+    M64_MAX=$((16 << 30))
+    M64_EXTRA="$EXTRA"
+    M64_TSUF="$TSUF"
+    if [ "${GEX_BIG64:-}" = "1" ]; then
+        M64_MAX=$((64 << 30))
+        M64_EXTRA="$M64_EXTRA,big64"
+        M64_TSUF="${M64_TSUF}-big64"
+    fi
+    M64OUT="$TROOT/m64$M64_TSUF/wasm64-unknown-unknown/release/gex_browser.wasm"
+    # rust-lld caps `--max-memory` at 16 GiB; when GEX_BIG64=1 we link at
+    # 16 GiB and rewrite the memory64 import maximum to 64 GiB below.
     LINK64=$(echo "$LINK" | sed "s/--max-memory=$GUEST_BYTES/--max-memory=$((16 << 30))/")
     if RUSTFLAGS="$LINK64 \
         -C link-arg=--shared-memory \
         -C target-feature=+atomics,+bulk-memory,+mutable-globals \
         -Zcrate-attr=feature(simd_wasm64)" \
         cargo +nightly build -p gex-browser --target wasm64-unknown-unknown \
-          --release -Z build-std=std,panic_abort --features "shared-memory$EXTRA" \
-          --target-dir target/wine64$TSUF 2>&1 | grep -E "^error" -A5; then
+          --release -Z build-std=std,panic_abort --features "shared-memory$M64_EXTRA" \
+          --target-dir "$TROOT/m64$M64_TSUF" 2>&1 | grep -E "^error" -A5; then
         echo "hosts/browser: the wasm64 build FAILED"; exit 1
     fi
-    cp "$M64OUT" "$PUB/gex_browser$INFIX.m64.shared.wasm"
+    if [ "${GEX_BIG64:-}" = "1" ]; then
+        "$NODE" tools/node-harness/set-max-memory.mjs "$M64OUT" "$PUB/gex_browser$INFIX.m64.shared.wasm" $((M64_MAX / 65536))
+    else
+        cp "$M64OUT" "$PUB/gex_browser$INFIX.m64.shared.wasm"
+    fi
     if [ -f "$PUB/gex_kernel$INFIX.m64.wasm" ] \
-       && ! node hosts/browser/js/check-kernel.mjs "$M64OUT" "$PUB/gex_kernel$INFIX.m64.wasm"; then
+       && ! "$NODE" hosts/browser/js/check-kernel.mjs "$PUB/gex_browser$INFIX.m64.shared.wasm" "$PUB/gex_kernel$INFIX.m64.wasm"; then
         echo "hosts/browser: the wasm64 shim and gex_kernel$INFIX.m64.wasm disagree (GEX_MEM64=1 hosts/kernel/build.sh)"; exit 1
     fi
     $GEXC seed --mem64 -o runtime/files/out/gex/seed$INFIX.m64.shared.wasm >/dev/null
-    echo "hosts/browser: $(stat -c%s "$M64OUT") bytes (wasm64, memory64), seed$INFIX.m64.shared.wasm"
+    echo "hosts/browser: $(stat -c%s "$M64OUT") bytes (wasm64, memory64 $((M64_MAX >> 30)) GiB), seed$INFIX.m64.shared.wasm"
 fi
 
-node runtime/files/build-inputs.mjs stamp runtime/files/out/gex "gex_browser$INFIX=$INPUTS_KEY"
+"$NODE" runtime/files/build-inputs.mjs stamp runtime/files/out/gex "gex_browser$INFIX=$INPUTS_KEY"
 
 # And gex's pages, a copy of runtime/files/out that would otherwise keep
 # serving the shim that was here a moment ago.

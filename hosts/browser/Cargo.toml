@@ -49,3 +49,5 @@ lock-ranks = ["gex-kernel/lock-ranks"]
 phases = ["gex-kernel/phases"]
 # Host an x86-64 guest. See `gex_abi::X86`.
 x86 = ["gex-abi/x86", "gex-xlate/x86", "gex-kernel/x86"]
+# A 64 GiB memory64 guest address space (for patched V8 / Node hosts).
+big64 = ["gex-abi/big64"]

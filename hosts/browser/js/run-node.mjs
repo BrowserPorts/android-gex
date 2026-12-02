@@ -51,7 +51,7 @@ import { enableSingle, FiberWorker, sched } from './single.mjs';
 import { spareMemories } from './lazy-fetch.mjs';
 import { pageHosts } from './page-host.mjs';
 import { envOptions } from './options.mjs';
-import { makeGlChannel } from './gl-bridge.mjs';
+import { makeGlChannel, serveGl } from './gl-bridge.mjs';
 
 /** GEX_PAGE_HOSTS's `name=DIR_OR_URL,...` as page-host.mjs's `pageHosts`,
  *  a directory against this one. */
@@ -105,6 +105,8 @@ if (process.env.GEX_ARCH === 'x86') globalThis.GEX_ARCH = 'x86';
 // the `.m64` shim and seed built by `GEX_MEM64=1 hosts/browser/build.sh`.
 const MEM64 = !!process.env.GEX_MEM64;
 if (MEM64) globalThis.GEX_MEM64 = 1;
+const BIG64 = process.env.GEX_BIG64 === '1';
+if (BIG64) globalThis.GEX_BIG64 = 1;
 const SHIM_INFIX = ARCH_INFIX + (MEM64 ? '.m64' : '');
 
 // The host runs on the main thread; give it the attach-trace flag too so
@@ -545,6 +547,27 @@ function snapRead(dir) {
   return { kernel, memories, stores, meta };
 }
 
+// GEX_GL_ADDON=<path> (or GEX_GL_NATIVE=1): serve /dev/gex-gl in-process
+// through `gex_node_gl.node` (metalgldrv on macOS, Mesa on Linux).
+let glAddon = null;
+let glChannel = undefined;
+let glServer = null;
+if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
+  const addonPath = process.env.GEX_GL_ADDON
+    || resolve(process.env.CARGO_TARGET_DIR || 'target', 'release/gex_node_gl.node');
+  const mod = { exports: {} };
+  process.dlopen(mod, addonPath);
+  glAddon = mod.exports;
+  glChannel = makeGlChannel();
+  glServer = serveGl({
+    submit(asMemory, ring, client) {
+      return glAddon.glSubmit(new Uint8Array(asMemory.buffer), ring, client);
+    },
+  }, glChannel);
+} else if (process.env.GEX_GL_CHANNEL === '1') {
+  glChannel = makeGlChannel();
+}
+
 const host = new ProcessHost({
   makeWorker: SINGLE ? () => new FiberWorker() : () => new Worker(new URL('./worker.mjs', import.meta.url),
     // GEX_CPU_PROF=<dir>: write a V8 CPU profile per Worker, to see where the
@@ -604,10 +627,9 @@ const host = new ProcessHost({
     // GEX_DENSE=0: classic per-slot dispatch tables (gex_emit::dense off).
     dense: process.env.GEX_DENSE === '0' ? false : process.env.GEX_DENSE === '2' ? 2 : undefined,
     mem64: MEM64,
-    // GEX_GL_CHANNEL=1: every process gets a GL ring, as a page with
-    // `gl: 'compositor'` gives them before its compositor starts Mesa: the
-    // guest has /dev/gex-gl, and nothing answers a batch sent into it.
-    glChannel: process.env.GEX_GL_CHANNEL === '1' ? makeGlChannel() : undefined,
+    // GEX_GL_CHANNEL=1: every process gets a GL ring; GEX_GL_ADDON / GEX_GL_NATIVE=1
+    // serves it on the host GPU (metalgldrv on macOS, Mesa on Linux).
+    glChannel,
     // GEX_TEST_BREAK_STACK_GUARD=1: each Worker's shim stack guard broken at
     // its start (a test-only switch).
     testBreakStackGuard: process.env.GEX_TEST_BREAK_STACK_GUARD === '1' || undefined,
@@ -993,6 +1015,7 @@ try {
 // `process.exitCode`, not `process.exit`: the guest's output goes through
 // `process.stdout`/`process.stderr` (async when a pipe), and `process.exit`
 // does not wait for them to drain. Setting the code lets node finish the writes.
+if (glServer) glServer.stop();
 if (SINGLE && process.env.GEX_SINGLE_STATS) {
   process.stderr.write(`[single] fibers ${FiberWorker.count}, sched ${JSON.stringify(sched.stats)}\n`);
 }

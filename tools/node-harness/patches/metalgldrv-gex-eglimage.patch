@@ -1,0 +1,245 @@
+diff --git a/src/egl/egl.mm b/src/egl/egl.mm
+index 30660af..26b8b6c 100644
+--- a/src/egl/egl.mm
++++ b/src/egl/egl.mm
+@@ -197,7 +197,8 @@ EGLAPI_EXPORT const char* EGLAPIENTRY eglQueryString(EGLDisplay dpy, EGLint name
+     case EGL_EXTENSIONS:
+         return "EGL_KHR_create_context EGL_KHR_create_context_no_error EGL_KHR_surfaceless_context "
+                "EGL_KHR_get_all_proc_addresses EGL_KHR_no_config_context EGL_KHR_fence_sync "
+-               "EGL_KHR_gl_colorspace EGL_EXT_create_context_robustness EGL_KHR_context_flush_control";
++               "EGL_KHR_gl_colorspace EGL_EXT_create_context_robustness EGL_KHR_context_flush_control "
++               "EGL_KHR_wait_sync EGL_KHR_image_base EGL_KHR_image EGL_KHR_gl_texture_2D_image";
+     default: return fail(EGL_BAD_PARAMETER, (const char*)nullptr);
+     }
+ }
+@@ -637,10 +638,44 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttrib(EGLDisplay dpy, EGLSync sy
+ 
+ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) { return EGL_TRUE; }
+ 
++// EGLImage: EGL_GL_TEXTURE_2D sources (EGL_KHR_gl_texture_2D_image); see api_texture.mm.
++namespace mgl {
++struct EglImage;
++EglImage* eglImageCreateFromTexture2D(Context* ctx, GLuint name, int level, int* eglError);
++bool eglImageDestroy(void* image);
++}  // namespace mgl
++
+ EGLAPI_EXPORT EGLImage EGLAPIENTRY eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib* attrib_list) {
+-    return fail(EGL_BAD_PARAMETER, EGL_NO_IMAGE);
++    if (!validDisplay(dpy)) return EGL_NO_IMAGE;
++    if (target != EGL_GL_TEXTURE_2D) return fail(EGL_BAD_PARAMETER, EGL_NO_IMAGE);
++    EGLContextImpl* c;
++    {
++        std::lock_guard<std::mutex> g(g_display.mutex);
++        c = contextFromHandle(ctx);
++    }
++    if (!c) return fail(EGL_BAD_CONTEXT, EGL_NO_IMAGE);
++    int level = 0;
++    for (const EGLAttrib* a = attrib_list; a && *a != EGL_NONE; a += 2) {
++        if (a[0] == EGL_GL_TEXTURE_LEVEL) level = (int)a[1];
++        else if (a[0] == EGL_IMAGE_PRESERVED) {}
++        else return fail(EGL_BAD_PARAMETER, EGL_NO_IMAGE);
++    }
++    int err = EGL_SUCCESS;
++    void* img = mgl::eglImageCreateFromTexture2D(c->ctx.get(), (GLuint)(uintptr_t)buffer, level, &err);
++    if (!img) return fail(err, EGL_NO_IMAGE);
++    return (EGLImage)img;
+ }
+-EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroyImage(EGLDisplay dpy, EGLImage image) { return fail(EGL_BAD_PARAMETER, EGL_FALSE); }
++EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroyImage(EGLDisplay dpy, EGLImage image) {
++    if (!validDisplay(dpy)) return EGL_FALSE;
++    return mgl::eglImageDestroy(image) ? EGL_TRUE : fail(EGL_BAD_PARAMETER, EGL_FALSE);
++}
++EGLAPI_EXPORT EGLImageKHR EGLAPIENTRY eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint* attrib_list) {
++    std::vector<EGLAttrib> attrs;
++    for (const EGLint* a = attrib_list; a && *a != EGL_NONE; a += 2) { attrs.push_back(a[0]); attrs.push_back(a[1]); }
++    attrs.push_back(EGL_NONE);
++    return (EGLImageKHR)eglCreateImage(dpy, ctx, target, buffer, attrs.data());
++}
++EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) { return eglDestroyImage(dpy, (EGLImage)image); }
+ 
+ // KHR aliases
+ EGLAPI_EXPORT EGLSyncKHR EGLAPIENTRY eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint* attrib_list) {
+@@ -650,6 +685,17 @@ EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKH
+ EGLAPI_EXPORT EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {
+     return eglClientWaitSync(dpy, (EGLSync)sync, flags, timeout);
+ }
++EGLAPI_EXPORT EGLBoolean EGLAPIENTRY eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attribute, EGLint* value) {
++    EGLAttrib v = 0;
++    if (!eglGetSyncAttrib(dpy, (EGLSync)sync, attribute, &v)) return EGL_FALSE;
++    *value = (EGLint)v;
++    return EGL_TRUE;
++}
++// EGL_KHR_wait_sync: one Metal queue runs every context's work in submission order, so a server wait on a
++// fence already submitted is satisfied once this context's later work is queued (as eglWaitSync).
++EGLAPI_EXPORT EGLint EGLAPIENTRY eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags) {
++    return eglWaitSync(dpy, (EGLSync)sync, flags);
++}
+ 
+ extern "C" __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) __attribute__((visibility("default")));
+ 
+@@ -669,6 +715,7 @@ const EGLProc kEGLProcs[] = {
+     P(eglBindTexImage), P(eglReleaseTexImage), P(eglCopyBuffers), P(eglCreatePbufferFromClientBuffer), P(eglCreateSync),
+     P(eglDestroySync), P(eglClientWaitSync), P(eglGetSyncAttrib), P(eglWaitSync), P(eglCreateImage), P(eglDestroyImage),
+     P(eglCreateSyncKHR), P(eglDestroySyncKHR), P(eglClientWaitSyncKHR), P(eglGetProcAddress),
++    P(eglGetSyncAttribKHR), P(eglWaitSyncKHR), P(eglCreateImageKHR), P(eglDestroyImageKHR),
+ };
+ #undef P
+ }  // namespace
+diff --git a/src/gl/api_texture.mm b/src/gl/api_texture.mm
+index fb71983..94fbe56 100644
+--- a/src/gl/api_texture.mm
++++ b/src/gl/api_texture.mm
+@@ -2401,3 +2401,137 @@ API void APIENTRY glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, vo
+     if (!t) return;
+     *params = t->appleRangePointer;
+ }
++
++// ---------------------------------------------------------------------------
++// EGLImage (EGL_KHR_image_base + EGL_KHR_gl_texture_2D_image, GL_OES_EGL_image)
++// for gex's gfxstream host: a 2D texture level of one context, shared with
++// contexts of any share group. The image keeps the source Texture object alive;
++// a target texture becomes a single-level view of it (and so follows the
++// source's Metal storage, as texture views do), a target renderbuffer takes a
++// Metal view of the level.
++// ---------------------------------------------------------------------------
++#include <mutex>
++#include <set>
++namespace mgl {
++struct EglImage {
++    Ref<Texture> root;  // the storage owner (a view's parent when the source was a view)
++    int level = 0;      // level in root
++    int layer = 0;
++};
++namespace {
++std::mutex g_imageMutex;
++std::set<EglImage*> g_images;
++EglImage* liveImage(void* p) {
++    std::lock_guard<std::mutex> g(g_imageMutex);
++    return g_images.count((EglImage*)p) ? (EglImage*)p : nullptr;
++}
++}  // namespace
++
++// Returns nullptr and *eglError (EGL_BAD_PARAMETER / EGL_BAD_MATCH) on failure.
++EglImage* eglImageCreateFromTexture2D(Context* ctx, GLuint name, int level, int* eglError) {
++    *eglError = 0x300C;  // EGL_BAD_PARAMETER
++    if (!ctx || name == 0 || level < 0 || level >= Texture::kMaxLevels) return nullptr;
++    std::lock_guard<std::recursive_mutex> g(ctx->share->mutex);
++    Texture* t = ctx->share->textures.get(name);
++    if (!t || t->target != GL_TEXTURE_2D) { *eglError = 0x3009; return nullptr; }  // EGL_BAD_MATCH
++    if (!t->levels[0][level].defined()) { *eglError = 0x3009; return nullptr; }
++    if (!ensureTextureStorage(ctx, t) || !t->mtl) { *eglError = 0x3009; return nullptr; }
++    auto* img = new EglImage();
++    if (t->viewParent) {
++        img->root = t->viewParent;
++        img->level = t->viewMinLevel + level;
++        img->layer = t->viewMinLayer;
++    } else {
++        img->root = t;
++        img->level = level;
++    }
++    std::lock_guard<std::mutex> g2(g_imageMutex);
++    g_images.insert(img);
++    *eglError = 0x3000;  // EGL_SUCCESS
++    return img;
++}
++
++bool eglImageDestroy(void* p) {
++    std::lock_guard<std::mutex> g(g_imageMutex);
++    auto it = g_images.find((EglImage*)p);
++    if (it == g_images.end()) return false;
++    delete *it;
++    g_images.erase(it);
++    return true;
++}
++}  // namespace mgl
++
++static void imageTargetTexture(Context* ctx, GLenum target, void* image) {
++    // GL_TEXTURE_EXTERNAL_OES (0x8D65) samples like a 2D texture here.
++    if (target != GL_TEXTURE_2D && target != 0x8D65) return ctx->setError(GL_INVALID_ENUM);
++    EglImage* img = liveImage(image);
++    if (!img) return ctx->setError(GL_INVALID_OPERATION, "not an EGLImage");
++    Texture* t = ctx->boundTexture(GL_TEXTURE_2D);
++    if (!t) return ctx->setError(GL_INVALID_OPERATION);
++    Texture* root = img->root.get();
++    if (!ensureTextureStorage(ctx, root) || !root->mtl) return ctx->setError(GL_INVALID_OPERATION, "EGLImage source has no storage");
++    TexImageLevel L = root->levels[0][img->level];
++    if (!L.defined() || !L.fmt) return ctx->setError(GL_INVALID_OPERATION, "EGLImage source level undefined");
++    if (t->mtl) ctx->dev->retainUntil(t->mtl, std::max(t->lastUse, t->lastGpuWrite));
++    t->dropViews();
++    t->target = GL_TEXTURE_2D;
++    t->viewParent = root;
++    t->viewMinLevel = img->level;
++    t->viewNumLevels = 1;
++    t->viewMinLayer = img->layer;
++    t->viewNumLayers = 1;
++    t->immutable = true;
++    t->immutableLevels = 1;
++    t->viewImmutableLevels = 1;
++    t->specVersion++;
++    for (int l = 0; l < Texture::kMaxLevels; l++)
++        for (int face = 0; face < 6; face++) t->levels[face][l] = TexImageLevel();
++    L.depth = 1;
++    t->levels[0][0] = L;
++    t->mtl = [root->mtl newTextureViewWithPixelFormat:root->storageFmt->mtl textureType:MTLTextureType2D
++                                               levels:NSMakeRange(img->level, 1) slices:NSMakeRange(img->layer, 1)];
++    t->storageFmt = root->storageFmt;
++    t->storageLevels = 1;
++    t->storageW = std::max(1, root->storageW >> img->level);
++    t->storageH = std::max(1, root->storageH >> img->level);
++    t->storageD = 1;
++    t->storageLayers = 1;
++    t->storageDirty = false;
++    t->samples = root->samples;
++    t->baseLevel = 0;
++    if (ctx->drawFb) ctx->drawFb->version++;
++    if (ctx->readFb) ctx->readFb->version++;
++    ctx->passDirty = true;
++}
++
++API void APIENTRY glEGLImageTargetTexture2DOES(GLenum target, void* image) {
++    MGL_CTX();
++    imageTargetTexture(ctx, target, image);
++}
++
++API void APIENTRY glEGLImageTargetRenderbufferStorageOES(GLenum target, void* image) {
++    MGL_CTX();
++    if (target != GL_RENDERBUFFER) return ctx->setError(GL_INVALID_ENUM);
++    if (!ctx->renderbuffer) return ctx->setError(GL_INVALID_OPERATION);
++    EglImage* img = liveImage(image);
++    if (!img) return ctx->setError(GL_INVALID_OPERATION, "not an EGLImage");
++    Texture* root = img->root.get();
++    if (!ensureTextureStorage(ctx, root) || !root->mtl) return ctx->setError(GL_INVALID_OPERATION, "EGLImage source has no storage");
++    const FormatInfo* f = root->storageFmt;
++    if (!f || !f->renderable || !(root->mtl.usage & MTLTextureUsageRenderTarget))
++        return ctx->setError(GL_INVALID_OPERATION, "EGLImage format is not renderable");
++    Renderbuffer* rb = ctx->renderbuffer.get();
++    if (rb->mtl) ctx->dev->releaseAfter(rb->mtl, rb->lastUse);
++    if (rb->linearView) ctx->dev->retainUntil(rb->linearView, rb->lastUse);
++    rb->linearView = nil;
++    rb->mtl = [root->mtl newTextureViewWithPixelFormat:f->mtl textureType:MTLTextureType2D
++                                                levels:NSMakeRange(img->level, 1) slices:NSMakeRange(img->layer, 1)];
++    rb->internalFormat = root->levels[0][img->level].internalFormat;
++    rb->fmt = f;
++    rb->width = std::max(1, root->storageW >> img->level);
++    rb->height = std::max(1, root->storageH >> img->level);
++    rb->samples = 0;
++    if (ctx->drawFb) ctx->drawFb->version++;
++    if (ctx->readFb) ctx->readFb->version++;
++    ctx->passDirty = true;
++}
+diff --git a/src/gl/procs.cpp b/src/gl/procs.cpp
+index 25fe0d4..aa0cd17 100644
+--- a/src/gl/procs.cpp
++++ b/src/gl/procs.cpp
+@@ -10,7 +10,11 @@ extern "C" void APIENTRY glFlushRenderAPPLE(void);
+ extern "C" void APIENTRY glSwapAPPLE(void);
+ extern "C" void APIENTRY glPointSizePointerAPPLE(GLenum type, GLsizei stride, const void* pointer);
+ extern "C" void APIENTRY glVertexPointSizefAPPLE(GLfloat size);
++extern "C" void APIENTRY glEGLImageTargetTexture2DOES(GLenum target, void* image);
++extern "C" void APIENTRY glEGLImageTargetRenderbufferStorageOES(GLenum target, void* image);
+ static const mgl_proc_entry kExtraProcs[] = {
++    {"glEGLImageTargetRenderbufferStorageOES", (void (*)(void))&glEGLImageTargetRenderbufferStorageOES},
++    {"glEGLImageTargetTexture2DOES", (void (*)(void))&glEGLImageTargetTexture2DOES},
+     {"glFinishRenderAPPLE", (void (*)(void))&glFinishRenderAPPLE},
+     {"glFlushRenderAPPLE", (void (*)(void))&glFlushRenderAPPLE},
+     {"glPointSizePointerAPPLE", (void (*)(void))&glPointSizePointerAPPLE},

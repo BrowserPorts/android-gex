@@ -24,15 +24,27 @@ cd "$(dirname "$0")/../.."
 # layouts, signal frame) into `.x86`-infixed artefacts beside the AArch64 ones.
 ARCH_FEATURES=""
 INFIX=""
-TDIR=target/shared-kernel
-if [ "${GEX_ARCH:-}" = "x86" ]; then
-    ARCH_FEATURES="--features x86"
-    INFIX=".x86"
-    TDIR=target/shared-kernel-x86
+# `GEX_BIG64=1`: 64 GiB memory64 address space (for patched Node / V8 hosts).
+P64=$(((16 << 30) / 65536))
+BIG64_FEAT=""
+if [ "${GEX_BIG64:-}" = "1" ]; then
+    P64=$(((64 << 30) / 65536))
+    BIG64_FEAT="big64"
 fi
+# Build into `${CARGO_TARGET_DIR:-target}` so offloaded build volumes work.
+TROOT="${CARGO_TARGET_DIR:-target}"
+TDIR="$TROOT/shared-kernel"
+if [ "${GEX_ARCH:-}" = "x86" ]; then
+    ARCH_FEATURES="x86"
+    INFIX=".x86"
+    TDIR="$TROOT/shared-kernel-x86"
+fi
+[ "${GEX_BIG64:-}" = "1" ] && TDIR="${TDIR}-big64"
+ALL_FEATURES="${ARCH_FEATURES}${BIG64_FEAT:+${ARCH_FEATURES:+,}$BIG64_FEAT}"
 # What this is built from, taken now, before the build: written beside it as
 # runtime/files/out/gex/.inputs once it is installed (runtime/files/build-inputs.mjs).
-INPUTS_KEY=$(node runtime/files/build-inputs.mjs key gex_kernel$INFIX)
+NODE=${GEX_NODE:-node}
+INPUTS_KEY=$("$NODE" runtime/files/build-inputs.mjs key gex_kernel$INFIX)
 OUT=$TDIR/wasm32-unknown-unknown/release/gex_kernel_wasm.wasm
 # A shared memory carries its maximum in its *type*, so the host's memory and
 # this module must agree on it exactly. The linker defaults the maximum to the
@@ -61,7 +73,7 @@ RUSTFLAGS="$REMAP -C link-arg=--import-memory \
   -C link-arg=--export=__tls_align \
   -C target-feature=+atomics,+bulk-memory,+mutable-globals" \
   cargo +nightly build -p gex-kernel-wasm --target wasm32-unknown-unknown \
-    --release -Z build-std=std,panic_abort --target-dir $TDIR $ARCH_FEATURES
+    --release -Z build-std=std,panic_abort --target-dir "$TDIR" ${ALL_FEATURES:+--features "$ALL_FEATURES"}
 # Twice, differing only in whether the *process* memory it reaches into is
 # shared. Its own memory is always shared -- that is the point of it. But a
 # process is shared only between its threads, and a process that is one Worker
@@ -95,20 +107,17 @@ RUSTFLAGS="$REMAP -C link-arg=--import-memory \
 # wasm32 server beside a 64-bit memory's loader, or the X server under
 # `?mem64=1`), the second to start read the first's state wrong. Minimum 0
 # for both: the empty one has no pages.
-P64=$(((16 << 30) / 65536))
-ADD_MEMORY_MORE=1 node hosts/kernel/add-memory.mjs "$OUT" "$OUT.p32" env process 0 1
-node hosts/kernel/add-memory.mjs "$OUT.p32" runtime/files/out/gex/gex_kernel$INFIX.wasm env process64 0 1 $P64 64
-ADD_MEMORY_MORE=1 node hosts/kernel/add-memory.mjs "$OUT" "$OUT.p32" env process 0 0
-node hosts/kernel/add-memory.mjs "$OUT.p32" runtime/files/out/gex/gex_kernel$INFIX.plain.wasm env process64 0 0 $P64 64
+ADD_MEMORY_MORE=1 "$NODE" hosts/kernel/add-memory.mjs "$OUT" "$OUT.p32" env process 0 1
+"$NODE" hosts/kernel/add-memory.mjs "$OUT.p32" runtime/files/out/gex/gex_kernel$INFIX.wasm env process64 0 1 $P64 64
+ADD_MEMORY_MORE=1 "$NODE" hosts/kernel/add-memory.mjs "$OUT" "$OUT.p32" env process 0 0
+"$NODE" hosts/kernel/add-memory.mjs "$OUT.p32" runtime/files/out/gex/gex_kernel$INFIX.plain.wasm env process64 0 0 $P64 64
 rm -f "$OUT.p32"
 
 # The `.m64` name a 64-bit memory's page loads (runtime.js, run-node.mjs):
-# the same module, since it serves both flavours.
-if [ -n "$ARCH_FEATURES" ]; then
-    cp runtime/files/out/gex/gex_kernel$INFIX.wasm runtime/files/out/gex/gex_kernel$INFIX.m64.wasm
-fi
+# the same module, since it serves both flavours (aarch64 and x86-64 alike).
+cp runtime/files/out/gex/gex_kernel$INFIX.wasm runtime/files/out/gex/gex_kernel$INFIX.m64.wasm
 
-node runtime/files/build-inputs.mjs stamp runtime/files/out/gex "gex_kernel$INFIX=$INPUTS_KEY"
+"$NODE" runtime/files/build-inputs.mjs stamp runtime/files/out/gex "gex_kernel$INFIX=$INPUTS_KEY"
 
 # And gex's pages, a copy of runtime/files/out that would otherwise keep
 # serving the module that was here a moment ago.

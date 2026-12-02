@@ -43,7 +43,7 @@ const TEST_KEEP_PROBE = !!(globalThis.process?.env?.GEX_TEST_KEEP_PROBE);
 /** A test-only switch: both rooms this small, so one unit's
  *  install outruns a sleeping thread's table. */
 const ftabSpareTest = () => Number(globalThis.GEX_TEST_FTAB_SPARE ?? globalThis.process?.env?.GEX_TEST_FTAB_SPARE ?? 0);
-const LIMIT64_BYTES = 16 * 2 ** 30;
+const LIMIT64_BYTES = ((globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1') ? 64 : 16) * 2 ** 30;
 /** The smallest module a Worker hands its siblings compiled (`Gex#offerModule`).
  *  Below it a sibling compiles the bytes itself: at most a few milliseconds. */
 const RELAY_MIN_BYTES = 256 * 1024;

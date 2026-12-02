@@ -1,0 +1,76 @@
+diff --git a/deps/v8/src/wasm/wasm-limits.h b/deps/v8/src/wasm/wasm-limits.h
+index 4f32fe13..ef772af9 100644
+--- a/deps/v8/src/wasm/wasm-limits.h
++++ b/deps/v8/src/wasm/wasm-limits.h
+@@ -23,7 +23,14 @@ namespace v8::internal::wasm {
+ // The spec limits are defined in
+ // https://webassembly.github.io/spec/js-api/index.html#limits.
+ constexpr size_t kSpecMaxMemory32Pages = 65'536;  // 4GB
+-constexpr size_t kSpecMaxMemory64Pages = 262'144;  // 16GB
++// gex: raised from the JS-API's 262'144 (16 GiB) so a 64 GiB memory64
++// ("big64") can be declared and allocated. Override with
++// -DV8_GEX_MAX_MEM64_PAGES=<pages>; keep it a power of two (the arm64
++// bounds-check fast path compares against kMaxMemory64Size directly).
++#ifndef V8_GEX_MAX_MEM64_PAGES
++#define V8_GEX_MAX_MEM64_PAGES 1'048'576  // 64 GiB
++#endif
++constexpr size_t kSpecMaxMemory64Pages = V8_GEX_MAX_MEM64_PAGES;
+ 
+ // The following limits are imposed by V8 on WebAssembly modules.
+ // The limits are agreed upon with other engines for consistency.
+@@ -44,7 +51,7 @@ constexpr size_t kV8MaxWasmMemory32Pages = kSystemPointerSize == 4
+                                                : 65'536;  // = 4 GiB
+ constexpr size_t kV8MaxWasmMemory64Pages = kSystemPointerSize == 4
+                                                ? 32'767    // = 2 GiB - 64Kib
+-                                               : 262'144;  // = 16 GiB
++                                               : V8_GEX_MAX_MEM64_PAGES;
+ constexpr size_t kV8MaxWasmModuleSize = 1024 * 1024 * 1024;  // = 1 GiB
+ constexpr size_t kV8MaxWasmFunctionSize = 7'654'321;
+ constexpr size_t kV8MaxWasmFunctionLocals = 50'000;
+diff --git a/lib/module.js b/lib/module.js
+index 60ba0803..e919e2a4 100644
+--- a/lib/module.js
++++ b/lib/module.js
+@@ -27,6 +27,42 @@ Module.flushCompileCache = flushCompileCache;
+ Module.getCompileCacheDir = getCompileCacheDir;
+ Module.stripTypeScriptTypes = stripTypeScriptTypes;
+ 
++// gex fork: compile a WebAssembly.Module from bytes through the compile cache
++// (module.enableCompileCache() / NODE_COMPILE_CACHE). The entry is keyed by a
++// SHA-256 of the wire bytes; V8 flags are covered by the cache directory's
++// version tag and by V8's own check on deserialization. Without an enabled
++// cache this is just `new WebAssembly.Module(bytes, options)`.
++// `module.compileWasmCached.lastResult` is 'hit', 'miss' or 'disabled'.
++// For a complete (all-TurboFan) cache, run with
++// --no-liftoff --no-wasm-lazy-compilation.
++Module.compileWasmCached = function compileWasmCached(bytes, options = {}) {
++  const { WebAssembly } = globalThis;
++  const { isAnyArrayBuffer, isArrayBufferView } = require('internal/util/types');
++  let view;
++  if (isAnyArrayBuffer(bytes)) view = new Uint8Array(bytes);
++  else if (isArrayBufferView(bytes)) {
++    view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
++  } else {
++    const { ERR_INVALID_ARG_TYPE } = require('internal/errors').codes;
++    throw new ERR_INVALID_ARG_TYPE('bytes', ['ArrayBuffer', 'ArrayBufferView'], bytes);
++  }
++  const {
++    getWasmCompileCacheEntry,
++    saveWasmCompileCacheEntry,
++  } = internalBinding('modules');
++  const { createHash } = require('crypto');
++  const key = `wasm-bytes:sha256:${createHash('sha256').update(view).digest('hex')}`;
++  const entry = getWasmCompileCacheEntry(view, key, options);
++  if (entry?.module !== undefined) {
++    compileWasmCached.lastResult = 'hit';
++    return entry.module;
++  }
++  const compiled = new WebAssembly.Module(view, options);
++  if (entry !== undefined) saveWasmCompileCacheEntry(entry.external, compiled);
++  compileWasmCached.lastResult = entry === undefined ? 'disabled' : 'miss';
++  return compiled;
++};
++
+ // SourceMap APIs
+ Module.findSourceMap = findSourceMap;
+ Module.SourceMap = SourceMap;
