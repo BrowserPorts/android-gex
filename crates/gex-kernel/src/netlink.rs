@@ -916,6 +916,73 @@ impl Socket {
         s
     }
 
+    /// Describe a netlink socket for carrying across `fork` into another Worker.
+    pub fn describe(&self) -> String {
+        let st = self.state();
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            self.protocol,
+            self.kind,
+            self.opener.pid,
+            self.opener.uid,
+            self.opener.gid,
+            self.opener.net_admin as u8,
+            self.opener.sys_admin as u8,
+            st.bound as u8,
+            st.portid,
+            st.groups,
+            st.connected as u8,
+            st.dst_portid,
+            st.dst_group,
+            st.passcred as u8,
+            st.no_enobufs as u8,
+            st.cap_ack as u8,
+            st.rcvbuf,
+            st.sndbuf,
+        )
+    }
+
+    /// Reconstruct a carried netlink socket in a child Worker.
+    pub fn adopt_carried(spec: &str) -> Option<Arc<Socket>> {
+        let mut p = spec.split(':');
+        let protocol: u32 = p.next()?.parse().ok()?;
+        let kind: u32 = p.next()?.parse().ok()?;
+        let opener = Sender {
+            pid: p.next()?.parse().ok()?,
+            uid: p.next()?.parse().ok()?,
+            gid: p.next()?.parse().ok()?,
+            net_admin: p.next()?.parse::<u8>().ok()? != 0,
+            sys_admin: p.next()?.parse::<u8>().ok()? != 0,
+        };
+        let bound = p.next()?.parse::<u8>().ok()? != 0;
+        let portid: u32 = p.next()?.parse().ok()?;
+        let groups: u32 = p.next()?.parse().ok()?;
+        let connected = p.next()?.parse::<u8>().ok()? != 0;
+        let dst_portid: u32 = p.next()?.parse().ok()?;
+        let dst_group: u32 = p.next()?.parse().ok()?;
+        let passcred = p.next()?.parse::<u8>().ok()? != 0;
+        let no_enobufs = p.next()?.parse::<u8>().ok()? != 0;
+        let cap_ack = p.next()?.parse::<u8>().ok()? != 0;
+        let rcvbuf: u32 = p.next()?.parse().ok()?;
+        let sndbuf: u32 = p.next()?.parse().ok()?;
+        let s = Socket::new(protocol, kind, opener);
+        {
+            let mut st = s.state();
+            st.bound = bound;
+            st.portid = portid;
+            st.groups = groups;
+            st.connected = connected;
+            st.dst_portid = dst_portid;
+            st.dst_group = dst_group;
+            st.passcred = passcred;
+            st.no_enobufs = no_enobufs;
+            st.cap_ack = cap_ack;
+            st.rcvbuf = rcvbuf;
+            st.sndbuf = sndbuf;
+        }
+        Some(s)
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

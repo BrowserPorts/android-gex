@@ -344,8 +344,8 @@ export function processMemories(mem, is64 = false, spare = null) {
  * on one slot before). Each kind runs at most one instance at a time
  * (fs-opened.js asks one at a time).
  */
-export const HELPER_STACKS = Object.freeze({ tty: 0, hostx: 1, fsOpened: 2 });
-export const HELPER_STACK_COUNT = 3;
+export const HELPER_STACKS = Object.freeze({ tty: 0, hostx: 1, fsOpened: 2, hostFwd: 3 });
+export const HELPER_STACK_COUNT = 4;
 
 /** The stack top of helper `kind` (a `HELPER_STACKS` key) in kernel `k`. */
 export function helperStackTop(k, kind) {

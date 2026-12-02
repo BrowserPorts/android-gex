@@ -348,6 +348,40 @@ impl Socket {
     pub fn connected(&self) -> bool {
         matches!(self.lock().state, State::Connected { .. })
     }
+
+    /// Describe a socket for carrying across `fork` into another Worker.
+    pub fn describe(&self) -> String {
+        let inner = self.lock();
+        let state = match inner.state {
+            State::Unconnected => 0u8,
+            State::Listening => 1,
+            State::Connected { .. } => 2,
+            State::Shut { .. } => 3,
+        };
+        let port = inner.port.map_or(VMADDR_PORT_ANY, |p| p);
+        format!("{state}:{}:{port}", inner.cid)
+    }
+
+    /// Reconstruct a carried socket in a child Worker.
+    pub fn adopt_carried(spec: &str) -> Option<Arc<Socket>> {
+        let mut parts = spec.split(':');
+        let st: u8 = parts.next()?.parse().ok()?;
+        let cid: u32 = parts.next()?.parse().ok()?;
+        let port_raw: u32 = parts.next()?.parse().ok()?;
+        let port = (port_raw != VMADDR_PORT_ANY).then_some(port_raw);
+        let state = match st {
+            0 => State::Unconnected,
+            1 => State::Listening,
+            _ => return None,
+        };
+        if let Some(p) = port {
+            let _ = BOUND.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
+        }
+        Some(Arc::new(Socket {
+            inner: Mutex::new(Inner { state, port, cid }),
+            queue: crate::wait::Queue::new(),
+        }))
+    }
 }
 
 impl Drop for Socket {

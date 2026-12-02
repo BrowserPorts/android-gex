@@ -11611,6 +11611,12 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
             return Some(format!("dgram:{dup}"));
         }
     }
+    if let Some(vs) = Arc::clone(&file.handle).as_vsock() {
+        return Some(format!("vsock:{}", vs.describe()));
+    }
+    if let Some(nl) = Arc::clone(&file.handle).as_netlink() {
+        return Some(format!("netlink:{}", nl.describe()));
+    }
     // A process descriptor, by its pid; a fork's child does not get the one
     // its parent made for it in the same `clone` (`forget_own_pidfds`).
     if let Some(pid) = file.handle.pidfd() {
@@ -11891,6 +11897,12 @@ fn rebuild_carried(
     } else if let Some(pid) = path.strip_prefix("pidfd:").and_then(|p| p.parse::<i32>().ok()) {
         let procs = global_procs().ok_or("no global kernel")?;
         gex_kernel::pidfd::open_file(pid, &procs, flags & oflags::O_NONBLOCK != 0)
+    } else if let Some(rest) = path.strip_prefix("vsock:") {
+        let vs = gex_kernel::vsock::Socket::adopt_carried(rest).ok_or("bad vsock")?;
+        OpenFile::new(vs, "socket:[vsock]".to_string(), flags, true, true)
+    } else if let Some(rest) = path.strip_prefix("netlink:") {
+        let nl = gex_kernel::netlink::Socket::adopt_carried(rest).ok_or("bad netlink")?;
+        OpenFile::new(nl, "socket:[netlink]".to_string(), flags, true, true)
     } else if let Some(rest) = path.strip_prefix("mntns:") {
         global_root().ok_or("no global kernel")?;
         let (h, id) = rest.split_once(':').ok_or("bad mntns name")?;
@@ -16458,6 +16470,11 @@ fn killed(signal: i32, at: u64) -> i32 {
         // what raised it.
         trace_line(&format!("[gex] pid {pid} ended by signal {signal} (a write with no reader)\n"));
     } else {
+    if signal == 6 {
+        if let Some(msg) = abort_message(home) {
+            warn_line(&format!("[gex] pid {pid} crashed: SIGABRT ({msg})\n"));
+        }
+    }
     warn_line(&format!(
         "[gex] pid {} killed by signal {}{from} at pc={at:#x} {}\n  sent by: {}\n  stderr: {}\n  threads:{}\n  \
          this thread:{}\n  last calls (this thread):{}\n  address space:{}\n  futexes:{}",
@@ -16491,6 +16508,35 @@ fn killed(signal: i32, at: u64) -> i32 {
     ));
     }
     exit_process(-signal)
+}
+
+/// Read bionic's `android_set_abort_message` VMA (`[anon:abort message]`)
+/// when a process dies of `SIGABRT`.
+fn abort_message(home: &sigs::Home) -> Option<String> {
+    const MAGIC: [u64; 2] = [0xb18e_4088_6ac3_88f0, 0xc6df_ba75_5a1d_e0b5];
+    let (start, end) = home
+        .mm()
+        .lock()
+        .vmas()
+        .iter()
+        .find(|v| v.anon_name.as_deref() == Some("abort message"))
+        .map(|v| (v.start, v.end))?;
+    let len = end.saturating_sub(start) as usize;
+    if len < 24 {
+        return None;
+    }
+    let gm = guest();
+    if gm.read_u64(start).ok()? != MAGIC[0] || gm.read_u64(start + 8).ok()? != MAGIC[1] {
+        return None;
+    }
+    let size = (gm.read_u64(start + 16).ok()? as usize).min(len);
+    if size < 24 {
+        return None;
+    }
+    let text_len = (size - 24).min(2048);
+    let buf = gm.read(start + 24, text_len).ok()?;
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(format!("abort message: {}", String::from_utf8_lossy(&buf[..nul]).trim_end()))
 }
 
 /// Who made the fatal signal pending, as its delivery found it

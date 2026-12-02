@@ -43,12 +43,15 @@
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
 import { accessSync, appendFileSync, closeSync, constants as fsc, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { ProcessHost } from './host.mjs';
 import { enableSingle, FiberWorker, sched } from './single.mjs';
-import { spareMemories } from './lazy-fetch.mjs';
+import { helperStackTop, kernelThread, lazyFetch, processMemories, spareMemories } from './lazy-fetch.mjs';
+import { blockIo } from './blocks.mjs';
+import { pageFs } from './page-fs.mjs';
 import { pageHosts } from './page-host.mjs';
 import { envOptions } from './options.mjs';
 import { makeGlChannel, serveGl } from './gl-bridge.mjs';
@@ -961,6 +964,150 @@ if (process.env.GEX_MEMSTATS) {
     process.stderr.write(`[memstats] t=${((Date.now() - t0) / 1000).toFixed(0)}s rss=${mib(m.rss)}MiB heap=${mib(m.heapUsed)}MiB external=${mib(m.external)}MiB arrayBuffers=${mib(m.arrayBuffers)}MiB\n`);
   }, every).unref();
 }
+
+// GEX_HOST_FORWARD=PORT[:GUEST_PORT],...: listen on 127.0.0.1:PORT and forward
+// each host TCP connection to the guest's loopback listener (`\0gex-tcp:PORT`)
+// in the global kernel.
+const hostForwards = [];
+const hostForwardConns = new Set();
+if (process.env.GEX_HOST_FORWARD && kernel) {
+  let fwdK = null;
+  let fwdScratch = null;
+  const ptr = (off) => (MEM64 ? BigInt(off) : off);
+  const ensureKernel = () => {
+    if (fwdK) return fwdK;
+    fwdScratch = new WebAssembly.Memory(MEM64
+      ? { address: 'i64', initial: 2n, maximum: 2n, shared: SHARED }
+      : { initial: 2, maximum: 2, shared: SHARED });
+    const inst = new WebAssembly.Instance(kernel.module, {
+      env: {
+        memory: kernel.memory,
+        ...processMemories(fwdScratch, MEM64, kernel.spare),
+        lazy_fetch: lazyFetch(kernel.memory),
+        block_io: blockIo(kernel.memory),
+        page_fs: pageFs(kernel.memory),
+      },
+    });
+    fwdK = inst.exports;
+    kernelThread(fwdK, helperStackTop(fwdK, 'hostFwd'));
+    return fwdK;
+  };
+  for (const item of process.env.GEX_HOST_FORWARD.split(',').filter(Boolean)) {
+    const [hStr, gStr] = item.includes(':') ? item.split(':', 2) : [item, item];
+    const hostPort = Number(hStr);
+    const guestPort = Number(gStr);
+    if (!Number.isInteger(hostPort) || !Number.isInteger(guestPort) || hostPort <= 0 || guestPort <= 0) {
+      throw new Error(`GEX_HOST_FORWARD: '${item}' is not PORT or PORT:GUEST_PORT`);
+    }
+    const srv = createServer({ allowHalfOpen: true }, (socket) => {
+      const k = ensureKernel();
+      const name = new TextEncoder().encode(`\0gex-tcp:${guestPort}`);
+      new Uint8Array(fwdScratch.buffer, 0, name.length).set(name);
+      const peerPort = (socket.remotePort || 40000) >>> 0;
+      const id = k.k_sock_connect(ptr(0), name.length, 0, 0, 0, 0x7f000001, peerPort);
+      if (id < 0) {
+        socket.destroy();
+        return;
+      }
+      const IO_OFF = 4096;
+      const IO_CAP = 65536;
+      const toGuest = [];
+      let hostDone = false;
+      let guestDone = false;
+      let shutSent = false;
+      let closed = false;
+      const drainToGuest = () => {
+        while (toGuest.length > 0) {
+          const head = toGuest[0];
+          const n = Math.min(head.length, IO_CAP);
+          new Uint8Array(fwdScratch.buffer, IO_OFF, n).set(head.subarray(0, n));
+          const w = k.k_sock_write(id, ptr(IO_OFF), n);
+          if (w > 0) {
+            if (w >= head.length) toGuest.shift();
+            else toGuest[0] = head.subarray(w);
+          } else if (w === -11) {
+            break;
+          } else {
+            finish();
+            return;
+          }
+        }
+        if (hostDone && toGuest.length === 0 && !shutSent) {
+          shutSent = true;
+          k.k_sock_shutdown(id, 1);
+        }
+      };
+      const drainToHost = () => {
+        for (;;) {
+          const r = k.k_sock_read(id, ptr(IO_OFF), IO_CAP);
+          if (r > 0) {
+            socket.write(Buffer.from(new Uint8Array(fwdScratch.buffer, IO_OFF, r)));
+          } else if (r === 0) {
+            guestDone = true;
+            socket.end();
+            break;
+          } else if (r === -11) {
+            break;
+          } else {
+            finish();
+            return;
+          }
+        }
+      };
+      const pump = () => {
+        if (closed) return;
+        drainToGuest();
+        if (closed) return;
+        drainToHost();
+        if (hostDone && guestDone && toGuest.length === 0) finish();
+      };
+      const finish = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(timer);
+        hostForwardConns.delete(conn);
+        k.k_sock_close(id);
+        if (!socket.destroyed) socket.end();
+      };
+      const timer = setInterval(pump, 2);
+      timer.unref();
+      const conn = {
+        flushAndClose: () => new Promise((resolve) => {
+          if (!closed) {
+            drainToHost();
+            finish();
+          }
+          if (socket.writableFinished || socket.destroyed) {
+            resolve();
+          } else {
+            socket.once('finish', resolve);
+            socket.once('close', resolve);
+            setTimeout(resolve, 500).unref();
+          }
+        }),
+      };
+      hostForwardConns.add(conn);
+      socket.on('data', (chunk) => {
+        if (closed) return;
+        toGuest.push(chunk);
+        pump();
+      });
+      socket.on('end', () => {
+        hostDone = true;
+        if (!closed) pump();
+      });
+      socket.on('error', () => finish());
+      socket.on('close', () => {
+        hostDone = true;
+        if (guestDone) finish();
+      });
+    });
+    srv.listen(hostPort, '127.0.0.1');
+    srv.unref();
+    hostForwards.push(srv);
+  }
+}
+
 try {
   if (SNAP_IN) {
     const t0 = performance.now();
@@ -1024,6 +1171,10 @@ try {
 // does not wait for them to drain. Setting the code lets node finish the writes.
 if (glServer) glServer.stop();
 if (gfxstreamServer) gfxstreamServer.stop();
+if (hostForwardConns.size > 0) {
+  await Promise.all([...hostForwardConns].map((c) => c.flushAndClose()));
+}
+for (const s of hostForwards) { try { s.close(); } catch {} }
 if (SINGLE && process.env.GEX_SINGLE_STATS) {
   process.stderr.write(`[single] fibers ${FiberWorker.count}, sched ${JSON.stringify(sched.stats)}\n`);
 }
