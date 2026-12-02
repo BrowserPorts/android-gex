@@ -6939,6 +6939,32 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                     jit_stats::STALE_SIBLING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let page = start / gex_abi::DISPATCH_PAGE * gex_abi::DISPATCH_PAGE;
                     retire_translations(&mut caller, &[(page, page + gex_abi::DISPATCH_PAGE)])?;
+                } else if n % (4 * STALE_SIBLING_LIMIT) == 0 {
+                    // Retiring the block's page did not stop it: the jump
+                    // that reaches it is from a sibling on another page of
+                    // its module (an app's JIT code cache, boot s9, a
+                    // hundred thousand times). Every page the module has
+                    // code on is retired, so no block of it is run again
+                    // without being translated afresh.
+                    let own = addr as u64 & 0xffff_ffff;
+                    let pages: Vec<u64> = caller.data().jit.as_ref().map_or_else(Vec::new, |j| {
+                        let sh = j.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.registry.iter().find(|u| u.module_id == own).map_or_else(Vec::new, |u| u.pages().to_vec())
+                    });
+                    let ranges: Vec<(u64, u64)> = pages
+                        .iter()
+                        .filter(|&&k| !gex_abi::key_page(k).1)
+                        .map(|&k| {
+                            let at = gex_abi::key_page(k).0 * gex_abi::DISPATCH_PAGE;
+                            (at, at + gex_abi::DISPATCH_PAGE)
+                        })
+                        .collect();
+                    if ranges.is_empty() {
+                        catch_up_in_caller(&mut caller)?;
+                    } else {
+                        jit_stats::STALE_SIBLING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        retire_translations(&mut caller, &ranges)?;
+                    }
                 } else {
                     // The newer translation is in the shared registry, but
                     // not necessarily in this thread's table yet: without
