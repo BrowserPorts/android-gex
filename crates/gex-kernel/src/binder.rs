@@ -151,13 +151,117 @@ fn trace_fds() -> bool {
     *ON.get_or_init(|| std::env::var_os("GEX_TRACE_BINDER_FDS").is_some())
 }
 
+/// Guest memory access as the binder driver needs it: implemented by
+/// [`GuestMem`] directly and by `hosts/kernel`'s cross-memory reader/writer.
+pub trait BinderMem {
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), Errno>;
+    fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno>;
+    /// Write bytes into the process's kernel-managed binder mapping regardless
+    /// of its user-space read-only protection.
+    fn write_kernel_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
+        self.write_bytes(addr, data)
+    }
+    fn as_guest(&self) -> Option<&GuestMem<'_>> {
+        None
+    }
+    fn read_vec(&self, addr: u64, len: usize) -> Result<Vec<u8>, Errno> {
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            self.read_bytes(addr, &mut buf)?;
+        }
+        Ok(buf)
+    }
+    fn read_u32(&self, addr: u64) -> Result<u32, Errno> {
+        let mut b = [0u8; 4];
+        self.read_bytes(addr, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn read_u64(&self, addr: u64) -> Result<u64, Errno> {
+        let mut b = [0u8; 8];
+        self.read_bytes(addr, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), Errno> {
+        self.write_bytes(addr, &v.to_le_bytes())
+    }
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), Errno> {
+        self.write_bytes(addr, &v.to_le_bytes())
+    }
+}
+
+impl BinderMem for GuestMem<'_> {
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), Errno> {
+        let s = self.read(addr, out.len())?;
+        out.copy_from_slice(s);
+        Ok(())
+    }
+    fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
+        self.write(addr, data)
+    }
+    fn write_kernel_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
+        let user = self.take_user();
+        let r = self.write(addr, data);
+        self.set_user(user);
+        r
+    }
+    fn as_guest(&self) -> Option<&GuestMem<'_>> {
+        Some(self)
+    }
+}
+
+/// Descriptor-table operations the binder driver uses for `BINDER_TYPE_FD`,
+/// `BINDER_TYPE_FDA`, and `BC_FREE_BUFFER`.
+pub trait BinderFds {
+    fn get_fd(&self, fd: i32) -> Result<Arc<OpenFile>, Errno>;
+    fn insert_fd(&self, file: Arc<OpenFile>, cloexec: bool) -> SysResult;
+    fn install_fd(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult;
+    fn close_fd(&self, fd: i32) -> Result<(), Errno>;
+    fn peek_free_fds(&self, max: usize) -> Vec<i32>;
+}
+
+impl BinderFds for FdTable {
+    fn get_fd(&self, fd: i32) -> Result<Arc<OpenFile>, Errno> {
+        self.get(fd)
+    }
+    fn insert_fd(&self, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
+        self.insert(file, cloexec)
+    }
+    fn install_fd(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
+        self.install(fd, file, cloexec)
+    }
+    fn close_fd(&self, fd: i32) -> Result<(), Errno> {
+        self.close(fd).map(|_| ())
+    }
+    fn peek_free_fds(&self, max: usize) -> Vec<i32> {
+        self.peek_free(max)
+    }
+}
+
+impl BinderFds for Arc<FdTable> {
+    fn get_fd(&self, fd: i32) -> Result<Arc<OpenFile>, Errno> {
+        (**self).get(fd)
+    }
+    fn insert_fd(&self, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
+        (**self).insert(file, cloexec)
+    }
+    fn install_fd(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
+        (**self).install(fd, file, cloexec)
+    }
+    fn close_fd(&self, fd: i32) -> Result<(), Errno> {
+        (**self).close(fd).map(|_| ())
+    }
+    fn peek_free_fds(&self, max: usize) -> Vec<i32> {
+        (**self).peek_free(max)
+    }
+}
+
 pub struct Caller<'a> {
     pub pid: i32,
     pub tid: i32,
     pub euid: u32,
     /// Its descriptors: a descriptor in a call is read from the sender's
     /// table, and one that arrives is put in the receiver's.
-    pub fds: &'a FdTable,
+    pub fds: &'a dyn BinderFds,
     /// The device was opened `O_NONBLOCK`.
     pub nonblock: bool,
     /// The clock a wait's time limit is measured on.
@@ -178,6 +282,57 @@ fn nanos(clock: crate::syscalls::ClockFn) -> u128 {
     secs as u128 * 1_000_000_000 + nanos as u128
 }
 
+/// The global kernel's binder driver, for hosts whose processes do not share
+/// one Rust address space (the browser/Node host).
+#[derive(Clone, Copy)]
+pub struct Remote {
+    pub queue: extern "C" fn() -> u32,
+    #[allow(clippy::type_complexity)]
+    pub ioctl: extern "C" fn(
+        handle: i32,
+        pid: i32,
+        tid: i32,
+        euid: u32,
+        flags: u32,
+        secid: u32,
+        now_ns: u64,
+        req: u64,
+        arg: u64,
+        in_fds: crate::PAddr,
+        in_fds_len: u32,
+        free_fds: crate::PAddr,
+        free_fds_cnt: u32,
+        out_buf: crate::PAddr,
+        out_cap: u32,
+    ) -> i32,
+    pub mapped: extern "C" fn(handle: i32, start: u64, len: u64),
+    pub poll: extern "C" fn(handle: i32) -> i32,
+    pub wait_ready: extern "C" fn(handle: i32, tid: i32, freeze_target: u64) -> i32,
+    pub interrupted: extern "C" fn(handle: i32, tid: i32),
+    pub dup: extern "C" fn(handle: i32) -> i32,
+    pub close: extern "C" fn(handle: i32),
+    pub describe_fd: fn(&Arc<OpenFile>) -> Option<String>,
+    pub rebuild_fd: fn(&str) -> Option<Arc<OpenFile>>,
+}
+
+static REMOTE: std::sync::OnceLock<Remote> = std::sync::OnceLock::new();
+
+pub fn set_remote(r: Remote) {
+    let _ = REMOTE.set(r);
+}
+
+pub fn remote() -> Option<Remote> {
+    REMOTE.get().copied()
+}
+
+pub fn driver_queue_id() -> u32 {
+    driver().queue.id()
+}
+
+pub fn freeze_target_ready(target_proc: u64) -> bool {
+    lock().procs.get(&target_proc).is_none_or(|p| p.outstanding <= 0)
+}
+
 /// What an ioctl came to.
 pub enum Outcome {
     Done(SysResult),
@@ -185,6 +340,13 @@ pub enum Outcome {
     /// in the caller's `binder_write_read`; the thread waits until the
     /// handle is readable, then makes the call again.
     Wait(Arc<dyn FileHandle>),
+}
+
+/// Classification of an [`Outcome::Wait`] handle for cross-process hosts.
+#[derive(Debug, Clone, Copy)]
+pub enum WaitKind {
+    Work,
+    Freeze { target: u64, deadline_ns: u128 },
 }
 
 /// The driver: every device's processes under one lock (the kernel's
@@ -1084,7 +1246,7 @@ impl State {
         cx: &Caller<'_>,
         proc: u64,
         target: u64,
-        m: &GuestMem<'_>,
+        m: &dyn BinderMem,
         bytes: &mut [u8],
         at: usize,
         // How many objects before this one are translated.
@@ -1143,9 +1305,9 @@ impl State {
                     return Err(bad(Errno::EPERM));
                 }
                 let fd = u32_at(bytes, at + 8) as i32;
-                let file = cx.fds.get(fd).map_err(|_| bad(Errno::EBADF))?;
-                if let Some(h) = cx.handing {
-                    h(m, &file);
+                let file = cx.fds.get_fd(fd).map_err(|_| bad(Errno::EBADF))?;
+                if let (Some(h), Some(gm)) = (cx.handing, m.as_guest()) {
+                    h(gm, &file);
                 }
                 bytes[at + 8..at + 16].fill(0);
                 fds.push((at + 8, file, false));
@@ -1162,8 +1324,7 @@ impl State {
                 }
                 // A buffer of no bytes is read from nowhere.
                 if length != 0 {
-                    let from_bytes = m.read(from, length as usize).map_err(|_| bad(Errno::EFAULT))?;
-                    bytes[sg.at as usize..(sg.at + length) as usize].copy_from_slice(from_bytes);
+                    m.read_bytes(from, &mut bytes[sg.at as usize..(sg.at + length) as usize]).map_err(|_| bad(Errno::EFAULT))?;
                 }
                 let to = sg.base + sg.at;
                 bytes[at + 8..at + 16].copy_from_slice(&to.to_le_bytes());
@@ -1202,9 +1363,9 @@ impl State {
                         if !allows_fds {
                             return Err(bad(Errno::EPERM));
                         }
-                        let file = cx.fds.get(fd).map_err(|_| bad(Errno::EBADF))?;
-                        if let Some(h) = cx.handing {
-                            h(m, &file);
+                        let file = cx.fds.get_fd(fd).map_err(|_| bad(Errno::EBADF))?;
+                        if let (Some(h), Some(gm)) = (cx.handing, m.as_guest()) {
+                            h(gm, &file);
                         }
                         fds.push(((to + i * 4) as usize, file, true));
                     }
@@ -1217,7 +1378,7 @@ impl State {
     }
 
     /// `binder_transaction`: a call (`BC_TRANSACTION`) or a reply to one.
-    fn transaction(&mut self, cx: &Caller<'_>, m: &GuestMem<'_>, proc: u64, tr: TrData, reply: bool, extra: u64) {
+    fn transaction(&mut self, cx: &Caller<'_>, m: &dyn BinderMem, proc: u64, tr: TrData, reply: bool, extra: u64) {
         let tid = cx.tid;
         let in_reply_to = if reply { self.thread(proc, tid).stack } else { None };
         match self.transaction_inner(cx, m, proc, tr, reply, extra, in_reply_to) {
@@ -1239,7 +1400,7 @@ impl State {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn transaction_inner(&mut self, cx: &Caller<'_>, m: &GuestMem<'_>, proc: u64, tr: TrData, reply: bool, extra: u64, in_reply_to: Option<u64>) -> Result<(), Fail> {
+    fn transaction_inner(&mut self, cx: &Caller<'_>, m: &dyn BinderMem, proc: u64, tr: TrData, reply: bool, extra: u64, in_reply_to: Option<u64>) -> Result<(), Fail> {
         let tid = cx.tid;
         let failed = |e| Fail(BR_FAILED_REPLY, e);
         let oneway = tr.flags & TF_ONE_WAY != 0;
@@ -1331,8 +1492,12 @@ impl State {
         }
         let filled: Result<(), Fail> = (|| {
             let fault = |_| failed(Errno::EFAULT);
-            bytes[..tr.data_size as usize].copy_from_slice(m.read(tr.buffer, tr.data_size as usize).map_err(fault)?);
-            bytes[data_len as usize..(data_len + tr.offsets_size) as usize].copy_from_slice(m.read(tr.offsets, tr.offsets_size as usize).map_err(fault)?);
+            if tr.data_size > 0 {
+                m.read_bytes(tr.buffer, &mut bytes[..tr.data_size as usize]).map_err(fault)?;
+            }
+            if tr.offsets_size > 0 {
+                m.read_bytes(tr.offsets, &mut bytes[data_len as usize..(data_len + tr.offsets_size) as usize]).map_err(fault)?;
+            }
             let count = (tr.offsets_size / 8) as usize;
             let mut sg = Sg {
                 base: buffer,
@@ -1457,7 +1622,7 @@ impl State {
 
     // -- what a thread writes (binder_thread_write) --------------------------
 
-    fn write(&mut self, cx: &Caller<'_>, m: &GuestMem<'_>, proc: u64, buf: u64, size: u64, consumed: &mut u64) -> Result<(), Errno> {
+    fn write(&mut self, cx: &Caller<'_>, m: &dyn BinderMem, proc: u64, buf: u64, size: u64, consumed: &mut u64) -> Result<(), Errno> {
         let tid = cx.tid;
         while *consumed < size {
             let at = buf + *consumed;
@@ -1504,7 +1669,7 @@ impl State {
                             if trace_fds() {
                                 eprintln!("[gex] binder: pid {} tid {} frees a buffer: closes fd {fd}", cx.pid, cx.tid);
                             }
-                            let _ = cx.fds.close(fd);
+                            let _ = cx.fds.close_fd(fd);
                         }
                         if !fds.is_empty() {
                             self.thread(proc, tid).need_return = true;
@@ -1513,7 +1678,7 @@ impl State {
                     }
                 }
                 BC_TRANSACTION | BC_REPLY | BC_TRANSACTION_SG | BC_REPLY_SG => {
-                    let b = m.read(arg, len as usize)?;
+                    let b = m.read_vec(arg, len as usize)?;
                     let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
                     let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
                     let tr = TrData { target: u64_at(0), code: u32_at(16), flags: u32_at(20), data_size: u64_at(32), offsets_size: u64_at(40), buffer: u64_at(48), offsets: u64_at(56) };
@@ -1715,7 +1880,7 @@ impl State {
 
     /// Fill `out` (at most `cap` bytes) with returns. `None` when there is
     /// nothing and the thread is to wait.
-    fn read(&mut self, cx: &Caller<'_>, m: &mut GuestMem<'_>, proc: u64, cap: usize, first: bool) -> Result<Option<Vec<u8>>, Errno> {
+    fn read(&mut self, cx: &Caller<'_>, m: &mut dyn BinderMem, proc: u64, cap: usize, first: bool) -> Result<Option<Vec<u8>>, Errno> {
         let tid = cx.tid;
         let mut out: Vec<u8> = Vec::new();
         if first {
@@ -1869,7 +2034,7 @@ impl State {
     /// the thread's process's mapping, its descriptors made that
     /// process's, and it is returned. `true` when one was returned, which
     /// ends the read.
-    fn read_txn(&mut self, cx: &Caller<'_>, m: &mut GuestMem<'_>, proc: u64, id: u64, out: &mut Vec<u8>) -> bool {
+    fn read_txn(&mut self, cx: &Caller<'_>, m: &mut dyn BinderMem, proc: u64, id: u64, out: &mut Vec<u8>) -> bool {
         let tid = cx.tid;
         let Some(t) = self.txns.get_mut(&id) else { return false };
         let Some(buffer) = t.buffer else {
@@ -1884,7 +2049,7 @@ impl State {
         let (sender, reply, code) = (t.sender_pid, t.is_reply, t.code);
         for (at, file, array) in std::mem::take(&mut t.fds) {
             let path = trace_fds().then(|| file.path.clone());
-            match cx.fds.insert(file, true) {
+            match cx.fds.insert_fd(file, true) {
                 Ok(fd) => {
                     if let Some(path) = path {
                         eprintln!(
@@ -1903,13 +2068,11 @@ impl State {
                 Err(_) => ok = false,
             }
         }
-        let user = m.take_user();
-        ok = ok && m.write(buffer, &t.bytes).is_ok();
-        m.set_user(user);
+        ok = ok && m.write_kernel_bytes(buffer, &t.bytes).is_ok();
         let (is_reply, oneway, node) = (t.is_reply, t.flags & TF_ONE_WAY != 0, t.target_node);
         if !ok {
             for fd in installed {
-                let _ = cx.fds.close(fd);
+                let _ = cx.fds.close_fd(fd);
             }
             let from_waits = t.from.is_some();
             if is_reply {
@@ -2079,17 +2242,24 @@ impl State {
 }
 
 /// An open of a binder device (`struct binder_proc`): the process that
-/// first uses it is its process.
+/// first uses it is its process. Either local (in-process [`Driver`]) or
+/// backed by the global kernel ([`Remote`]) on multi-Worker hosts.
 pub struct BinderFile {
-    ctx: Arc<Context>,
+    ctx: Option<Arc<Context>>,
     id: u64,
+    remote_handle: Option<i32>,
     /// What `fstat` says: its node's metadata, where it has a node.
     node: Option<Arc<dyn Fn() -> Metadata + Send + Sync>>,
 }
 
 impl std::fmt::Debug for BinderFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "binder {} #{}", self.ctx.name, self.id)
+        if let Some(h) = self.remote_handle {
+            write!(f, "binder remote #{h}")
+        } else {
+            let name = self.ctx.as_ref().map_or("?", |c| c.name.as_str());
+            write!(f, "binder {name} #{}", self.id)
+        }
     }
 }
 
@@ -2099,7 +2269,26 @@ impl BinderFile {
         let id = st.id();
         st.procs.insert(id, Proc { ctx: ctx.id, ..Proc::default() });
         drop(st);
-        BinderFile { ctx, id, node: None }
+        BinderFile { ctx: Some(ctx), id, remote_handle: None, node: None }
+    }
+
+    pub fn from_remote(handle: i32, metadata: Arc<dyn Fn() -> Metadata + Send + Sync>) -> BinderFile {
+        BinderFile { ctx: None, id: 0, remote_handle: Some(handle), node: Some(metadata) }
+    }
+
+    pub fn remote_handle(&self) -> Option<i32> {
+        self.remote_handle
+    }
+
+    pub fn dup_id(&self) -> Option<i32> {
+        let h = self.remote_handle?;
+        let r = remote()?;
+        let id = (r.dup)(h);
+        (id >= 0).then_some(id)
+    }
+
+    pub fn wait_work_ready(&self, tid: i32) -> bool {
+        lock().has_work(self.id, tid)
     }
 
     /// The open is of a node with this metadata.
@@ -2108,8 +2297,17 @@ impl BinderFile {
         self
     }
 
-    /// One ioctl by `cx`'s thread.
+    /// One ioctl by `cx`'s thread on a [`GuestMem`].
     pub fn ioctl(&self, cx: &Caller<'_>, m: &mut GuestMem<'_>, request: u64, arg: u64) -> Outcome {
+        if let Some(handle) = self.remote_handle {
+            return self.ioctl_remote(handle, cx, m, request, arg);
+        }
+        self.ioctl_with(cx, m, request, arg).0
+    }
+
+    /// One ioctl by `cx`'s thread on an abstract [`BinderMem`]; also returns
+    /// [`WaitKind`] when the outcome is [`Outcome::Wait`].
+    pub fn ioctl_with(&self, cx: &Caller<'_>, m: &mut dyn BinderMem, request: u64, arg: u64) -> (Outcome, Option<WaitKind>) {
         let mut st = lock();
         let p = st.procs.get_mut(&self.id).expect("this open's process");
         // The process is whoever used the device first; another (a child
@@ -2118,23 +2316,131 @@ impl BinderFile {
             (p.pid, p.euid) = (cx.pid, cx.euid);
             p.secid = cx.secid;
         } else if p.pid != cx.pid {
-            return Outcome::Done(Err(Errno::EINVAL));
+            return (Outcome::Done(Err(Errno::EINVAL)), None);
         }
         st.thread(self.id, cx.tid);
-        let out = self.ioctl_locked(&mut st, cx, m, request, arg);
+        let (out, wait_kind) = self.ioctl_locked(&mut st, cx, m, request, arg);
         // Its first ioctl is over (`looper_need_return`).
         if let Some(t) = st.procs.get_mut(&self.id).and_then(|p| p.threads.get_mut(&cx.tid)) {
             t.need_return = false;
         }
         drop(st);
         driver().queue.notify();
-        out
+        (out, wait_kind)
+    }
+
+    fn ioctl_remote(&self, handle: i32, cx: &Caller<'_>, m: &mut GuestMem<'_>, request: u64, arg: u64) -> Outcome {
+        let Some(r) = remote() else {
+            return Outcome::Done(Err(Errno::ENODEV));
+        };
+        let mut in_fds_text = String::new();
+        if request == WRITE_READ {
+            for fd in scan_send_fds(m, arg) {
+                if let Ok(file) = cx.fds.get_fd(fd) {
+                    if let Some(h) = cx.handing {
+                        h(m, &file);
+                    }
+                    if let Some(desc) = (r.describe_fd)(&file) {
+                        in_fds_text.push_str(&format!("{fd} {desc}\n"));
+                    }
+                }
+            }
+        }
+        let free_fds = cx.fds.peek_free_fds(64);
+        let mut out_buf = vec![0u8; 64 * 1024];
+        let mut flags = 0u32;
+        if cx.nonblock {
+            flags |= 1;
+        }
+        if m.user_checks() {
+            flags |= 2;
+        }
+        if m.untags() {
+            flags |= 4;
+        }
+        let secid = cx.secid.unwrap_or(0);
+        let now_ns = nanos(cx.clock).min(u64::MAX as u128) as u64;
+        let res = (r.ioctl)(
+            handle,
+            cx.pid,
+            cx.tid,
+            cx.euid,
+            flags,
+            secid,
+            now_ns,
+            request,
+            arg,
+            in_fds_text.as_ptr() as usize as crate::PAddr,
+            in_fds_text.len() as u32,
+            free_fds.as_ptr() as usize as crate::PAddr,
+            free_fds.len() as u32,
+            out_buf.as_mut_ptr() as usize as crate::PAddr,
+            out_buf.len() as u32,
+        );
+        // Output buffer header:
+        //   u32 used_len
+        //   u32 close_count, followed by close_count * i32
+        //   u32 install_count, followed by lines `fd desc\n`
+        //   u64 freeze_target, u64 freeze_deadline_lo, u64 freeze_deadline_hi (when res == 2)
+        if out_buf.len() >= 12 {
+            let used = u32::from_le_bytes(out_buf[0..4].try_into().unwrap()) as usize;
+            if used >= 12 && used <= out_buf.len() {
+                let mut p = 4usize;
+                let close_cnt = u32::from_le_bytes(out_buf[p..p + 4].try_into().unwrap()) as usize;
+                p += 4;
+                let install_len = u32::from_le_bytes(out_buf[p..p + 4].try_into().unwrap()) as usize;
+                p += 4;
+                for _ in 0..close_cnt {
+                    if p + 4 > used {
+                        break;
+                    }
+                    let fd = i32::from_le_bytes(out_buf[p..p + 4].try_into().unwrap());
+                    p += 4;
+                    let _ = cx.fds.close_fd(fd);
+                }
+                if p + install_len <= used {
+                    let text = String::from_utf8_lossy(&out_buf[p..p + install_len]);
+                    for line in text.lines() {
+                        if let Some((fd_s, desc)) = line.split_once(' ') {
+                            if let (Ok(fd), Some(file)) = (fd_s.parse::<i32>(), (r.rebuild_fd)(desc)) {
+                                let _ = cx.fds.install_fd(fd, file, true);
+                            }
+                        }
+                    }
+                    p += install_len;
+                }
+                if res == 2 && p + 24 <= used {
+                    let target = u64::from_le_bytes(out_buf[p..p + 8].try_into().unwrap());
+                    let lo = u64::from_le_bytes(out_buf[p + 8..p + 16].try_into().unwrap()) as u128;
+                    let hi = u64::from_le_bytes(out_buf[p + 16..p + 24].try_into().unwrap()) as u128;
+                    let deadline = lo | (hi << 64);
+                    return Outcome::Wait(Arc::new(RemoteWaiter {
+                        handle,
+                        tid: cx.tid,
+                        freeze: Some((target, deadline)),
+                        clock: cx.clock,
+                    }));
+                }
+            }
+        }
+        match res {
+            0 => Outcome::Done(Ok(0)),
+            1 => Outcome::Wait(Arc::new(RemoteWaiter { handle, tid: cx.tid, freeze: None, clock: cx.clock })),
+            neg if neg < 0 => Outcome::Done(Err(Errno((-neg) as i32))),
+            _ => Outcome::Done(Err(Errno::EIO)),
+        }
     }
 
     /// The wait of an ioctl of `tid`'s ([`Outcome::Wait`]) ended without
     /// the call being made again (a signal): a process it was freezing is
     /// not frozen, as when the driver's own wait is interrupted.
     pub fn interrupted(&self, tid: i32) {
+        if let Some(handle) = self.remote_handle {
+            if let Some(r) = remote() {
+                (r.interrupted)(handle, tid);
+            }
+            return;
+        }
         let mut st = lock();
         let waited = st.procs.get_mut(&self.id).and_then(|p| p.threads.get_mut(&tid)).and_then(|t| t.freezing.take());
         if let Some(p) = waited.and_then(|(target, _)| st.procs.get_mut(&target)) {
@@ -2142,13 +2448,14 @@ impl BinderFile {
         }
     }
 
-    fn ioctl_locked(&self, st: &mut State, cx: &Caller<'_>, m: &mut GuestMem<'_>, request: u64, arg: u64) -> Outcome {
+    fn ioctl_locked(&self, st: &mut State, cx: &Caller<'_>, m: &mut dyn BinderMem, request: u64, arg: u64) -> (Outcome, Option<WaitKind>) {
         let proc = self.id;
-        let done = |r: Result<(), Errno>| Outcome::Done(r.map(|()| 0));
-        let words = |m: &GuestMem<'_>, n: usize| -> Result<Vec<u32>, Errno> {
-            let b = m.read(arg, n * 4)?;
+        let done = |r: Result<(), Errno>| (Outcome::Done(r.map(|()| 0)), None);
+        let words = |m: &dyn BinderMem, n: usize| -> Result<Vec<u32>, Errno> {
+            let b = m.read_vec(arg, n * 4)?;
             Ok((0..n).map(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())).collect())
         };
+        let ctx_id = self.ctx.as_ref().expect("local binder context").id;
         match request {
             VERSION => done(m.write_u32(arg, PROTOCOL_VERSION as u32)),
             SET_MAX_THREADS => done(m.read_u32(arg).map(|n| st.procs.get_mut(&proc).expect("this process").max_threads = n)),
@@ -2156,18 +2463,18 @@ impl BinderFile {
                 let flags = if request == SET_CONTEXT_MGR_EXT {
                     match m.read_u32(arg + 4) {
                         Ok(f) => f,
-                        Err(e) => return Outcome::Done(Err(e)),
+                        Err(e) => return (Outcome::Done(Err(e)), None),
                     }
                 } else {
                     0
                 };
-                let c = st.ctxs.get_mut(&self.ctx.id).expect("this device");
+                let c = st.ctxs.get_mut(&ctx_id).expect("this device");
                 if c.mgr.is_some() {
-                    return Outcome::Done(Err(Errno::EBUSY));
+                    return (Outcome::Done(Err(Errno::EBUSY)), None);
                 }
                 // Whoever was first is the only one that may be again.
                 match c.mgr_uid {
-                    Some(uid) if uid != cx.euid => return Outcome::Done(Err(Errno::EPERM)),
+                    Some(uid) if uid != cx.euid => return (Outcome::Done(Err(Errno::EPERM)), None),
                     _ => c.mgr_uid = Some(cx.euid),
                 }
                 let node = st.new_node(proc, 0, 0, flags);
@@ -2176,27 +2483,27 @@ impl BinderFile {
                 n.local_strong += 1;
                 n.has_strong = true;
                 n.has_weak = true;
-                st.ctxs.get_mut(&self.ctx.id).expect("this device").mgr = Some(node);
-                Outcome::Done(Ok(0))
+                st.ctxs.get_mut(&ctx_id).expect("this device").mgr = Some(node);
+                (Outcome::Done(Ok(0)), None)
             }
             THREAD_EXIT => {
                 st.thread_release(proc, cx.tid);
-                Outcome::Done(Ok(0))
+                (Outcome::Done(Ok(0)), None)
             }
             GET_NODE_INFO_FOR_REF => {
                 // {handle, strong_count, weak_count, reserved x3}: the
                 // context manager's question about a handle it holds.
                 let w = match words(m, 6) {
                     Ok(w) => w,
-                    Err(e) => return Outcome::Done(Err(e)),
+                    Err(e) => return (Outcome::Done(Err(e)), None),
                 };
                 if w[1..].iter().any(|&x| x != 0) {
-                    return Outcome::Done(Err(Errno::EINVAL));
+                    return (Outcome::Done(Err(Errno::EINVAL)), None);
                 }
                 if st.mgr_of(proc).is_none_or(|n| st.nodes[&n].owner != Some(proc)) {
-                    return Outcome::Done(Err(Errno::EPERM));
+                    return (Outcome::Done(Err(Errno::EPERM)), None);
                 }
-                let Some(node) = st.procs[&proc].refs.get(&w[0]).map(|r| r.node) else { return Outcome::Done(Err(Errno::EINVAL)) };
+                let Some(node) = st.procs[&proc].refs.get(&w[0]).map(|r| r.node) else { return (Outcome::Done(Err(Errno::EINVAL)), None) };
                 let n = &st.nodes[&node];
                 let (strong, weak) = (n.local_strong + n.internal_strong, n.local_weak);
                 done(m.write_u32(arg + 4, strong).and_then(|()| m.write_u32(arg + 8, weak)))
@@ -2206,7 +2513,7 @@ impl BinderFile {
                 // node next after `ptr`, or zeros after the last.
                 let after = match m.read_u64(arg) {
                     Ok(p) => p,
-                    Err(e) => return Outcome::Done(Err(e)),
+                    Err(e) => return (Outcome::Done(Err(e)), None),
                 };
                 let next = st.procs[&proc].node_of_ptr.iter().filter(|(&ptr, _)| ptr > after).min_by_key(|(&ptr, _)| ptr).map(|(_, &n)| n);
                 let mut out = [0u8; 24];
@@ -2216,12 +2523,12 @@ impl BinderFile {
                     out[16..20].copy_from_slice(&(n.has_strong as u32).to_le_bytes());
                     out[20..].copy_from_slice(&(n.has_weak as u32).to_le_bytes());
                 }
-                done(m.write(arg, &out))
+                done(m.write_bytes(arg, &out))
             }
             FREEZE => match words(m, 3) {
                 // {pid, enable, timeout_ms}
                 Ok(w) => self.freeze(st, cx, w[0] as i32, w[1] != 0, w[2]),
-                Err(e) => Outcome::Done(Err(e)),
+                Err(e) => (Outcome::Done(Err(e)), None),
             },
             GET_FROZEN_INFO => {
                 // {pid, sync_recv, async_recv}: what reached the process's
@@ -2229,11 +2536,11 @@ impl BinderFile {
                 // still in hand.
                 let pid = match m.read_u32(arg) {
                     Ok(p) => p as i32,
-                    Err(e) => return Outcome::Done(Err(e)),
+                    Err(e) => return (Outcome::Done(Err(e)), None),
                 };
                 let of: Vec<u64> = st.procs.iter().filter(|(_, p)| pid != 0 && p.pid == pid).map(|(&id, _)| id).collect();
                 if of.is_empty() {
-                    return Outcome::Done(Err(Errno::EINVAL));
+                    return (Outcome::Done(Err(Errno::EINVAL)), None);
                 }
                 let (mut sync, mut asynch) = (0u32, 0u32);
                 for id in of {
@@ -2251,10 +2558,10 @@ impl BinderFile {
             }
             WRITE_READ => self.write_read(st, cx, m, arg),
             // Named in the header and done by no driver.
-            SET_IDLE_TIMEOUT | SET_IDLE_PRIORITY => Outcome::Done(Err(Errno::EINVAL)),
+            SET_IDLE_TIMEOUT | SET_IDLE_PRIORITY => (Outcome::Done(Err(Errno::EINVAL)), None),
             _ => {
                 unimplemented(&format!("ioctl {request:#x}"));
-                Outcome::Done(Err(Errno::EINVAL))
+                (Outcome::Done(Err(Errno::EINVAL)), None)
             }
         }
     }
@@ -2264,12 +2571,12 @@ impl BinderFile {
     /// then; with a time limit, the calls it has are waited for that long,
     /// and if any is still in hand it is not frozen and the answer is
     /// `EAGAIN`.
-    fn freeze(&self, st: &mut State, cx: &Caller<'_>, pid: i32, enable: bool, timeout_ms: u32) -> Outcome {
+    fn freeze(&self, st: &mut State, cx: &Caller<'_>, pid: i32, enable: bool, timeout_ms: u32) -> (Outcome, Option<WaitKind>) {
         let resume = st.thread(self.id, cx.tid).freezing.take();
         let mut targets: Vec<u64> = st.procs.iter().filter(|(_, p)| pid != 0 && p.pid == pid && !p.dead).map(|(&id, _)| id).collect();
         targets.sort_unstable_by(|a, b| b.cmp(a));
         if targets.is_empty() && resume.is_none() {
-            return Outcome::Done(Err(Errno::EINVAL));
+            return (Outcome::Done(Err(Errno::EINVAL)), None);
         }
         for target in targets {
             // The call made again after a wait goes on from the process it
@@ -2295,42 +2602,45 @@ impl BinderFile {
             if let Some(d) = deadline {
                 if p.outstanding > 0 && nanos(cx.clock) < d {
                     st.thread(self.id, cx.tid).freezing = Some((target, d));
-                    return Outcome::Wait(Arc::new(FreezeWaiter { proc: target, deadline: d, clock: cx.clock }));
+                    return (
+                        Outcome::Wait(Arc::new(FreezeWaiter { proc: target, deadline: d, clock: cx.clock })),
+                        Some(WaitKind::Freeze { target, deadline_ns: d }),
+                    );
                 }
             }
             if st.txns_pending(target) {
                 st.procs.get_mut(&target).expect("the process").is_frozen = false;
-                return Outcome::Done(Err(Errno::EAGAIN));
+                return (Outcome::Done(Err(Errno::EAGAIN)), None);
             }
             st.add_freeze_work(target, true);
         }
-        Outcome::Done(Ok(0))
+        (Outcome::Done(Ok(0)), None)
     }
 
     /// `binder_ioctl_write_read`.
-    fn write_read(&self, st: &mut State, cx: &Caller<'_>, m: &mut GuestMem<'_>, arg: u64) -> Outcome {
+    fn write_read(&self, st: &mut State, cx: &Caller<'_>, m: &mut dyn BinderMem, arg: u64) -> (Outcome, Option<WaitKind>) {
         let proc = self.id;
-        let bwr = match m.read(arg, 48) {
+        let bwr = match m.read_vec(arg, 48) {
             Ok(b) => {
                 let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
                 [w(0), w(1), w(2), w(3), w(4), w(5)]
             }
-            Err(e) => return Outcome::Done(Err(e)),
+            Err(e) => return (Outcome::Done(Err(e)), None),
         };
         let [write_size, mut write_consumed, write_buffer, read_size, mut read_consumed, read_buffer] = bwr;
-        let put = |m: &mut GuestMem<'_>, w: u64, r: u64| m.write_u64(arg + 8, w).and_then(|()| m.write_u64(arg + 32, r));
+        let put = |m: &mut dyn BinderMem, w: u64, r: u64| m.write_u64(arg + 8, w).and_then(|()| m.write_u64(arg + 32, r));
         if write_size > 0 {
             if let Err(e) = st.write(cx, m, proc, write_buffer, write_size, &mut write_consumed) {
                 let _ = put(m, write_consumed, 0);
-                return Outcome::Done(Err(e));
+                return (Outcome::Done(Err(e)), None);
             }
         }
         if read_size > 0 {
             match st.read(cx, m, proc, (read_size - read_consumed.min(read_size)) as usize, read_consumed == 0) {
                 Ok(Some(out)) => {
-                    if let Err(e) = m.write(read_buffer + read_consumed, &out) {
+                    if let Err(e) = m.write_bytes(read_buffer + read_consumed, &out) {
                         let _ = put(m, write_consumed, read_consumed);
-                        return Outcome::Done(Err(e));
+                        return (Outcome::Done(Err(e)), None);
                     }
                     read_consumed += out.len() as u64;
                 }
@@ -2338,22 +2648,90 @@ impl BinderFile {
                     // What was written is recorded, so that the call made
                     // again writes none of it twice.
                     if let Err(e) = put(m, write_consumed, read_consumed) {
-                        return Outcome::Done(Err(e));
+                        return (Outcome::Done(Err(e)), None);
                     }
-                    return Outcome::Wait(Arc::new(Waiter { proc, tid: cx.tid }));
+                    return (Outcome::Wait(Arc::new(Waiter { proc, tid: cx.tid })), Some(WaitKind::Work));
                 }
                 Err(e) => {
                     let _ = put(m, write_consumed, read_consumed);
-                    return Outcome::Done(Err(e));
+                    return (Outcome::Done(Err(e)), None);
                 }
             }
         }
-        Outcome::Done(put(m, write_consumed, read_consumed).map(|()| 0))
+        (Outcome::Done(put(m, write_consumed, read_consumed).map(|()| 0)), None)
     }
+}
+
+/// Best-effort pre-scan of a `BINDER_WRITE_READ` buffer to find guest FD
+/// numbers carried in `BINDER_TYPE_FD` / `BINDER_TYPE_FDA` objects so a remote
+/// host can flush and describe them before entering `hosts/kernel`.
+pub fn scan_send_fds(m: &GuestMem<'_>, arg: u64) -> Vec<i32> {
+    let mut out = Vec::new();
+    let Ok(bwr) = m.read(arg, 48) else { return out };
+    let w = |i: usize| u64::from_le_bytes(bwr[i * 8..i * 8 + 8].try_into().unwrap());
+    let (write_size, mut consumed, write_buffer) = (w(0), w(1), w(2));
+    while consumed < write_size {
+        let at = write_buffer.wrapping_add(consumed);
+        let Ok(cmd) = m.read_u32(at) else { break };
+        let len = (cmd >> 16 & 0x3fff) as u64;
+        if consumed.saturating_add(4 + len) > write_size {
+            break;
+        }
+        if matches!(cmd, BC_TRANSACTION | BC_REPLY | BC_TRANSACTION_SG | BC_REPLY_SG) && len as usize >= TR_SIZE {
+            if let Ok(b) = m.read(at + 4, TR_SIZE) {
+                let u64_at_b = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                let (data_size, offsets_size, buffer, offsets) = (u64_at_b(32), u64_at_b(40), u64_at_b(48), u64_at_b(56));
+                if offsets_size > 0 && offsets_size % 8 == 0 && offsets_size <= 64 * 1024 && data_size <= 4 * 1024 * 1024 {
+                    if let (Ok(db), Ok(ob)) = (m.read(buffer, data_size as usize), m.read(offsets, offsets_size as usize)) {
+                        let count = (offsets_size / 8) as usize;
+                        let mut ptr_sources: HashMap<u64, u64> = HashMap::new();
+                        for i in 0..count {
+                            let off = u64_at(ob, i * 8);
+                            let Some(_) = object_size(db, data_size, off) else { break };
+                            let kind = u32_at(db, off as usize);
+                            match kind {
+                                TYPE_FD => {
+                                    out.push(u32_at(db, off as usize + 8) as i32);
+                                }
+                                TYPE_PTR => {
+                                    ptr_sources.insert(off, u64_at(db, off as usize + 8));
+                                }
+                                TYPE_FDA => {
+                                    let fda_count = u64_at(db, off as usize + 8);
+                                    let parent_idx = u64_at(db, off as usize + 16) as usize;
+                                    let parent_off = u64_at(db, off as usize + 24);
+                                    if parent_idx < i && fda_count <= 256 {
+                                        let parent_obj_off = u64_at(ob, parent_idx * 8);
+                                        if let Some(&src_base) = ptr_sources.get(&parent_obj_off) {
+                                            let from = src_base.wrapping_add(parent_off);
+                                            for k in 0..fda_count {
+                                                if let Ok(fd) = m.read_u32(from.wrapping_add(k * 4)) {
+                                                    out.push(fd as i32);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        consumed += 4 + len;
+    }
+    out
 }
 
 impl Drop for BinderFile {
     fn drop(&mut self) {
+        if let Some(handle) = self.remote_handle {
+            if let Some(r) = remote() {
+                (r.close)(handle);
+            }
+            return;
+        }
         lock().proc_release(self.id);
         driver().queue.notify();
     }
@@ -2851,7 +3229,7 @@ pub fn unsnap_file(r: &mut SnapR<'_>) -> Result<Arc<dyn FileHandle>, Refused> {
         return Err(Refused::new(format!("binder process {id} not in the restored driver")));
     }
     let node: Option<Arc<dyn Fn() -> Metadata + Send + Sync>> = meta.map(|m| Arc::new(move || m.clone()) as Arc<dyn Fn() -> Metadata + Send + Sync>);
-    Ok(Arc::new(BinderFile { ctx, id, node }))
+    Ok(Arc::new(BinderFile { ctx: Some(ctx), id, remote_handle: None, node }))
 }
 
 fn device_metadata() -> Metadata {
@@ -2863,7 +3241,8 @@ impl FileHandle for BinderFile {
     /// before any descriptor, `snap`), and its node as it is
     /// ([`unsnap_file`]).
     fn snap(&self, w: &mut crate::snap::W, _ids: &mut crate::snap::Ids) -> Result<crate::snap::Kind, crate::snap::Refused> {
-        w.str(&self.ctx.name);
+        let ctx = self.ctx.as_ref().ok_or_else(|| crate::snap::Refused::new("remote binder file cannot be snapshotted locally"))?;
+        w.str(&ctx.name);
         w.u64(self.id);
         w.bool(self.node.is_some());
         if let Some(n) = &self.node {
@@ -2895,6 +3274,12 @@ impl FileHandle for BinderFile {
     }
 
     fn mapped(&self, start: u64, len: u64) {
+        if let Some(handle) = self.remote_handle {
+            if let Some(r) = remote() {
+                (r.mapped)(handle, start, len);
+            }
+            return;
+        }
         let mut st = lock();
         if let Some(p) = st.procs.get_mut(&self.id) {
             if p.map.is_none() {
@@ -2910,10 +3295,16 @@ impl FileHandle for BinderFile {
     /// Readable when any of the process's threads has work
     /// (`binder_poll`, which asks for the polling thread alone).
     fn poll_readable(&self) -> bool {
+        if let Some(handle) = self.remote_handle {
+            return remote().is_some_and(|r| (r.poll)(handle) != 0);
+        }
         lock().procs.get(&self.id).is_some_and(|p| !p.todo.is_empty() || p.threads.values().any(|t| t.process_todo))
     }
 
     fn wait_queue(&self) -> u32 {
+        if self.remote_handle.is_some() {
+            return remote().map_or(0, |r| (r.queue)());
+        }
         driver().queue.id()
     }
 }
@@ -2986,8 +3377,61 @@ impl FileHandle for FreezeWaiter {
         nanos(self.clock) >= self.deadline || lock().procs.get(&self.proc).is_none_or(|p| p.outstanding <= 0)
     }
 
+    fn ready_in_ns(&self) -> Option<u64> {
+        let left = self.deadline.saturating_sub(nanos(self.clock));
+        Some(left.min(u64::MAX as u128) as u64)
+    }
+
     fn wait_queue(&self) -> u32 {
         driver().queue.id()
+    }
+}
+
+/// Cross-process binder waiter backed by [`Remote`].
+struct RemoteWaiter {
+    handle: i32,
+    tid: i32,
+    freeze: Option<(u64, u128)>,
+    clock: crate::syscalls::ClockFn,
+}
+
+impl std::fmt::Debug for RemoteWaiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote binder wait #{}.{}", self.handle, self.tid)
+    }
+}
+
+impl FileHandle for RemoteWaiter {
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
+        Err(Errno::EINVAL)
+    }
+
+    fn metadata(&self) -> Result<Metadata, Errno> {
+        Ok(device_metadata())
+    }
+
+    fn is_stream(&self) -> bool {
+        true
+    }
+
+    fn poll_readable(&self) -> bool {
+        if let Some((target, deadline)) = self.freeze {
+            if nanos(self.clock) >= deadline {
+                return true;
+            }
+            return remote().is_some_and(|r| (r.wait_ready)(self.handle, self.tid, target) != 0);
+        }
+        remote().is_some_and(|r| (r.wait_ready)(self.handle, self.tid, 0) != 0)
+    }
+
+    fn ready_in_ns(&self) -> Option<u64> {
+        let (_, deadline) = self.freeze?;
+        let left = deadline.saturating_sub(nanos(self.clock));
+        Some(left.min(u64::MAX as u128) as u64)
+    }
+
+    fn wait_queue(&self) -> u32 {
+        remote().map_or(0, |r| (r.queue)())
     }
 }
 

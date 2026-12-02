@@ -746,6 +746,28 @@ impl FdTable {
         })
     }
 
+    /// Return up to `max` lowest free descriptor numbers below `limit()`.
+    pub fn peek_free(&self, max: usize) -> Vec<i32> {
+        let limit = self.limit();
+        self.read(|t| {
+            let mut out = Vec::with_capacity(max);
+            for (i, slot) in t.entries.iter().enumerate() {
+                if out.len() >= max || i >= limit {
+                    break;
+                }
+                if slot.is_none() {
+                    out.push(i as i32);
+                }
+            }
+            let mut next = t.entries.len();
+            while out.len() < max && next < limit {
+                out.push(next as i32);
+                next += 1;
+            }
+            out
+        })
+    }
+
     /// Drop every descriptor, as the kernel does when a process dies. A pipe
     /// end left open would leave a reader waiting for an EOF that never comes.
     pub fn close_all(&self) {

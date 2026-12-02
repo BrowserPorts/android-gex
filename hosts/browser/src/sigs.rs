@@ -161,6 +161,10 @@ impl Home {
         self.pid
     }
 
+    pub(crate) fn thread_fs_files(&self, ctx_addr: u64) -> Option<Arc<gex_kernel::file::FdTable>> {
+        self.thread_fs.files_of(ctx_addr)
+    }
+
     /// The context slot of an ended thread back, for the next (`CtxSlots::give`).
     pub(crate) fn give_ctx(&self, ctx: u64) {
         self.slots.give(ctx);
@@ -579,7 +583,7 @@ fn view(home: &Home) -> Option<Rc<Signals>> {
 
 /// The process's namespace as published (`Home::vfs`), as this Worker last
 /// read it while that is still the current one (`NS`).
-fn namespace(home: &Home) -> Rc<Arc<gex_kernel::vfs::Namespace>> {
+pub(crate) fn namespace(home: &Home) -> Rc<Arc<gex_kernel::vfs::Namespace>> {
     let at = Arc::as_ptr(&home.vfs);
     let epoch = home.vfs.epoch();
     if let Some(ns) = NS.with(|n| n.borrow().as_ref().filter(|(v, e, _)| *v == at && *e == epoch).map(|(_, _, ns)| Rc::clone(ns))) {

@@ -121,21 +121,116 @@ impl Inner {
     }
 }
 
-/// One mount of binderfs.
+/// The global kernel's binderfs mounts, for multi-Worker hosts.
+#[derive(Clone, Copy)]
+pub struct Remote {
+    pub mount: extern "C" fn(max: u32) -> i32,
+    /// Open a binder device in `mount_id`: returns a binder handle >= 0 or
+    /// negated errno. Writes `(minor, mode)` into `meta_out` (8 bytes).
+    pub open_dev: extern "C" fn(mount_id: i32, name: crate::PAddr, name_len: u32, meta_out: crate::PAddr) -> i32,
+    /// Stat a node in `mount_id`: returns 0 on ok (writing `mode: u32, minor: u32, kind: u32`
+    /// where kind 0=root_dir, 1=control, 2=device), or negated errno.
+    pub stat: extern "C" fn(mount_id: i32, path: crate::PAddr, path_len: u32, out: crate::PAddr) -> i32,
+    /// List root directory entries as lines `minor name\n`: returns byte len or negated errno.
+    pub list: extern "C" fn(mount_id: i32, out: crate::PAddr, cap: u32) -> i32,
+    pub unlink: extern "C" fn(mount_id: i32, path: crate::PAddr, path_len: u32) -> i32,
+    pub rename: extern "C" fn(mount_id: i32, from: crate::PAddr, from_len: u32, to: crate::PAddr, to_len: u32) -> i32,
+    pub chmod: extern "C" fn(mount_id: i32, path: crate::PAddr, path_len: u32, mode: u32) -> i32,
+    /// `BINDER_CTL_ADD`: writes `(major: u32, minor: u32, refused_errno: i32)` into `out` (12 bytes).
+    /// Returns 0 on success/refusal-after-write, or negated errno if allocation failed.
+    pub ctl_add: extern "C" fn(mount_id: i32, name: crate::PAddr, name_len: u32, out: crate::PAddr) -> i32,
+}
+
+static REMOTE: std::sync::OnceLock<Remote> = std::sync::OnceLock::new();
+
+pub fn set_remote(r: Remote) {
+    let _ = REMOTE.set(r);
+}
+
+fn remote() -> Option<Remote> {
+    REMOTE.get().copied()
+}
+
+/// One mount of binderfs: either local or backed by `hosts/kernel` (`mount_id`).
 pub struct BinderFs {
-    inner: Arc<Mutex<Inner>>,
+    inner: Option<Arc<Mutex<Inner>>>,
+    remote_mount: Option<i32>,
 }
 
 impl BinderFs {
     /// A mount that may hold `max` devices, with the three it starts with.
     pub fn new(max: u32) -> Result<BinderFs, Errno> {
+        if let Some(r) = remote() {
+            let id = (r.mount)(max);
+            if id < 0 {
+                return Err(Errno(-id));
+            }
+            return Ok(BinderFs { inner: None, remote_mount: Some(id) });
+        }
+        Self::new_local(max)
+    }
+
+    /// Always create a local in-memory mount (used inside `hosts/kernel` itself).
+    pub fn new_local(max: u32) -> Result<BinderFs, Errno> {
         let slot = Arc::new(Slot { minor: take_minor().ok_or(Errno::ENOSPC)?, counted: None });
         let control = Node { name: CONTROL.to_string(), slot, mode: Arc::new(AtomicU32::new(0o600)), ctx: None };
         let mut inner = Inner { nodes: vec![control], max, count: Arc::new(AtomicU32::new(0)), root_mode: 0o755 };
         for name in DEVICES {
             inner.add(name)?;
         }
-        Ok(BinderFs { inner: Arc::new(Mutex::new(inner)) })
+        Ok(BinderFs { inner: Some(Arc::new(Mutex::new(inner))), remote_mount: None })
+    }
+
+    /// Attach to an existing global mount in `hosts/kernel` (mount 0 is `/dev/binderfs`).
+    pub fn from_remote(mount_id: i32) -> BinderFs {
+        BinderFs { inner: None, remote_mount: Some(mount_id) }
+    }
+
+    /// Server-side helper for `hosts/kernel` `BINDER_CTL_ADD`.
+    /// Returns `(major, minor, refused_after_write)` or immediate `Err`.
+    pub fn ctl_add_local(&self, name: &str) -> Result<(u32, u32, Option<Errno>), Errno> {
+        let mut inner = self.lock();
+        let minor = inner.add(name)?;
+        let taken = inner.nodes[..inner.nodes.len() - 1].iter().any(|n| n.name == name) || name == "features";
+        let refused = if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            Some(Errno::EACCES)
+        } else if taken {
+            Some(Errno::EEXIST)
+        } else {
+            None
+        };
+        if refused.is_some() {
+            inner.nodes.pop();
+        }
+        Ok((MAJOR as u32, minor, refused))
+    }
+
+    /// Server-side helper for `hosts/kernel` to open a binder device and get its metadata.
+    pub fn open_dev_local(&self, name: &str) -> Result<(BinderFile, u32, u32), Errno> {
+        let inner = self.lock();
+        let node = inner.nodes.iter().find(|n| n.name == name).ok_or(Errno::ENOENT)?;
+        let ctx = node.ctx.as_ref().ok_or(Errno::EINVAL)?;
+        let minor = node.slot.minor;
+        let mode = node.mode.load(Ordering::Relaxed);
+        let (slot, m_arc) = (Arc::clone(&node.slot), Arc::clone(&node.mode));
+        Ok((BinderFile::open(Arc::clone(ctx)).at_node(Arc::new(move || node_metadata(slot.minor, &m_arc))), minor, mode))
+    }
+
+    /// Server-side helper: `(mode, minor, kind)` where kind 0=root, 1=control, 2=device.
+    pub fn stat_local(&self, path: &str) -> Result<(u32, u32, u32), Errno> {
+        let inner = self.lock();
+        if path.is_empty() {
+            return Ok((inner.root_mode, 0, 0));
+        }
+        let node = inner.nodes.iter().find(|n| n.name == path).ok_or(Errno::ENOENT)?;
+        let kind = if node.ctx.is_none() { 1 } else { 2 };
+        Ok((node.mode.load(Ordering::Relaxed), node.slot.minor, kind))
+    }
+
+    /// Server-side helper: list nodes as `(minor, name)`.
+    pub fn list_local(&self) -> Vec<(u32, String)> {
+        let inner = self.lock();
+        inner.nodes.iter().map(|n| (n.slot.minor, n.name.clone())).collect()
     }
 
     /// The `max=` of a mount's option string; the most there can be when
@@ -161,7 +256,25 @@ impl BinderFs {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.as_ref().expect("local binderfs").lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn remote_meta(mode: u32, minor: u32, kind: u32) -> Metadata {
+    if kind == 0 {
+        return Metadata { mode, ..Metadata::dir() };
+    }
+    Metadata {
+        file_type: FileType::CharDevice,
+        size: 0,
+        mode,
+        ino: minor as u64 + INODE_OFFSET,
+        mtime: 0,
+        nlink: 1,
+        rdev: rdev(minor),
+        dev: 0,
+        times: Default::default(),
+        owner: None,
     }
 }
 
@@ -183,6 +296,85 @@ impl FileSystem for BinderFs {
     }
 
     fn open(&self, path: &str, flags: u64, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        if let Some(mount_id) = self.remote_mount {
+            let r = remote().ok_or(Errno::ENODEV)?;
+            if path == "features" {
+                if super::writes(flags) {
+                    return Err(Errno::EISDIR);
+                }
+                let mut entries = vec![
+                    DirEntry { name: ".".into(), file_type: FileType::Directory, ino: 1 },
+                    DirEntry { name: "..".into(), file_type: FileType::Directory, ino: 1 },
+                ];
+                entries.extend(FEATURES.iter().enumerate().map(|(i, f)| DirEntry { name: f.to_string(), file_type: FileType::Regular, ino: FEATURES_INO + 1 + i as u64 }));
+                return Ok(Arc::new(Dir { entries, metadata: features_metadata() }));
+            }
+            if let Some(i) = feature(path) {
+                if super::writes(flags) {
+                    return Err(Errno::EACCES);
+                }
+                return Ok(Arc::new(Feature(i)));
+            }
+            if path.is_empty() {
+                if super::writes(flags) {
+                    return Err(Errno::EISDIR);
+                }
+                let mut st = [0u32; 3];
+                let rc = (r.stat)(mount_id, 0, 0, st.as_mut_ptr() as usize as crate::PAddr);
+                if rc < 0 {
+                    return Err(Errno(-rc));
+                }
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = (r.list)(mount_id, buf.as_mut_ptr() as usize as crate::PAddr, buf.len() as u32);
+                if n < 0 {
+                    return Err(Errno(-n));
+                }
+                let mut entries = vec![
+                    DirEntry { name: ".".into(), file_type: FileType::Directory, ino: 1 },
+                    DirEntry { name: "..".into(), file_type: FileType::Directory, ino: 1 },
+                ];
+                let text = String::from_utf8_lossy(&buf[..n as usize]);
+                for line in text.lines() {
+                    if let Some((minor_s, name)) = line.split_once(' ') {
+                        if let Ok(minor) = minor_s.parse::<u32>() {
+                            entries.push(DirEntry { name: name.to_string(), file_type: FileType::CharDevice, ino: minor as u64 + INODE_OFFSET });
+                        }
+                    }
+                }
+                entries.push(DirEntry { name: "features".into(), file_type: FileType::Directory, ino: FEATURES_INO });
+                return Ok(Arc::new(Dir { entries, metadata: Metadata { mode: st[0], ..Metadata::dir() } }));
+            }
+            if path == CONTROL {
+                let mut st = [0u32; 3];
+                let rc = (r.stat)(mount_id, path.as_ptr() as usize as crate::PAddr, path.len() as u32, st.as_mut_ptr() as usize as crate::PAddr);
+                if rc < 0 {
+                    return Err(Errno(-rc));
+                }
+                return Ok(Arc::new(RemoteControl { mount_id, minor: st[1], mode: st[0] }));
+            }
+            let mut meta_out = [0u32; 2];
+            let handle = (r.open_dev)(mount_id, path.as_ptr() as usize as crate::PAddr, path.len() as u32, meta_out.as_mut_ptr() as usize as crate::PAddr);
+            if handle < 0 {
+                if handle == -Errno::ENOENT.0 && flags & crate::fs::oflags::O_CREAT != 0 && !path.contains('/') {
+                    return Err(Errno::EACCES);
+                }
+                return Err(Errno(-handle));
+            }
+            let (minor, mode) = (meta_out[0], meta_out[1]);
+            let name_owned = path.to_string();
+            return Ok(Arc::new(BinderFile::from_remote(
+                handle,
+                Arc::new(move || {
+                    if let Some(r) = remote() {
+                        let mut st = [0u32; 3];
+                        if (r.stat)(mount_id, name_owned.as_ptr() as usize as crate::PAddr, name_owned.len() as u32, st.as_mut_ptr() as usize as crate::PAddr) == 0 {
+                            return remote_meta(st[0], st[1], 2);
+                        }
+                    }
+                    remote_meta(mode, minor, 2)
+                }),
+            )));
+        }
         let inner = self.lock();
         if path.is_empty() || path == "features" {
             if super::writes(flags) {
@@ -214,20 +406,29 @@ impl FileSystem for BinderFs {
         let (slot, mode) = (Arc::clone(&node.slot), Arc::clone(&node.mode));
         match &node.ctx {
             Some(ctx) => Ok(Arc::new(BinderFile::open(Arc::clone(ctx)).at_node(Arc::new(move || node_metadata(slot.minor, &mode))))),
-            None => Ok(Arc::new(Control { fs: Arc::clone(&self.inner), slot, mode })),
+            None => Ok(Arc::new(Control { fs: Arc::clone(self.inner.as_ref().expect("local binderfs")), slot, mode })),
         }
     }
 
     fn metadata(&self, path: &str) -> Result<Metadata, Errno> {
-        let inner = self.lock();
-        if path.is_empty() {
-            return Ok(Metadata { mode: inner.root_mode, ..Metadata::dir() });
-        }
         if path == "features" {
             return Ok(features_metadata());
         }
         if let Some(i) = feature(path) {
             return Ok(feature_metadata(i));
+        }
+        if let Some(mount_id) = self.remote_mount {
+            let r = remote().ok_or(Errno::ENODEV)?;
+            let mut st = [0u32; 3];
+            let rc = (r.stat)(mount_id, path.as_ptr() as usize as crate::PAddr, path.len() as u32, st.as_mut_ptr() as usize as crate::PAddr);
+            if rc < 0 {
+                return Err(Errno(-rc));
+            }
+            return Ok(remote_meta(st[0], st[1], st[2]));
+        }
+        let inner = self.lock();
+        if path.is_empty() {
+            return Ok(Metadata { mode: inner.root_mode, ..Metadata::dir() });
         }
         inner.nodes.iter().find(|n| n.name == path).map(Node::metadata).ok_or(Errno::ENOENT)
     }
@@ -236,10 +437,15 @@ impl FileSystem for BinderFs {
     /// that have it open keep it. `binder-control` and what is in
     /// `features` stay.
     fn unlink(&self, path: &str) -> Result<(), Errno> {
-        let mut inner = self.lock();
         if path == CONTROL || path == "features" || feature(path).is_some() {
             return Err(Errno::EPERM);
         }
+        if let Some(mount_id) = self.remote_mount {
+            let r = remote().ok_or(Errno::ENODEV)?;
+            let rc = (r.unlink)(mount_id, path.as_ptr() as usize as crate::PAddr, path.len() as u32);
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(()) };
+        }
+        let mut inner = self.lock();
         let at = inner.nodes.iter().position(|n| n.name == path).ok_or(Errno::ENOENT)?;
         inner.nodes.remove(at);
         Ok(())
@@ -259,10 +465,21 @@ impl FileSystem for BinderFs {
     /// A device may be renamed, over another too (`binderfs_rename`);
     /// `binder-control` neither moves nor is replaced.
     fn rename(&self, from: &str, to: &str) -> Result<(), Errno> {
-        let mut inner = self.lock();
         if from == CONTROL || to == CONTROL || from.contains('/') || to.contains('/') || from == "features" || to == "features" {
             return Err(Errno::EPERM);
         }
+        if let Some(mount_id) = self.remote_mount {
+            let r = remote().ok_or(Errno::ENODEV)?;
+            let rc = (r.rename)(
+                mount_id,
+                from.as_ptr() as usize as crate::PAddr,
+                from.len() as u32,
+                to.as_ptr() as usize as crate::PAddr,
+                to.len() as u32,
+            );
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(()) };
+        }
+        let mut inner = self.lock();
         let at = inner.nodes.iter().position(|n| n.name == from).ok_or(Errno::ENOENT)?;
         if from == to {
             return Ok(());
@@ -275,12 +492,17 @@ impl FileSystem for BinderFs {
     }
 
     fn chmod(&self, path: &str, mode: u32) -> Result<(), Errno> {
+        if path == "features" || feature(path).is_some() {
+            return Ok(());
+        }
+        if let Some(mount_id) = self.remote_mount {
+            let r = remote().ok_or(Errno::ENODEV)?;
+            let rc = (r.chmod)(mount_id, path.as_ptr() as usize as crate::PAddr, path.len() as u32, mode);
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(()) };
+        }
         let mut inner = self.lock();
         if path.is_empty() {
             inner.root_mode = mode & 0o7777;
-            return Ok(());
-        }
-        if path == "features" || feature(path).is_some() {
             return Ok(());
         }
         let node = inner.nodes.iter().find(|n| n.name == path).ok_or(Errno::ENOENT)?;
@@ -375,6 +597,59 @@ impl FileHandle for Control {
                 }
                 None => Ok(0),
             }
+        })())
+    }
+}
+
+struct RemoteControl {
+    mount_id: i32,
+    minor: u32,
+    mode: u32,
+}
+
+impl std::fmt::Debug for RemoteControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "binder-control (remote mount {})", self.mount_id)
+    }
+}
+
+impl FileHandle for RemoteControl {
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
+        Err(Errno::EINVAL)
+    }
+    fn metadata(&self) -> Result<Metadata, Errno> {
+        if let Some(r) = remote() {
+            let mut st = [0u32; 3];
+            if (r.stat)(self.mount_id, CONTROL.as_ptr() as usize as crate::PAddr, CONTROL.len() as u32, st.as_mut_ptr() as usize as crate::PAddr) == 0 {
+                return Ok(remote_meta(st[0], st[1], 1));
+            }
+        }
+        Ok(remote_meta(self.mode, self.minor, 1))
+    }
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn ioctl(&self, m: &mut crate::GuestMem<'_>, request: u64, arg: u64) -> Option<SysResult> {
+        if request != CTL_ADD {
+            return Some(Err(Errno::EINVAL));
+        }
+        Some((|| {
+            let r = remote().ok_or(Errno::ENODEV)?;
+            let raw = m.read(arg, 256)?;
+            let len = raw[..255].iter().position(|&b| b == 0).unwrap_or(255);
+            let name = String::from_utf8_lossy(&raw[..len]).into_owned();
+            let mut out = [0u32; 3];
+            let rc = (r.ctl_add)(self.mount_id, name.as_ptr() as usize as crate::PAddr, name.len() as u32, out.as_mut_ptr() as usize as crate::PAddr);
+            if rc < 0 {
+                return Err(Errno(-rc));
+            }
+            let (major, minor, refused) = (out[0], out[1], out[2] as i32);
+            m.write_u32(arg + 256, major)?;
+            m.write_u32(arg + 260, minor)?;
+            if refused != 0 {
+                return Err(Errno(refused));
+            }
+            Ok(0)
         })())
     }
 }

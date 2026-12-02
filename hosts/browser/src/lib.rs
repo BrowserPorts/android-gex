@@ -776,6 +776,39 @@ extern "C" {
         out: gex_kernel::PAddr,
         out_cap: u32,
     ) -> i32;
+    fn k_binder_queue() -> u32;
+    #[allow(clippy::too_many_arguments)]
+    fn k_binder_ioctl(
+        handle: i32,
+        pid: i32,
+        tid: i32,
+        euid: u32,
+        flags: u32,
+        secid: u32,
+        now_ns: u64,
+        req: u64,
+        arg: u64,
+        in_fds: gex_kernel::PAddr,
+        in_fds_len: u32,
+        free_fds: gex_kernel::PAddr,
+        free_fds_cnt: u32,
+        out_buf: gex_kernel::PAddr,
+        out_cap: u32,
+    ) -> i32;
+    fn k_binder_mapped(handle: i32, start: u64, len: u64);
+    fn k_binder_poll(handle: i32) -> i32;
+    fn k_binder_wait_ready(handle: i32, tid: i32, freeze_target: u64) -> i32;
+    fn k_binder_interrupted(handle: i32, tid: i32);
+    fn k_binder_dup(handle: i32) -> i32;
+    fn k_binder_close(handle: i32);
+    fn k_binderfs_mount(max: u32) -> i32;
+    fn k_binderfs_open_dev(mount_id: i32, name: gex_kernel::PAddr, name_len: u32, meta_out: gex_kernel::PAddr) -> i32;
+    fn k_binderfs_stat(mount_id: i32, path: gex_kernel::PAddr, path_len: u32, out: gex_kernel::PAddr) -> i32;
+    fn k_binderfs_list(mount_id: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_binderfs_unlink(mount_id: i32, path: gex_kernel::PAddr, path_len: u32) -> i32;
+    fn k_binderfs_rename(mount_id: i32, from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32) -> i32;
+    fn k_binderfs_chmod(mount_id: i32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32;
+    fn k_binderfs_ctl_add(mount_id: i32, name: gex_kernel::PAddr, name_len: u32, out: gex_kernel::PAddr) -> i32;
 
 }
 
@@ -1975,6 +2008,78 @@ fn gi_close(id: i32) {
     unsafe { k_inet_close(id) }
 }
 
+fn binder_rebuild_fd(desc: &str) -> Option<Arc<gex_kernel::file::OpenFile>> {
+    let home = sigs::home()?;
+    let ns = sigs::namespace(home);
+    scm_rebuild(&ns, desc)
+}
+
+extern "C" fn rb_queue() -> u32 {
+    unsafe { k_binder_queue() }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rb_ioctl(
+    handle: i32,
+    pid: i32,
+    tid: i32,
+    euid: u32,
+    flags: u32,
+    secid: u32,
+    now_ns: u64,
+    req: u64,
+    arg: u64,
+    in_fds: gex_kernel::PAddr,
+    in_fds_len: u32,
+    free_fds: gex_kernel::PAddr,
+    free_fds_cnt: u32,
+    out_buf: gex_kernel::PAddr,
+    out_cap: u32,
+) -> i32 {
+    unsafe { k_binder_ioctl(handle, pid, tid, euid, flags, secid, now_ns, req, arg, in_fds, in_fds_len, free_fds, free_fds_cnt, out_buf, out_cap) }
+}
+extern "C" fn rb_mapped(handle: i32, start: u64, len: u64) {
+    unsafe { k_binder_mapped(handle, start, len) }
+}
+extern "C" fn rb_poll(handle: i32) -> i32 {
+    unsafe { k_binder_poll(handle) }
+}
+extern "C" fn rb_wait_ready(handle: i32, tid: i32, freeze_target: u64) -> i32 {
+    unsafe { k_binder_wait_ready(handle, tid, freeze_target) }
+}
+extern "C" fn rb_interrupted(handle: i32, tid: i32) {
+    unsafe { k_binder_interrupted(handle, tid) }
+}
+extern "C" fn rb_dup(handle: i32) -> i32 {
+    unsafe { k_binder_dup(handle) }
+}
+extern "C" fn rb_close(handle: i32) {
+    unsafe { k_binder_close(handle) }
+}
+extern "C" fn rbfs_mount(max: u32) -> i32 {
+    unsafe { k_binderfs_mount(max) }
+}
+extern "C" fn rbfs_open_dev(mount_id: i32, name: gex_kernel::PAddr, name_len: u32, meta_out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_binderfs_open_dev(mount_id, name, name_len, meta_out) }
+}
+extern "C" fn rbfs_stat(mount_id: i32, path: gex_kernel::PAddr, path_len: u32, out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_binderfs_stat(mount_id, path, path_len, out) }
+}
+extern "C" fn rbfs_list(mount_id: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_binderfs_list(mount_id, out, cap) }
+}
+extern "C" fn rbfs_unlink(mount_id: i32, path: gex_kernel::PAddr, path_len: u32) -> i32 {
+    unsafe { k_binderfs_unlink(mount_id, path, path_len) }
+}
+extern "C" fn rbfs_rename(mount_id: i32, from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32) -> i32 {
+    unsafe { k_binderfs_rename(mount_id, from, from_len, to, to_len) }
+}
+extern "C" fn rbfs_chmod(mount_id: i32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32 {
+    unsafe { k_binderfs_chmod(mount_id, path, path_len, mode) }
+}
+extern "C" fn rbfs_ctl_add(mount_id: i32, name: gex_kernel::PAddr, name_len: u32, out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_binderfs_ctl_add(mount_id, name, name_len, out) }
+}
+
 /// Where a unix socket's two ends live, when there is a global kernel to put
 /// them in.
 fn global_sockets() -> Option<gex_kernel::unix::Remote> {
@@ -1983,6 +2088,28 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
     }
     // And one boot instant for every process's monotonic clocks.
     gex_kernel::share_monotonic_base(|want| unsafe { k_boot_secs(want as u32) } as u64);
+    gex_kernel::binder::set_remote(gex_kernel::binder::Remote {
+        queue: rb_queue,
+        ioctl: rb_ioctl,
+        mapped: rb_mapped,
+        poll: rb_poll,
+        wait_ready: rb_wait_ready,
+        interrupted: rb_interrupted,
+        dup: rb_dup,
+        close: rb_close,
+        describe_fd: scm_describe,
+        rebuild_fd: binder_rebuild_fd,
+    });
+    gex_kernel::vfs::binderfs::set_remote(gex_kernel::vfs::binderfs::Remote {
+        mount: rbfs_mount,
+        open_dev: rbfs_open_dev,
+        stat: rbfs_stat,
+        list: rbfs_list,
+        unlink: rbfs_unlink,
+        rename: rbfs_rename,
+        chmod: rbfs_chmod,
+        ctl_add: rbfs_ctl_add,
+    });
     gex_kernel::share_monotonic_held(|add| unsafe { k_mono_held(add) });
     // And one table of DNS answers: a name one process resolved means the
     // same address in the process that connects to it.
@@ -2351,7 +2478,16 @@ fn mount_devices(kernel: &mut Kernel) -> Option<crate::wl::WaylandDevice> {
     // mmdevapi picks no driver and a program finds no audio device
     // (waveOutGetNumDevs 0).
     devfs.add_oss();
+    for name in ["binder", "hwbinder", "vndbinder"] {
+        devfs.add_link(name, &format!("/dev/binderfs/{name}"));
+    }
     kernel.vfs.mount("/dev", Arc::new(devfs));
+    if unsafe { k_present() } != 0 {
+        kernel.vfs.mount("/dev/binderfs", Arc::new(gex_kernel::vfs::BinderFs::from_remote(0)));
+    } else if let Ok(bfs) = gex_kernel::vfs::BinderFs::new(gex_kernel::vfs::BinderFs::options("").expect("no options")) {
+        kernel.vfs.mount("/dev/binderfs", Arc::new(bfs));
+    }
+    kernel.vfs.mount("/sys/fs/selinux", Arc::new(gex_kernel::vfs::SelinuxFs::of_kernel()));
     // POSIX shared memory (shm_open) is files in /dev/shm, one filesystem
     // for every process so a name one creates another opens (Chromium's
     // processes, in a CEF game). The shim's memory is the processes' shared
@@ -4206,6 +4342,9 @@ struct Owed {
     /// The call is made again once its wait is over (an `accept`, a
     /// `recvmsg`, a transfer), from its instruction, rather than finished.
     reissue: bool,
+    /// Binder fd whose wait was parked (`retry_ioctl`), so a signal that ends
+    /// the wait without re-issuing tells the driver (`BinderFile::interrupted`).
+    binder_fd: Option<i32>,
 }
 
 impl Run {
@@ -9631,12 +9770,15 @@ fn syscall_entry(ctx: i32, pc: i64) {
                 // The kernel's own finish for a wait it parked; here the call
                 // is made again instead (`finish_parked`).
                 k.retry_sigwait = None;
+                let binder_fd = k.retry_ioctl.take().map(|(fd, _, _)| fd);
                 let owed = Owed {
                     restore_sigmask: k.restore_sigmask.take(),
                     write_blocked: std::mem::take(&mut k.write_blocked),
                     reissue: k.retry_accept.take().is_some()
                         | k.retry_recvmsg.take().is_some()
-                        | k.retry_transfer.take().is_some(),
+                        | k.retry_transfer.take().is_some()
+                        | binder_fd.is_some(),
+                    binder_fd,
                 };
                 {
                     let mut r = h.threads[cur()].run();
@@ -10745,6 +10887,9 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
     if let Some(inst) = Arc::clone(&file.handle).as_inotify() {
         return inst.dup_id().map(|id| format!("inotify:{id}"));
     }
+    if let Some(bf) = Arc::clone(&file.handle).as_binder() {
+        return bf.dup_id().map(|id| format!("binder:{id}"));
+    }
     if let Some(set) = Arc::clone(&file.handle).as_epoll() {
         let key = Arc::as_ptr(&file.handle) as *const () as usize;
         return Some(format!("epoll:{key}:{}", set.describe()));
@@ -10958,6 +11103,28 @@ fn rebuild_carried(
         OpenFile::new(
             Arc::new(gex_kernel::pty::RemotePty { id, master, remote: r }),
             path.to_string(),
+            flags,
+            true,
+            true,
+        )
+    } else if let Some(id) = path.strip_prefix("binder:").and_then(|v| v.parse::<i32>().ok()) {
+        OpenFile::new(
+            Arc::new(gex_kernel::binder::BinderFile::from_remote(
+                id,
+                Arc::new(|| gex_kernel::vfs::Metadata {
+                    file_type: gex_kernel::vfs::FileType::CharDevice,
+                    size: 0,
+                    mode: 0o600,
+                    ino: 1,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                }),
+            )),
+            "/dev/binder".to_string(),
             flags,
             true,
             true,
@@ -15185,6 +15352,18 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
         return None;
     }
     let call = gex_kernel::syscalls::free_class_of(&gm, regs, compat)?;
+    // Binder ioctls run through Kernel::binder_ioctl (which parks and retries).
+    if call.number() == nr::IOCTL {
+        let fd = call.args()[0] as i32;
+        let own_fds = sigs::home().and_then(|h| h.thread_fs_files(ctx_addr));
+        let fds = match own_fds.as_deref() {
+            Some(t) => Some(t),
+            None => fds_free(),
+        };
+        if fds.is_some_and(|t| t.get(fd).is_ok_and(|f| Arc::clone(&f.handle).as_binder().is_some())) {
+            return None;
+        }
+    }
     // Its process has exited under it (as the full call): the thread goes,
     // without the call.
     if exited() {
@@ -15372,7 +15551,7 @@ fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> 
         r.pc = pc + gex_abi::SYSCALL_INST_BYTES;
         r.waiting = r.park_as(waiting);
         r.blocked_on = Some(op);
-        r.owed = Owed { restore_sigmask, write_blocked, reissue };
+        r.owed = Owed { restore_sigmask, write_blocked, reissue, binder_fd: None };
     }
     waitq::begin_turn();
     // The compositor first, as the locked turn pumps it (`schedule`): this is
@@ -15761,6 +15940,20 @@ fn finish_wait(r: &mut Run, i: usize, ctx_addr: u64, tid: i32, timed_out: bool, 
     // `accept`, a `recvmsg`, a transfer), unless a signal ended it.
     if res == Err(PI_RETRY) || (owed.reissue && res != Err(Errno::EINTR)) {
         return Done::At(ctx_addr, pc - gex_abi::SYSCALL_INST_BYTES);
+    }
+    if let Some(fd) = owed.binder_fd {
+        let own_fds = sigs::home().and_then(|h| h.thread_fs_files(ctx_addr));
+        let fds = match own_fds.as_deref() {
+            Some(t) => Some(t),
+            None => fds_free(),
+        };
+        if let Some(fds) = fds {
+            if let Ok(f) = fds.get(fd) {
+                if let Some(b) = Arc::clone(&f.handle).as_binder() {
+                    b.interrupted(tid);
+                }
+            }
+        }
     }
     // A parked call's answer never reaches the syscall ring (the
     // ring is written when the call is made), so an error here is

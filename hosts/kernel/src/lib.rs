@@ -20,6 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use gex_kernel::proc::ProcTable;
 
 mod audio;
+mod binder;
 mod joy;
 mod pagefs;
 mod pagespawn;
@@ -5226,8 +5227,43 @@ impl Drop for FdToken {
             k_sock_close(id);
         } else if let Some(id) = name.strip_prefix("inetg:").and_then(|v| v.split_once(':')?.1.parse().ok()) {
             k_inet_close(id);
+        } else if let Some(id) = name.strip_prefix("binder:").and_then(|v| v.parse().ok()) {
+            binder::k_binder_close(id);
         }
     }
+}
+
+pub(crate) fn make_fd_token(desc: &str) -> std::sync::Arc<gex_kernel::file::OpenFile> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    gex_kernel::file::OpenFile::new(
+        std::sync::Arc::new(FdToken {
+            serial,
+            desc: desc.to_string(),
+        }),
+        format!("{serial} {desc}"),
+        0,
+        false,
+        false,
+    )
+}
+
+pub(crate) fn claim_fd_token(f: &std::sync::Arc<gex_kernel::file::OpenFile>, pid: i32) -> Option<String> {
+    let (serial, desc) = f.path.split_once(' ')?;
+    let serial = serial.parse::<u64>().ok()?;
+    let (flags, name) = desc_name(desc);
+    if let Some(pipe) = pipe_of(name) {
+        let write = flags & 3 != 0;
+        let mut h = pipe_holders().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = h.get_mut(&IN_FLIGHT) {
+            if let Some(pos) = v.iter().position(|&(p, w)| p == pipe && w == write) {
+                v.swap_remove(pos);
+            }
+        }
+        h.entry(pid).or_default().push((pipe, write));
+    }
+    taken().lock().unwrap_or_else(|e| e.into_inner()).insert(serial);
+    Some(desc.to_string())
 }
 
 impl gex_kernel::vfs::FileHandle for FdToken {
@@ -5360,7 +5396,7 @@ pub extern "C" fn k_sock_exists(path: gex_kmem::PAddr, path_len: u32) -> i32 {
 /// A path exactly as the caller wrote it. A socket name is compared for
 /// equality, never looked up, so the leading slash must survive -- trimming one
 /// end's would make two different names.
-fn path_of_raw(at: gex_kmem::PAddr, len: u32) -> String {
+pub(crate) fn path_of_raw(at: gex_kmem::PAddr, len: u32) -> String {
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
         unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };

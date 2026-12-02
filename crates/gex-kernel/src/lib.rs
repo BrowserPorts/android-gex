@@ -220,6 +220,14 @@ impl<'a> GuestMem<'a> {
         self.user.set(on);
     }
 
+    pub fn user_checks(&self) -> bool {
+        self.user.get()
+    }
+
+    pub fn untags(&self) -> bool {
+        self.tags == Tags::All
+    }
+
     /// Turn [`Self::set_user`] off for the kernel's own accesses, and say
     /// what it was, to be set again after them.
     pub fn take_user(&self) -> bool {
