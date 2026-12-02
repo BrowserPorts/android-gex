@@ -22,6 +22,7 @@ use gex_kernel::proc::ProcTable;
 mod audio;
 mod binder;
 mod joy;
+mod mounts;
 mod pagefs;
 mod pagespawn;
 mod pagetar;
@@ -273,10 +274,14 @@ pub extern "C" fn k_panic_len() -> u32 {
 
 /// The system's processes. A `static` here is already the same bytes for every
 /// Worker, because this module's memory is the shared one -- that is the trick.
-fn procs() -> &'static ProcTable {
+pub(crate) fn procs() -> &'static std::sync::Arc<ProcTable> {
     note_panics();
-    static PROCS: OnceLock<ProcTable> = OnceLock::new();
-    PROCS.get_or_init(ProcTable::new)
+    static PROCS: OnceLock<std::sync::Arc<ProcTable>> = OnceLock::new();
+    PROCS.get_or_init(|| {
+        let p = std::sync::Arc::new(ProcTable::new());
+        gex_kernel::cgroup::set_procs(&p);
+        p
+    })
 }
 
 /// Which dispatch slots the code of a given identity was translated into. Keyed
@@ -1944,6 +1949,9 @@ static mut SCRATCH: [u8; 4096] = [0; 4096];
 #[no_mangle]
 pub extern "C" fn k_spawn(ppid: i32) -> i32 {
     let pid = procs().spawn(ppid);
+    if pid > 0 {
+        mounts::on_fork(ppid, pid);
+    }
     // A forked child starts with its parent's translations: it holds what
     // the parent holds.
     if pid > 0 {
@@ -2040,6 +2048,7 @@ pub extern "C" fn k_exit(pid: i32, status: i32) {
     // What it wrote is kept before its parent hears it ended. A failure is
     // the write-back's to say: it tries again and reports it.
     let _ = gex_kernel::vfs::tmpfs::persist::exited();
+    mounts::on_exit(pid);
     procs().exit_code(pid, status);
 }
 
@@ -3400,7 +3409,7 @@ pub extern "C" fn k_fs_limit(lo: u32, hi: u32) -> i32 {
 }
 
 /// The root every process sees.
-fn rootfs() -> &'static std::sync::Arc<gex_kernel::vfs::TmpFs> {
+pub(crate) fn rootfs() -> &'static std::sync::Arc<gex_kernel::vfs::TmpFs> {
     note_panics();
     static ROOT: OnceLock<std::sync::Arc<gex_kernel::vfs::TmpFs>> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -3428,7 +3437,7 @@ fn handles() -> &'static Handles {
     H.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn handle_at(id: i32) -> Option<std::sync::Arc<dyn FileHandle>> {
+pub(crate) fn handle_at(id: i32) -> Option<std::sync::Arc<dyn FileHandle>> {
     handles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3439,7 +3448,7 @@ fn handle_at(id: i32) -> Option<std::sync::Arc<dyn FileHandle>> {
 
 /// A path argument, copied out of the caller's memory (this module cannot
 /// dereference an address in it).
-fn path_of(at: gex_kmem::PAddr, len: u32) -> String {
+pub(crate) fn path_of(at: gex_kmem::PAddr, len: u32) -> String {
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
         unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };
@@ -3479,7 +3488,7 @@ fn as_ret(r: Result<u64, gex_kernel::errno::Errno>) -> i32 {
     }
 }
 
-fn as_unit(r: Result<(), gex_kernel::errno::Errno>) -> i32 {
+pub(crate) fn as_unit(r: Result<(), gex_kernel::errno::Errno>) -> i32 {
     match r {
         Ok(()) => 0,
         Err(e) => -e.0,
@@ -3524,7 +3533,7 @@ pub extern "C" fn k_fs_open_now(path: gex_kmem::PAddr, path_len: u32, flags: u64
 
 /// A slot for `h` in the handle table: the first free one, so an open/close
 /// loop does not grow it unbounded.
-fn install_handle(h: std::sync::Arc<dyn FileHandle>) -> i32 {
+pub(crate) fn install_handle(h: std::sync::Arc<dyn FileHandle>) -> i32 {
     let mut t = handles().lock().unwrap_or_else(|e| e.into_inner());
     match t.iter().position(|s| s.is_none()) {
         Some(i) => {

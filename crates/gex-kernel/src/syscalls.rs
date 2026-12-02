@@ -4110,7 +4110,7 @@ impl PathIo<'_> {
                 if crate::vfs::writes(flags) {
                     return Err(Errno::EPERM);
                 }
-                let handle = Arc::new(crate::vfs::MountNsFile(self.view.mount_ns()));
+                let handle: Arc<dyn crate::vfs::FileHandle> = self.view.open_mount_ns();
                 let cloexec = flags & oflags::O_CLOEXEC != 0;
                 return self.map.fds.insert(OpenFile::new(handle, p, flags, true, false), cloexec);
             }
@@ -5394,14 +5394,14 @@ impl PathIo<'_> {
         if n == nr::SETNS {
             const CAP_SYS_CHROOT: u64 = 18;
             const CAP_SYS_ADMIN: u64 = 21;
-            let ns = Arc::clone(&self.map.fds.get(a[0] as i32)?.handle).as_mount_ns().ok_or(Errno::EINVAL)?;
+            let ns = Arc::clone(&self.map.fds.get(a[0] as i32)?.handle).as_mount_ns_file().ok_or(Errno::EINVAL)?;
             if a[1] != 0 && a[1] != clone_flags::NEWNS {
                 return Err(Errno::EINVAL);
             }
             if !self.creds.capable(CAP_SYS_ADMIN) || !self.creds.capable(CAP_SYS_CHROOT) {
                 return Err(Errno::EPERM);
             }
-            self.view.join(ns);
+            self.view.join_file(&ns);
             self.fs.set("/".to_string(), None);
             return Ok(0);
         }
@@ -5510,6 +5510,57 @@ impl PathIo<'_> {
         // it so), and the mount with its flags.
         let source = if a[0] == 0 { "none".to_string() } else { String::from_utf8_lossy(&m.read_cstr(a[0], 4096)?).into_owned() };
         let mounted = |fs: Arc<dyn crate::vfs::FileSystem>| crate::vfs::mounted::Mount::new(fs, &source, a[3]);
+        if crate::vfs::has_remote_mounts() {
+            match fstype.as_str() {
+                "tmpfs" | "ramfs" | "devtmpfs" | "devfs" | "cgroup" | "tracefs" => {
+                    let options = if a[4] == 0 { String::new() } else { String::from_utf8_lossy(&m.read_cstr(a[4], 4096)?).into_owned() };
+                    return self.view.mount_remote(&target, &fstype, &source, a[3], &options, false).map(|()| 0);
+                }
+                "sysfs" | "cgroup2" | "debugfs" => {
+                    let options = if a[4] == 0 { String::new() } else { String::from_utf8_lossy(&m.read_cstr(a[4], 4096)?).into_owned() };
+                    return self.view.mount_remote(&target, &fstype, &source, a[3], &options, true).map(|()| 0);
+                }
+                "selinuxfs" => {
+                    if a[4] != 0 && !m.read_cstr(a[4], 4096)?.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    self.view.mount_own(&target, mounted(Arc::new(crate::vfs::SelinuxFs::of_kernel())));
+                    return Ok(0);
+                }
+                "bpf" => {
+                    if a[4] != 0 && !m.read_cstr(a[4], 4096)?.is_empty() {
+                        crate::bpf::say_once("bpffs mount options");
+                        return Err(Errno::EINVAL);
+                    }
+                    self.view.mount_own(&target, mounted(Arc::new(crate::vfs::BpfFs::new())));
+                    return Ok(0);
+                }
+                "binder" => {
+                    let data = if a[4] == 0 { Vec::new() } else { m.read_cstr(a[4], 4096)? };
+                    let max = crate::vfs::BinderFs::options(&String::from_utf8_lossy(&data))?;
+                    self.view.mount_own(&target, mounted(Arc::new(crate::vfs::BinderFs::new(max)?)));
+                    return Ok(0);
+                }
+                "ext4" | "ext3" | "ext2" => {
+                    const MS_RDONLY: u64 = 1;
+                    let src_path = self.at_path(m, AT_FDCWD, a[0])?;
+                    if self.ns.metadata(&src_path)?.file_type != FileType::BlockDevice {
+                        return Err(Errno::ENOTBLK);
+                    }
+                    let dev = self.ns.open(&src_path, oflags::O_RDONLY, 0)?;
+                    if a[4] != 0 && !m.read_cstr(a[4], 4096)?.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    if a[3] & MS_RDONLY == 0 {
+                        let read_only = Arc::clone(&dev).as_block().is_some_and(|b| b.disk().read_only());
+                        return Err(if read_only { Errno::EACCES } else { Errno::EROFS });
+                    }
+                    self.view.mount_own(&target, mounted(Arc::new(crate::vfs::ext4::Ext4Fs::new(dev)?)));
+                    return Ok(0);
+                }
+                _ => {}
+            }
+        }
         match fstype.as_str() {
             "tmpfs" | "ramfs" => {
                 let options = if a[4] == 0 { Vec::new() } else { m.read_cstr(a[4], 4096)? };

@@ -809,6 +809,159 @@ extern "C" {
     fn k_dgram_recvfrom(id: i32, buf: gex_kernel::PAddr, len: u32, peek: i32, meta: gex_kernel::PAddr, meta_cap: u32) -> i32;
     fn k_dgram_name(id: i32, peer: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_dgram_state(id: i32, op: u32) -> i32;
+    fn k_mnt_gen(pid: i32) -> u64;
+    fn k_mnt_ns_id(pid: i32) -> u64;
+    fn k_mnt_list(pid: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_mnt_mount(
+        pid: i32,
+        target: gex_kernel::PAddr,
+        target_len: u32,
+        fstype: gex_kernel::PAddr,
+        fstype_len: u32,
+        source: gex_kernel::PAddr,
+        source_len: u32,
+        flags: u64,
+        opts: gex_kernel::PAddr,
+        opts_len: u32,
+        unless_there: i32,
+    ) -> i32;
+    fn k_mnt_unmount(pid: i32, target: gex_kernel::PAddr, target_len: u32, detach: i32) -> i32;
+    fn k_mnt_bind(
+        pid: i32,
+        source: gex_kernel::PAddr,
+        source_len: u32,
+        target: gex_kernel::PAddr,
+        target_len: u32,
+        rec: i32,
+    ) -> i32;
+    fn k_mnt_propagation(pid: i32, target: gex_kernel::PAddr, target_len: u32, kind: u32, rec: i32) -> i32;
+    fn k_mnt_unshare(pid: i32) -> i32;
+    fn k_mnt_open_ns(pid: i32) -> i32;
+    fn k_mnt_dup_ns(handle: i32) -> i32;
+    fn k_mnt_close_ns(handle: i32);
+    fn k_mnt_setns(pid: i32, handle: i32) -> i32;
+    fn k_mfs_open(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        flags: u64,
+        mode: u32,
+        now: i64,
+        has_maker: i32,
+        uid: u32,
+        gid: u32,
+        exact_mode: i32,
+    ) -> i32;
+    fn k_mfs_path_meta(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, nofollow: i32, out: gex_kernel::PAddr) -> i32;
+    fn k_mfs_read_link(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_mfs_walk(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        mounts: gex_kernel::PAddr,
+        mounts_len: u32,
+        follow: u32,
+        out: gex_kernel::PAddr,
+        cap: u32,
+    ) -> i32;
+    fn k_mfs_walk_meta(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        mounts: gex_kernel::PAddr,
+        mounts_len: u32,
+        out: gex_kernel::PAddr,
+    ) -> i32;
+    fn k_mfs_unlink(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, now: i64) -> i32;
+    fn k_mfs_mkdir(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        mode: u32,
+        now: i64,
+        has_maker: i32,
+        uid: u32,
+        gid: u32,
+    ) -> i32;
+    fn k_mfs_rmdir(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, now: i64) -> i32;
+    fn k_mfs_rename(
+        fs_id: u32,
+        from: gex_kernel::PAddr,
+        from_len: u32,
+        to: gex_kernel::PAddr,
+        to_len: u32,
+        noreplace: u32,
+        now: i64,
+    ) -> i32;
+    fn k_mfs_chmod(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32;
+    fn k_mfs_chown(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, uid_set: i32, uid: u32, gid_set: i32, gid: u32) -> i32;
+    fn k_mfs_fchown(handle: i32, uid_set: i32, uid: u32, gid_set: i32, gid: u32) -> i32;
+    fn k_mfs_symlink(
+        fs_id: u32,
+        target: gex_kernel::PAddr,
+        target_len: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        now: i64,
+        has_maker: i32,
+        uid: u32,
+        gid: u32,
+    ) -> i32;
+    fn k_mfs_link(fs_id: u32, from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32, now: i64) -> i32;
+    fn k_mfs_mksocket(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, now: i64, has_maker: i32, uid: u32, gid: u32) -> i32;
+    fn k_mfs_mknod(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        mode: u32,
+        rdev: u64,
+        now: i64,
+        has_maker: i32,
+        uid: u32,
+        gid: u32,
+    ) -> i32;
+    fn k_mfs_set_mtime(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, secs: i64) -> i32;
+    fn k_mfs_set_times(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        a_s: i64,
+        a_ns: u32,
+        m_s: i64,
+        m_ns: u32,
+        now: i64,
+    ) -> i32;
+    fn k_mfs_xattr(
+        fs_id: u32,
+        handle: i32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        op: u32,
+        name: gex_kernel::PAddr,
+        name_len: u32,
+        buf: gex_kernel::PAddr,
+        len: u32,
+        flags: u32,
+    ) -> i32;
+    fn k_mfs_access(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32;
+    fn k_mfs_fileattr(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, set: i32, flags: u32, projid: u32, out: gex_kernel::PAddr) -> i32;
+    fn k_mfs_verity(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, set: i32, buf: gex_kernel::PAddr, len: u32) -> i32;
+    fn k_mfs_info(fs_id: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_mfs_remount(fs_id: u32, flags: u64) -> i32;
+    fn k_mfs_meta_ex(handle: i32, out: gex_kernel::PAddr) -> i32;
+    fn k_mfs_write_as(
+        handle: i32,
+        offset: u64,
+        at: gex_kernel::PAddr,
+        len: u32,
+        now: i64,
+        has_sender: i32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        sid: u32,
+    ) -> i32;
+    fn k_mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64;
     /// Internet sockets moved to the global kernel (`net::InetRemote`).
     fn k_inet_adopt(state: gex_kernel::PAddr, len: u32) -> i32;
     fn k_inet_op(id: i32, op: u32, a: u64, b: u64, buf: gex_kernel::PAddr, len: u32) -> i64;
@@ -2371,11 +2524,338 @@ extern "C" fn ri_queue(id: i32) -> u32 {
 /// child arrives with an empty root and its `execve` cannot find the program.
 /// (The removed switcher gave the child its parent's whole address space, so
 /// the question never came up.)
+extern "C" fn rm_gen(pid: i32) -> u64 {
+    unsafe { k_mnt_gen(pid) }
+}
+extern "C" fn rm_ns_id(pid: i32) -> u64 {
+    unsafe { k_mnt_ns_id(pid) }
+}
+extern "C" fn rm_list(pid: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_mnt_list(pid, out, cap) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rm_mount(
+    pid: i32,
+    target: gex_kernel::PAddr,
+    target_len: u32,
+    fstype: gex_kernel::PAddr,
+    fstype_len: u32,
+    source: gex_kernel::PAddr,
+    source_len: u32,
+    flags: u64,
+    opts: gex_kernel::PAddr,
+    opts_len: u32,
+    unless_there: i32,
+) -> i32 {
+    unsafe { k_mnt_mount(pid, target, target_len, fstype, fstype_len, source, source_len, flags, opts, opts_len, unless_there) }
+}
+extern "C" fn rm_unmount(pid: i32, target: gex_kernel::PAddr, target_len: u32, detach: i32) -> i32 {
+    unsafe { k_mnt_unmount(pid, target, target_len, detach) }
+}
+extern "C" fn rm_bind(
+    pid: i32,
+    source: gex_kernel::PAddr,
+    source_len: u32,
+    target: gex_kernel::PAddr,
+    target_len: u32,
+    rec: i32,
+) -> i32 {
+    unsafe { k_mnt_bind(pid, source, source_len, target, target_len, rec) }
+}
+extern "C" fn rm_propagation(pid: i32, target: gex_kernel::PAddr, target_len: u32, kind: u32, rec: i32) -> i32 {
+    unsafe { k_mnt_propagation(pid, target, target_len, kind, rec) }
+}
+extern "C" fn rm_unshare(pid: i32) -> i32 {
+    unsafe { k_mnt_unshare(pid) }
+}
+extern "C" fn rm_open_ns(pid: i32) -> i32 {
+    unsafe { k_mnt_open_ns(pid) }
+}
+extern "C" fn rm_dup_ns(handle: i32) -> i32 {
+    unsafe { k_mnt_dup_ns(handle) }
+}
+extern "C" fn rm_close_ns(handle: i32) {
+    unsafe { k_mnt_close_ns(handle) }
+}
+extern "C" fn rm_setns(pid: i32, handle: i32) -> i32 {
+    unsafe { k_mnt_setns(pid, handle) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_open(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    flags: u64,
+    mode: u32,
+    now: i64,
+    has_maker: i32,
+    uid: u32,
+    gid: u32,
+    exact_mode: i32,
+) -> i32 {
+    unsafe { k_mfs_open(fs_id, path, path_len, flags, mode, now, has_maker, uid, gid, exact_mode) }
+}
+extern "C" fn mfs_path_meta(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, nofollow: i32, out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_mfs_path_meta(fs_id, path, path_len, nofollow, out) }
+}
+extern "C" fn mfs_read_link(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_mfs_read_link(fs_id, path, path_len, out, cap) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_walk(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    mounts: gex_kernel::PAddr,
+    mounts_len: u32,
+    follow: u32,
+    out: gex_kernel::PAddr,
+    cap: u32,
+) -> i32 {
+    unsafe { k_mfs_walk(fs_id, path, path_len, mounts, mounts_len, follow, out, cap) }
+}
+extern "C" fn mfs_walk_meta(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    mounts: gex_kernel::PAddr,
+    mounts_len: u32,
+    out: gex_kernel::PAddr,
+) -> i32 {
+    unsafe { k_mfs_walk_meta(fs_id, path, path_len, mounts, mounts_len, out) }
+}
+extern "C" fn mfs_unlink(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, now: i64) -> i32 {
+    unsafe { k_mfs_unlink(fs_id, path, path_len, now) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_mkdir(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    mode: u32,
+    now: i64,
+    has_maker: i32,
+    uid: u32,
+    gid: u32,
+) -> i32 {
+    unsafe { k_mfs_mkdir(fs_id, path, path_len, mode, now, has_maker, uid, gid) }
+}
+extern "C" fn mfs_rmdir(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, now: i64) -> i32 {
+    unsafe { k_mfs_rmdir(fs_id, path, path_len, now) }
+}
+extern "C" fn mfs_rename(
+    fs_id: u32,
+    from: gex_kernel::PAddr,
+    from_len: u32,
+    to: gex_kernel::PAddr,
+    to_len: u32,
+    noreplace: u32,
+    now: i64,
+) -> i32 {
+    unsafe { k_mfs_rename(fs_id, from, from_len, to, to_len, noreplace, now) }
+}
+extern "C" fn mfs_chmod(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32 {
+    unsafe { k_mfs_chmod(fs_id, path, path_len, mode) }
+}
+extern "C" fn mfs_chown(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, uid_set: i32, uid: u32, gid_set: i32, gid: u32) -> i32 {
+    unsafe { k_mfs_chown(fs_id, path, path_len, uid_set, uid, gid_set, gid) }
+}
+extern "C" fn mfs_fchown(handle: i32, uid_set: i32, uid: u32, gid_set: i32, gid: u32) -> i32 {
+    unsafe { k_mfs_fchown(handle, uid_set, uid, gid_set, gid) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_symlink(
+    fs_id: u32,
+    target: gex_kernel::PAddr,
+    target_len: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    now: i64,
+    has_maker: i32,
+    uid: u32,
+    gid: u32,
+) -> i32 {
+    unsafe { k_mfs_symlink(fs_id, target, target_len, path, path_len, now, has_maker, uid, gid) }
+}
+extern "C" fn mfs_link(fs_id: u32, from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32, now: i64) -> i32 {
+    unsafe { k_mfs_link(fs_id, from, from_len, to, to_len, now) }
+}
+extern "C" fn mfs_mksocket(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, now: i64, has_maker: i32, uid: u32, gid: u32) -> i32 {
+    unsafe { k_mfs_mksocket(fs_id, path, path_len, now, has_maker, uid, gid) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_mknod(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    mode: u32,
+    rdev: u64,
+    now: i64,
+    has_maker: i32,
+    uid: u32,
+    gid: u32,
+) -> i32 {
+    unsafe { k_mfs_mknod(fs_id, path, path_len, mode, rdev, now, has_maker, uid, gid) }
+}
+extern "C" fn mfs_set_mtime(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, secs: i64) -> i32 {
+    unsafe { k_mfs_set_mtime(fs_id, path, path_len, secs) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_set_times(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    a_s: i64,
+    a_ns: u32,
+    m_s: i64,
+    m_ns: u32,
+    now: i64,
+) -> i32 {
+    unsafe { k_mfs_set_times(fs_id, path, path_len, a_s, a_ns, m_s, m_ns, now) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_xattr(
+    fs_id: u32,
+    handle: i32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    op: u32,
+    name: gex_kernel::PAddr,
+    name_len: u32,
+    buf: gex_kernel::PAddr,
+    len: u32,
+    flags: u32,
+) -> i32 {
+    unsafe { k_mfs_xattr(fs_id, handle, path, path_len, op, name, name_len, buf, len, flags) }
+}
+extern "C" fn mfs_access(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32 {
+    unsafe { k_mfs_access(fs_id, path, path_len, mode) }
+}
+extern "C" fn mfs_fileattr(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, set: i32, flags: u32, projid: u32, out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_mfs_fileattr(fs_id, path, path_len, set, flags, projid, out) }
+}
+extern "C" fn mfs_verity(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, set: i32, buf: gex_kernel::PAddr, len: u32) -> i32 {
+    unsafe { k_mfs_verity(fs_id, path, path_len, set, buf, len) }
+}
+extern "C" fn mfs_info(fs_id: u32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_mfs_info(fs_id, out, cap) }
+}
+extern "C" fn mfs_remount(fs_id: u32, flags: u64) -> i32 {
+    unsafe { k_mfs_remount(fs_id, flags) }
+}
+extern "C" fn mfs_meta_ex(handle: i32, out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_mfs_meta_ex(handle, out) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn mfs_write_as(
+    handle: i32,
+    offset: u64,
+    at: gex_kernel::PAddr,
+    len: u32,
+    now: i64,
+    has_sender: i32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+) -> i32 {
+    unsafe { k_mfs_write_as(handle, offset, at, len, now, has_sender, pid, uid, gid, sid) }
+}
+extern "C" fn mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64 {
+    unsafe { k_mfs_handle_info(handle, op, arg) }
+}
+
+fn remote_fs_ops() -> gex_kernel::vfs::remote::Remote {
+    gex_kernel::vfs::remote::Remote {
+        open: rf_open,
+        close: rf_close,
+        dup: rf_dup,
+        read: rf_read,
+        write: rf_write,
+        meta: rf_meta,
+        truncate: rf_truncate,
+        advise: rf_advise,
+        share: rf_share,
+        sync: rf_sync,
+        read_dir: rf_read_dir,
+        path_meta: rf_path_meta,
+        read_link: rf_read_link,
+        walk: rf_walk,
+        walk_meta: rf_walk_meta,
+        unlink: rf_unlink,
+        mkdir: rf_mkdir,
+        rmdir: rf_rmdir,
+        rename: rf_rename,
+        moved: rf_moved,
+        hold_renames: rf_hold_renames,
+        rename_epoch: rf_rename_epoch,
+        chmod: rf_chmod,
+        fchmod: rf_fchmod,
+        symlink: rf_symlink,
+        link: rf_link,
+        mksocket: rf_mksocket,
+        set_mtime: rf_set_mtime,
+        touch: rf_touch,
+        set_times: rf_set_times,
+        set_times_fd: rf_set_times_fd,
+        xattr: rf_xattr,
+    }
+}
+
+fn make_remote_fs(fs_id: u32) -> Arc<dyn gex_kernel::vfs::FileSystem> {
+    Arc::new(gex_kernel::vfs::RemoteFs::for_id(fs_id, remote_fs_ops()))
+}
+
 fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
     if unsafe { k_present() } == 0 {
         return None;
     }
     gex_kernel::vfs::set_sync_all(sync_all_global);
+    gex_kernel::vfs::remote::set_multi(gex_kernel::vfs::remote::MultiRemote {
+        open: mfs_open,
+        path_meta: mfs_path_meta,
+        read_link: mfs_read_link,
+        walk: mfs_walk,
+        walk_meta: mfs_walk_meta,
+        unlink: mfs_unlink,
+        mkdir: mfs_mkdir,
+        rmdir: mfs_rmdir,
+        rename: mfs_rename,
+        chmod: mfs_chmod,
+        chown: mfs_chown,
+        fchown: mfs_fchown,
+        symlink: mfs_symlink,
+        link: mfs_link,
+        mksocket: mfs_mksocket,
+        mknod: mfs_mknod,
+        set_mtime: mfs_set_mtime,
+        set_times: mfs_set_times,
+        xattr: mfs_xattr,
+        access: mfs_access,
+        fileattr: mfs_fileattr,
+        verity: mfs_verity,
+        info: mfs_info,
+        remount: mfs_remount,
+        meta_ex: mfs_meta_ex,
+        write_as: mfs_write_as,
+        handle_info: mfs_handle_info,
+    });
+    gex_kernel::vfs::set_remote_mounts(gex_kernel::vfs::RemoteMounts {
+        pid: my_pid,
+        gen: rm_gen,
+        ns_id: rm_ns_id,
+        list: rm_list,
+        mount: rm_mount,
+        unmount: rm_unmount,
+        bind: rm_bind,
+        propagation: rm_propagation,
+        unshare: rm_unshare,
+        open_ns: rm_open_ns,
+        dup_ns: rm_dup_ns,
+        close_ns: rm_close_ns,
+        setns: rm_setns,
+        make_fs: make_remote_fs,
+    });
     gex_kernel::inotify::set_remote(gex_kernel::inotify::Remote {
         create: ri_create,
         dup: ri_dup,
@@ -2387,42 +2867,7 @@ fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
         queued: ri_queued,
         queue: ri_queue,
     });
-    Some(Arc::new(gex_kernel::vfs::RemoteFs::new(
-        gex_kernel::vfs::remote::Remote {
-            open: rf_open,
-            close: rf_close,
-            dup: rf_dup,
-            read: rf_read,
-            write: rf_write,
-            meta: rf_meta,
-            truncate: rf_truncate,
-            advise: rf_advise,
-            share: rf_share,
-            sync: rf_sync,
-            read_dir: rf_read_dir,
-            path_meta: rf_path_meta,
-            read_link: rf_read_link,
-            walk: rf_walk,
-            walk_meta: rf_walk_meta,
-            unlink: rf_unlink,
-            mkdir: rf_mkdir,
-            rmdir: rf_rmdir,
-            rename: rf_rename,
-            moved: rf_moved,
-            hold_renames: rf_hold_renames,
-            rename_epoch: rf_rename_epoch,
-            chmod: rf_chmod,
-            fchmod: rf_fchmod,
-            symlink: rf_symlink,
-            link: rf_link,
-            mksocket: rf_mksocket,
-            set_mtime: rf_set_mtime,
-            touch: rf_touch,
-            set_times: rf_set_times,
-            set_times_fd: rf_set_times_fd,
-            xattr: rf_xattr,
-        },
-    )))
+    Some(Arc::new(gex_kernel::vfs::RemoteFs::new(remote_fs_ops())))
 }
 
 /// Put the page's bundle into the shared root, once for the whole system: the
@@ -2668,19 +3113,19 @@ fn mount_devices(kernel: &mut Kernel) -> Option<crate::wl::WaylandDevice> {
     for name in ["binder", "hwbinder", "vndbinder"] {
         devfs.add_link(name, &format!("/dev/binderfs/{name}"));
     }
-    kernel.vfs.mount("/dev", Arc::new(devfs));
     if unsafe { k_present() } != 0 {
-        kernel.vfs.mount("/dev/binderfs", Arc::new(gex_kernel::vfs::BinderFs::from_remote(0)));
-    } else if let Ok(bfs) = gex_kernel::vfs::BinderFs::new(gex_kernel::vfs::BinderFs::options("").expect("no options")) {
-        kernel.vfs.mount("/dev/binderfs", Arc::new(bfs));
+        kernel.vfs.mount_own("/dev", Arc::new(devfs));
+        kernel.vfs.mount_own("/dev/binderfs", Arc::new(gex_kernel::vfs::BinderFs::from_remote(0)));
+        kernel.vfs.mount_own("/sys/fs/selinux", Arc::new(gex_kernel::vfs::SelinuxFs::of_kernel()));
+    } else {
+        kernel.vfs.mount("/dev", Arc::new(devfs));
+        if let Ok(bfs) = gex_kernel::vfs::BinderFs::new(gex_kernel::vfs::BinderFs::options("").expect("no options")) {
+            kernel.vfs.mount("/dev/binderfs", Arc::new(bfs));
+        }
+        kernel.vfs.mount("/sys/fs/selinux", Arc::new(gex_kernel::vfs::SelinuxFs::of_kernel()));
+        static SHM: std::sync::OnceLock<Arc<gex_kernel::vfs::TmpFs>> = std::sync::OnceLock::new();
+        kernel.vfs.mount("/dev/shm", SHM.get_or_init(|| Arc::new(gex_kernel::vfs::TmpFs::new())).clone());
     }
-    kernel.vfs.mount("/sys/fs/selinux", Arc::new(gex_kernel::vfs::SelinuxFs::of_kernel()));
-    // POSIX shared memory (shm_open) is files in /dev/shm, one filesystem
-    // for every process so a name one creates another opens (Chromium's
-    // processes, in a CEF game). The shim's memory is the processes' shared
-    // memory, so one static is one filesystem.
-    static SHM: std::sync::OnceLock<Arc<gex_kernel::vfs::TmpFs>> = std::sync::OnceLock::new();
-    kernel.vfs.mount("/dev/shm", SHM.get_or_init(|| Arc::new(gex_kernel::vfs::TmpFs::new())).clone());
     // The Wayland compositor: bound only when the page
     // brought a canvas for it, so a guest without one finds no `wayland-0` and
     // libwayland fails to connect cleanly rather than blocking on a dead name.
@@ -2737,7 +3182,11 @@ fn mount_procfs(kernel: &mut Kernel) -> Arc<gex_kernel::KernelProcSource> {
         "/proc",
         Arc::new(gex_kernel::vfs::ProcFs::new(proc_state.clone())),
     );
-    kernel.vfs.mount("/sys/devices/system/cpu", Arc::new(gex_kernel::vfs::SysCpuFs));
+    if unsafe { k_present() } != 0 {
+        kernel.vfs.mount_own("/sys/devices/system/cpu", Arc::new(gex_kernel::vfs::SysCpuFs));
+    } else {
+        kernel.vfs.mount("/sys/devices/system/cpu", Arc::new(gex_kernel::vfs::SysCpuFs));
+    }
     proc_state
 }
 
@@ -6951,7 +7400,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     kernel.ptys = global_ptys();
     kernel.tty = global_tty();
     match &shared_root {
-        Some(r) => kernel.vfs.mount("/", r.clone()),
+        Some(_) => kernel.vfs.refresh(),
         None => kernel.vfs.mount("/", root.clone()),
     }
     // The graphics device, when the page said it has a canvas to draw on.
@@ -6972,7 +7421,11 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     );
     // The processors, as glibc's get_nprocs and Wine's topology read them.
     root.add_dir("/sys/devices/system/cpu");
-    kernel.vfs.mount("/sys/devices/system/cpu", Arc::new(gex_kernel::vfs::SysCpuFs));
+    if unsafe { k_present() } != 0 {
+        kernel.vfs.mount_own("/sys/devices/system/cpu", Arc::new(gex_kernel::vfs::SysCpuFs));
+    } else {
+        kernel.vfs.mount("/sys/devices/system/cpu", Arc::new(gex_kernel::vfs::SysCpuFs));
+    }
     kernel.clock = browser_clock;
     // And the clock a write stamps a file with.
     gex_kernel::vfs::tmpfs::set_clock(browser_clock);
@@ -11111,6 +11564,9 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
     if let Some(pid) = file.handle.pidfd() {
         return (pid != holder).then(|| format!("pidfd:{pid}"));
     }
+    if let Some(mnt) = Arc::clone(&file.handle).as_mount_ns_file() {
+        return mnt.remote_dup().map(|(h, id)| format!("mntns:{h}:{id}"));
+    }
     // An inotify instance in the global kernel: one more holder of it, so
     // both processes read the one queue, as one description on Linux.
     if let Some(inst) = Arc::clone(&file.handle).as_inotify() {
@@ -11383,6 +11839,18 @@ fn rebuild_carried(
     } else if let Some(pid) = path.strip_prefix("pidfd:").and_then(|p| p.parse::<i32>().ok()) {
         let procs = global_procs().ok_or("no global kernel")?;
         gex_kernel::pidfd::open_file(pid, &procs, flags & oflags::O_NONBLOCK != 0)
+    } else if let Some(rest) = path.strip_prefix("mntns:") {
+        global_root().ok_or("no global kernel")?;
+        let (h, id) = rest.split_once(':').ok_or("bad mntns name")?;
+        let h = h.parse::<i32>().map_err(|_| "bad mntns handle")?;
+        let id = id.parse::<u64>().map_err(|_| "bad mntns id")?;
+        OpenFile::new(
+            Arc::new(gex_kernel::vfs::MountNsFile::from_remote(h, id)),
+            "/proc/self/ns/mnt".to_string(),
+            flags,
+            true,
+            false,
+        )
     } else if let Some(id) = path.strip_prefix("inotify:") {
         let id = id.parse::<i32>().map_err(|_| "bad inotify id")?;
         // Which also says where instances are kept, should nothing here have yet.
@@ -12783,8 +13251,8 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     // The shared filesystem: the parent's `TmpFs` is Rust data this Worker
     // cannot see, so without this the child's root is empty and `execve` cannot
     // find its program.
-    if let Some(r) = global_root() {
-        kernel.vfs.mount("/", r);
+    if global_root().is_some() {
+        kernel.vfs.refresh();
     }
     // And the per-process mounts that are not files: without them a child has
     // no `/dev/null` to redirect into and no `/proc/self/maps` for libc.

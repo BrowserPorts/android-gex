@@ -878,6 +878,10 @@ pub trait FileHandle: Send + Sync + std::fmt::Debug {
     fn as_mount_ns(self: Arc<Self>) -> Option<Arc<MountNs>> {
         None
     }
+
+    fn as_mount_ns_file(self: Arc<Self>) -> Option<Arc<MountNsFile>> {
+        None
+    }
     /// An open of a binder device, whose ioctls need to know their caller
     /// and may wait ([`crate::binder::BinderFile::ioctl`]).
     fn as_binder(self: Arc<Self>) -> Option<Arc<crate::binder::BinderFile>> {
@@ -1695,7 +1699,150 @@ fn next_group() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Cross-process mount namespace table living in the global kernel (`hosts/kernel`).
+#[derive(Clone, Copy)]
+pub struct RemoteMounts {
+    pub pid: fn() -> i32,
+    pub gen: extern "C" fn(pid: i32) -> u64,
+    pub ns_id: extern "C" fn(pid: i32) -> u64,
+    pub list: extern "C" fn(pid: i32, out: crate::PAddr, cap: u32) -> i32,
+    pub mount: extern "C" fn(
+        pid: i32,
+        target: crate::PAddr,
+        target_len: u32,
+        fstype: crate::PAddr,
+        fstype_len: u32,
+        source: crate::PAddr,
+        source_len: u32,
+        flags: u64,
+        opts: crate::PAddr,
+        opts_len: u32,
+        unless_there: i32,
+    ) -> i32,
+    pub unmount: extern "C" fn(pid: i32, target: crate::PAddr, target_len: u32, detach: i32) -> i32,
+    pub bind: extern "C" fn(
+        pid: i32,
+        source: crate::PAddr,
+        source_len: u32,
+        target: crate::PAddr,
+        target_len: u32,
+        rec: i32,
+    ) -> i32,
+    pub propagation: extern "C" fn(pid: i32, target: crate::PAddr, target_len: u32, kind: u32, rec: i32) -> i32,
+    pub unshare: extern "C" fn(pid: i32) -> i32,
+    pub open_ns: extern "C" fn(pid: i32) -> i32,
+    pub dup_ns: extern "C" fn(handle: i32) -> i32,
+    pub close_ns: extern "C" fn(handle: i32),
+    pub setns: extern "C" fn(pid: i32, handle: i32) -> i32,
+    pub make_fs: fn(fs_id: u32) -> Arc<dyn FileSystem>,
+}
+
+static REMOTE_MOUNTS: std::sync::OnceLock<RemoteMounts> = std::sync::OnceLock::new();
+
+pub fn set_remote_mounts(r: RemoteMounts) {
+    let _ = REMOTE_MOUNTS.set(r);
+}
+
+pub fn has_remote_mounts() -> bool {
+    REMOTE_MOUNTS.get().is_some()
+}
+
 impl MountNs {
+    pub fn root(fs: Arc<dyn FileSystem>) -> Arc<MountNs> {
+        let mut table = BTreeMap::new();
+        table.insert(
+            "/".to_string(),
+            Mounted {
+                fs: Arc::clone(&fs),
+                origin: fs,
+                root: String::new(),
+                group: None,
+                master: None,
+                guest: false,
+                covered: Vec::new(),
+            },
+        );
+        MountNs::new(table)
+    }
+
+    pub fn clone_ns(&self) -> Arc<MountNs> {
+        MountNs::new(self.lock().clone())
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn entries(&self) -> Vec<(String, Arc<dyn FileSystem>)> {
+        self.lock().iter().map(|(at, m)| (at.clone(), Arc::clone(&m.fs))).collect()
+    }
+
+    pub fn mounted_at(&self, at: &str) -> Option<Arc<dyn FileSystem>> {
+        self.lock().get(at).map(|m| Arc::clone(&m.fs))
+    }
+
+    pub fn mount_at(self: &Arc<Self>, at: String, fs: Arc<dyn FileSystem>, unless_there: bool, guest: bool) -> bool {
+        self.mount(at, Arc::clone(&fs), fs, String::new(), None, unless_there, guest)
+    }
+
+    pub fn unmount_at(self: &Arc<Self>, at: &str, detach: bool) -> Result<(), Errno> {
+        if at == "/" {
+            return Err(Errno::EINVAL);
+        }
+        if !self.lock().contains_key(at) {
+            return Err(Errno::EINVAL);
+        }
+        let children = self.guest_children(at);
+        if !children.is_empty() && !detach {
+            return Err(Errno::EBUSY);
+        }
+        for child in children {
+            self.unmount(&child);
+        }
+        if self.unmount(at) {
+            Ok(())
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+
+    pub fn bind_at(self: &Arc<Self>, source: &str, target: &str, recursive: bool) -> Result<(), Errno> {
+        let mut cur = Namespace::new();
+        cur.mounts = self.filesystems();
+        cur.list_others();
+        let (fs, rel) = cur.mount_of(source.to_string())?;
+        let root: Arc<dyn FileSystem> = if rel.is_empty() {
+            Arc::clone(fs)
+        } else {
+            Arc::new(subtree::Subtree::new(Arc::clone(fs), &rel))
+        };
+        let table = self.lock().clone();
+        let from = MountNs::covering(&table, source).filter(|(_, m, _)| Arc::ptr_eq(&m.fs, fs) || Arc::ptr_eq(&m.origin, fs));
+        let (origin, place_of, join) = match &from {
+            Some((_, m, loc)) => (Arc::clone(&m.origin), loc.clone(), m.group),
+            None => (Arc::clone(&root), String::new(), None),
+        };
+        let under: Vec<(String, Mounted)> = if recursive {
+            let inside = |at: &str| at != source && (source == "/" || within(at, source));
+            table
+                .iter()
+                .filter(|(at, _)| inside(at))
+                .map(|(at, m)| (if source == "/" { at.clone() } else { at[source.len()..].to_string() }, m.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.mount(target.to_string(), root, origin, place_of, join, false, true);
+        for (rest, m) in under {
+            self.mount(format!("{}{rest}", target.trim_end_matches('/')), m.fs, m.origin, m.root, m.group, false, true);
+        }
+        Ok(())
+    }
+
+    pub fn set_propagation_at(&self, at: &str, kind: Propagation, recursive: bool) -> bool {
+        self.set_propagation(at, kind, recursive)
+    }
+
     fn new(table: BTreeMap<String, Mounted>) -> Arc<MountNs> {
         // Numbered as Linux numbers a namespace's inode, from the first
         // number it gives out after the ones it keeps for its own.
@@ -1905,15 +2052,54 @@ impl MountNs {
     }
 }
 
+pub enum MountNsRef {
+    Local(Arc<MountNs>),
+    Remote { handle: i32, id: u64 },
+}
+
+impl Drop for MountNsRef {
+    fn drop(&mut self) {
+        if let MountNsRef::Remote { handle, .. } = *self {
+            if let Some(r) = REMOTE_MOUNTS.get() {
+                (r.close_ns)(handle);
+            }
+        }
+    }
+}
+
 /// A mount namespace as an open file (`/proc/<pid>/ns/mnt`): nothing to
 /// read, a regular file whose inode is the namespace's number, and the
 /// namespace for as long as it is open, whatever becomes of the processes
 /// that were in it.
-pub struct MountNsFile(pub Arc<MountNs>);
+pub struct MountNsFile(pub MountNsRef);
+
+impl MountNsFile {
+    pub fn local(ns: Arc<MountNs>) -> MountNsFile {
+        MountNsFile(MountNsRef::Local(ns))
+    }
+
+    pub fn from_remote(handle: i32, id: u64) -> MountNsFile {
+        MountNsFile(MountNsRef::Remote { handle, id })
+    }
+
+    pub fn id(&self) -> u64 {
+        match &self.0 {
+            MountNsRef::Local(ns) => ns.id(),
+            MountNsRef::Remote { id, .. } => *id,
+        }
+    }
+
+    pub fn remote_dup(&self) -> Option<(i32, u64)> {
+        let MountNsRef::Remote { handle, id } = self.0 else { return None };
+        let r = REMOTE_MOUNTS.get()?;
+        let dup = (r.dup_ns)(handle);
+        (dup >= 0).then_some((dup, id))
+    }
+}
 
 impl std::fmt::Debug for MountNsFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "mnt:[{}]", self.0.id())
+        write!(f, "mnt:[{}]", self.id())
     }
 }
 
@@ -1927,10 +2113,16 @@ impl FileHandle for MountNsFile {
         Err(Errno::EINVAL)
     }
     fn metadata(&self) -> Result<Metadata, Errno> {
-        Ok(Metadata { file_type: FileType::Regular, size: 0, mode: 0o444, ino: self.0.id(), mtime: 0, nlink: 1, rdev: 0, dev: 0, times: Default::default(), owner: None })
+        Ok(Metadata { file_type: FileType::Regular, size: 0, mode: 0o444, ino: self.id(), mtime: 0, nlink: 1, rdev: 0, dev: 0, times: Default::default(), owner: None })
     }
     fn as_mount_ns(self: Arc<Self>) -> Option<Arc<MountNs>> {
-        Some(Arc::clone(&self.0))
+        match &self.0 {
+            MountNsRef::Local(ns) => Some(Arc::clone(ns)),
+            MountNsRef::Remote { .. } => None,
+        }
+    }
+    fn as_mount_ns_file(self: Arc<Self>) -> Option<Arc<MountNsFile>> {
+        Some(self)
     }
 }
 
@@ -1959,6 +2151,8 @@ pub struct VfsView {
     /// on Linux that answers each reader about itself, and here a
     /// filesystem a process, made of that process's own state.
     own: std::sync::Mutex<BTreeMap<String, Arc<dyn FileSystem>>>,
+    /// Cached `RemoteFs` instances by global-kernel filesystem id.
+    remote_fs: std::sync::Mutex<std::collections::HashMap<u32, Arc<dyn FileSystem>>>,
 }
 
 impl VfsView {
@@ -1973,18 +2167,49 @@ impl VfsView {
         let cur = self.cur.read(crate::sync::me() as usize, Arc::clone);
         let outer = cur.outer_path(&normalize(at, &cur.cwd)).into_owned();
         let own = self.own().contains_key(&outer);
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            let k = match kind {
+                Propagation::Shared => 0,
+                Propagation::Private => 1,
+                Propagation::Slave => 2,
+                Propagation::Unbindable => 3,
+            };
+            let ok = (r.propagation)((r.pid)(), outer.as_ptr() as crate::PAddr, outer.len() as u32, k, recursive as i32) != 0;
+            return ok || own;
+        }
         self.mount_ns().set_propagation(&outer, kind, recursive) || own
     }
 
     fn new(ns: &Namespace, shared: Arc<MountNs>, seen: u64, own: BTreeMap<String, Arc<dyn FileSystem>>) -> VfsView {
+        let init_seen = if REMOTE_MOUNTS.get().is_some() { u64::MAX } else { seen };
         VfsView {
             cur: gex_atomic::rcu::Published::new(Arc::new(ns.clone()), crate::file::FD_READER_SLOTS),
             mounts: std::sync::atomic::AtomicU64::new(0),
             changed: crate::wait::Queue::new(),
             shared: std::sync::RwLock::new(shared),
-            seen: std::sync::atomic::AtomicU64::new(seen),
+            seen: std::sync::atomic::AtomicU64::new(init_seen),
             own: std::sync::Mutex::new(own),
+            remote_fs: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub fn mount_ns_id(&self) -> u64 {
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            return (r.ns_id)((r.pid)());
+        }
+        self.mount_ns().id()
+    }
+
+    pub fn open_mount_ns(&self) -> Arc<MountNsFile> {
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            let pid = (r.pid)();
+            let h = (r.open_ns)(pid);
+            let id = (r.ns_id)(pid);
+            if h >= 0 {
+                return Arc::new(MountNsFile::from_remote(h, id));
+            }
+        }
+        Arc::new(MountNsFile::local(self.mount_ns()))
     }
 
     fn own(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<dyn FileSystem>>> {
@@ -2008,11 +2233,75 @@ impl VfsView {
         Arc::clone(&self.shared.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    fn sync_remote(&self, r: &RemoteMounts) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let pid = (r.pid)();
+        let now = (r.gen)(pid);
+        if now == self.seen.load(Acquire) {
+            return;
+        }
+        let changed = self.cur.write(|cur| {
+            let now = (r.gen)(pid);
+            if now == self.seen.load(Acquire) {
+                return (None, false);
+            }
+            let mut cap = 4096usize;
+            let bytes = loop {
+                let mut buf = vec![0u8; cap];
+                let n = (r.list)(pid, buf.as_mut_ptr() as crate::PAddr, cap as u32);
+                if n >= 0 {
+                    buf.truncate(n as usize);
+                    break buf;
+                }
+                if -n == Errno::ERANGE.0 && cap < 1 << 20 {
+                    cap *= 4;
+                    continue;
+                }
+                return (None, false);
+            };
+            let mut mounts = BTreeMap::new();
+            let mut cache = self.remote_fs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut at = 0usize;
+            while at + 8 <= bytes.len() {
+                let fs_id = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                let plen = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+                at += 8;
+                if at + plen > bytes.len() {
+                    break;
+                }
+                let path = String::from_utf8_lossy(&bytes[at..at + plen]).into_owned();
+                at += plen;
+                let fs = Arc::clone(cache.entry(fs_id).or_insert_with(|| (r.make_fs)(fs_id)));
+                mounts.insert(path, fs);
+            }
+            drop(cache);
+            let mut ns = Namespace::new();
+            ns.mounts = mounts;
+            ns.mounts.extend(self.own().iter().map(|(at, fs)| (at.clone(), Arc::clone(fs))));
+            ns.list_others();
+            if cur.root != "/" && ns.chroot(&cur.root).is_err() {
+                self.seen.store(now, Release);
+                return (None, false);
+            }
+            ns.cwd.clone_from(&cur.cwd);
+            self.seen.store(now, Release);
+            (Some(Arc::new(ns)), true)
+        });
+        if changed {
+            self.mounts.fetch_add(1, AcqRel);
+            self.changed.notify();
+        }
+    }
+
     /// Bring the picture up to date with its namespace, if another
     /// process (or this one) has changed the table since it was made: the
     /// table again, from this process's root, with its directory as it
     /// is. One load when nothing has changed.
     fn sync(&self) {
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            self.sync_remote(r);
+            return;
+        }
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let shared = self.mount_ns();
         if shared.changes.load(Acquire) == self.seen.load(Acquire) {
@@ -2050,6 +2339,12 @@ impl VfsView {
     /// own (`unshare(CLONE_NEWNS)`): what it mounts from now nobody else
     /// sees, nor it what they do.
     pub fn unshare(&self) {
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            (r.unshare)((r.pid)());
+            self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+            self.sync();
+            return;
+        }
         self.sync();
         let mut shared = self.shared.write().unwrap_or_else(|e| e.into_inner());
         // A copy with every mount as it is there, the shared ones peers of
@@ -2078,6 +2373,27 @@ impl VfsView {
         self.changed.notify();
     }
 
+    pub fn join_remote(&self, handle: i32) {
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            (r.setns)((r.pid)(), handle);
+            self.cur.write(|cur| {
+                let mut fresh = Namespace::clone(cur);
+                fresh.root = "/".to_string();
+                fresh.cwd = "/".to_string();
+                (Some(Arc::new(fresh)), ())
+            });
+            self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+            self.sync();
+        }
+    }
+
+    pub fn join_file(&self, file: &MountNsFile) {
+        match &file.0 {
+            MountNsRef::Local(ns) => self.join(Arc::clone(ns)),
+            MountNsRef::Remote { handle, .. } => self.join_remote(*handle),
+        }
+    }
+
     /// The namespace as it stands.
     pub fn get(&self) -> Arc<Namespace> {
         self.sync();
@@ -2088,6 +2404,7 @@ impl VfsView {
     /// published. A caller that keeps what `get` gave, with the epoch read
     /// before it, keeps the current namespace while this reads the same.
     pub fn epoch(&self) -> u64 {
+        self.sync();
         self.cur.epoch()
     }
 
@@ -2129,6 +2446,40 @@ impl VfsView {
         self.sync();
     }
 
+    pub fn mount_remote(
+        &self,
+        at: &str,
+        fstype: &str,
+        source: &str,
+        flags: u64,
+        opts: &str,
+        unless_there: bool,
+    ) -> Result<(), Errno> {
+        let Some(r) = REMOTE_MOUNTS.get() else {
+            return Err(Errno::ENOSYS);
+        };
+        let at = self.outer(at);
+        let rc = (r.mount)(
+            (r.pid)(),
+            at.as_ptr() as crate::PAddr,
+            at.len() as u32,
+            fstype.as_ptr() as crate::PAddr,
+            fstype.len() as u32,
+            source.as_ptr() as crate::PAddr,
+            source.len() as u32,
+            flags,
+            opts.as_ptr() as crate::PAddr,
+            opts.len() as u32,
+            unless_there as i32,
+        );
+        if rc < 0 {
+            return Err(Errno(-rc));
+        }
+        self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        self.sync();
+        Ok(())
+    }
+
     /// A program's unmount (`umount2`) of the mount at exactly `path`:
     /// `EINVAL` where there is none, `EBUSY` while programs' mounts are
     /// under it, unless `detach` (`MNT_DETACH`), which takes them too. What
@@ -2138,18 +2489,25 @@ impl VfsView {
             return Err(Errno::EINVAL);
         }
         let at = self.outer(path);
-        if !self.own().contains_key(&at) {
-            let ns = self.mount_ns();
-            if !ns.lock().contains_key(&at) {
-                return Err(Errno::EINVAL);
-            }
-            let children = ns.guest_children(&at);
-            if !children.is_empty() && !detach {
-                return Err(Errno::EBUSY);
-            }
-            for child in children {
-                ns.unmount(&child);
-            }
+        if self.own().contains_key(&at) {
+            return if self.unmount(path) { Ok(()) } else { Err(Errno::EINVAL) };
+        }
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            let rc = (r.unmount)((r.pid)(), at.as_ptr() as crate::PAddr, at.len() as u32, detach as i32);
+            self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+            self.sync();
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(()) };
+        }
+        let ns = self.mount_ns();
+        if !ns.lock().contains_key(&at) {
+            return Err(Errno::EINVAL);
+        }
+        let children = ns.guest_children(&at);
+        if !children.is_empty() && !detach {
+            return Err(Errno::EBUSY);
+        }
+        for child in children {
+            ns.unmount(&child);
         }
         self.sync();
         if self.unmount(path) { Ok(()) } else { Err(Errno::EINVAL) }
@@ -2201,6 +2559,24 @@ impl VfsView {
     /// mount is that mount's peer (and each copy under it its source's),
     /// and the bind spreads as any mount made at the target does.
     pub fn bind(&self, source: &str, target: &str, recursive: bool) -> Result<(), Errno> {
+        if let Some(r) = REMOTE_MOUNTS.get() {
+            let outer_src = self.outer(source);
+            let outer_dst = self.outer(target);
+            let rc = (r.bind)(
+                (r.pid)(),
+                outer_src.as_ptr() as crate::PAddr,
+                outer_src.len() as u32,
+                outer_dst.as_ptr() as crate::PAddr,
+                outer_dst.len() as u32,
+                recursive as i32,
+            );
+            if rc < 0 {
+                return Err(Errno(-rc));
+            }
+            self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+            self.sync();
+            return Ok(());
+        }
         let cur = self.get();
         let source = normalize(source, &cur.cwd);
         let (fs, rel) = cur.mount_of(source.clone())?;
@@ -2326,6 +2702,19 @@ impl Vfs {
         self.refresh();
         self.ns.cwd = "/".to_string();
         self.ns.root = "/".to_string();
+    }
+
+    pub fn join_mount_ns_file(&mut self, file: &MountNsFile) {
+        match &file.0 {
+            MountNsRef::Local(ns) => self.join_mounts(Arc::clone(ns)),
+            MountNsRef::Remote { handle, .. } => {
+                self.view.0.join_remote(*handle);
+                self.mounts = u64::MAX;
+                self.refresh();
+                self.ns.cwd = "/".to_string();
+                self.ns.root = "/".to_string();
+            }
+        }
     }
 
     /// The published namespace, the same view for this table's whole life.
