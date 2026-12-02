@@ -4615,13 +4615,13 @@ static POPULATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 // instead, local to each other (`gex_kernel::unix` unchanged); each process
 // holds an id.
 
-use gex_kernel::unix::{Cred, SocketNames, UnixSocket};
+use gex_kernel::unix::{Cred, SocketNames, UnixDgram, UnixSocket};
 
 /// Every name a guest has bound, in the memory every Worker shares.
-fn names() -> &'static SocketNames {
+fn names() -> &'static std::sync::Arc<SocketNames> {
     note_panics();
-    static NAMES: OnceLock<SocketNames> = OnceLock::new();
-    NAMES.get_or_init(SocketNames::new)
+    static NAMES: OnceLock<std::sync::Arc<SocketNames>> = OnceLock::new();
+    NAMES.get_or_init(|| std::sync::Arc::new(SocketNames::new()))
 }
 
 /// Every socket end a process holds, by id.
@@ -4662,11 +4662,27 @@ fn keep(s: std::sync::Arc<UnixSocket>) -> i32 {
 /// JavaScript, passes zeros: root).
 #[no_mangle]
 pub extern "C" fn k_sock_bind(path: gex_kmem::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32) -> i32 {
-    sock_bind(path_of_raw(path, path_len), Cred { pid, uid, gid, sid: 0 })
+    sock_bind(path_of_raw(path, path_len), Cred { pid, uid, gid, sid: 0 }, false)
 }
 
-fn sock_bind(p: String, cred: Cred) -> i32 {
+#[no_mangle]
+pub extern "C" fn k_sock_bind_ex(
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    seqpacket: i32,
+) -> i32 {
+    sock_bind(path_of_raw(path, path_len), Cred { pid, uid, gid, sid }, seqpacket != 0)
+}
+
+fn sock_bind(p: String, cred: Cred, seqpacket: bool) -> i32 {
     let s = std::sync::Arc::new(UnixSocket::new(true));
+    if seqpacket {
+        s.set_seqpacket();
+    }
     s.set_cred(cred);
     if let Err(e) = s.bind(&p) {
         return -e.0;
@@ -4694,13 +4710,32 @@ pub extern "C" fn k_sock_rename(from: gex_kmem::PAddr, from_len: u32, to: gex_km
 /// `SO_PEERCRED` reports). Returns this end's id, or a negated errno.
 #[no_mangle]
 pub extern "C" fn k_sock_connect(path: gex_kmem::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32, addr: u32, port: u32) -> i32 {
-    sock_connect(path_of_raw(path, path_len), Cred { pid, uid, gid, sid: 0 }, addr, port)
+    sock_connect(path_of_raw(path, path_len), Cred { pid, uid, gid, sid: 0 }, false, addr, port)
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_sock_connect_ex(
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    seqpacket: i32,
+    addr: u32,
+    port: u32,
+) -> i32 {
+    sock_connect(path_of_raw(path, path_len), Cred { pid, uid, gid, sid }, seqpacket != 0, addr, port)
 }
 
 /// `addr` and `port`: the IPv4 address a loopback TCP end connects from,
 /// for the accepted end's `k_sock_peer_addr` (both 0: none).
-fn sock_connect(p: String, cred: Cred, addr: u32, port: u32) -> i32 {
+fn sock_connect(p: String, cred: Cred, seqpacket: bool, addr: u32, port: u32) -> i32 {
     let s = std::sync::Arc::new(UnixSocket::new(true));
+    if seqpacket {
+        s.set_seqpacket();
+    }
     s.set_cred(cred);
     if addr != 0 || port != 0 {
         s.set_addr((addr, port as u16));
@@ -4852,14 +4887,234 @@ pub extern "C" fn k_sock_peer_addr(id: i32, out: gex_kmem::PAddr) -> i32 {
 /// both ids as two `u32`s at `out`.
 #[no_mangle]
 pub extern "C" fn k_sock_pair(out: gex_kmem::PAddr, pid: i32, uid: u32, gid: u32) -> i32 {
+    k_sock_pair_ex(out, pid, uid, gid, 0, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn k_sock_pair_ex(out: gex_kmem::PAddr, pid: i32, uid: u32, gid: u32, sid: u32, seqpacket: i32) -> i32 {
     let (a, b) = UnixSocket::pair();
-    UnixSocket::set_pair_cred(&a, &b, Cred { pid, uid, gid, sid: 0 });
+    if seqpacket != 0 {
+        a.set_seqpacket();
+        b.set_seqpacket();
+    }
+    UnixSocket::set_pair_cred(&a, &b, Cred { pid, uid, gid, sid });
     let ids = [keep(a) as u32, keep(b) as u32];
     let mut bytes = [0u8; 8];
     bytes[..4].copy_from_slice(&ids[0].to_le_bytes());
     bytes[4..].copy_from_slice(&ids[1].to_le_bytes());
     unsafe { gex_kmem::push_checked(out, bytes.as_ptr(), 8) };
     0
+}
+
+#[no_mangle]
+pub extern "C" fn k_sock_meta(id: i32, op: u32, arg: u32) -> i32 {
+    let Some(s) = sock_at(id) else { return 0 };
+    match op {
+        0 => s.peer_cred().map_or(0, |c| c.sid as i32),
+        1 => s.is_seqpacket() as i32,
+        2 => s.passcred() as i32,
+        3 => {
+            s.set_passcred(arg != 0);
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_sock_name(id: i32, peer: i32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let Some(s) = sock_at(id) else { return -9 };
+    let name = if peer != 0 {
+        match s.peer_name() {
+            Ok(n) => n,
+            Err(e) => return -e.0,
+        }
+    } else {
+        s.local_name()
+    };
+    let Some(n) = name else { return -1 };
+    let len = n.len().min(cap as usize);
+    if len > 0 {
+        unsafe { gex_kmem::push_checked(out, n.as_ptr(), len as u32) };
+    }
+    len as i32
+}
+
+// -- unix datagram sockets ---------------------------------------------------
+
+type Dgrams = std::sync::Mutex<Vec<Option<std::sync::Arc<UnixDgram>>>>;
+fn dgrams() -> &'static Dgrams {
+    note_panics();
+    static D: OnceLock<Dgrams> = OnceLock::new();
+    D.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn dgram_at(id: i32) -> Option<std::sync::Arc<UnixDgram>> {
+    dgrams().lock().unwrap_or_else(|e| e.into_inner()).get(id as usize).cloned().flatten()
+}
+
+fn keep_dgram(s: std::sync::Arc<UnixDgram>) -> i32 {
+    let mut t = dgrams().lock().unwrap_or_else(|e| e.into_inner());
+    match t.iter().position(|e| e.is_none()) {
+        Some(i) => {
+            t[i] = Some(s);
+            i as i32
+        }
+        None => {
+            t.push(Some(s));
+            (t.len() - 1) as i32
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_new() -> i32 {
+    keep_dgram(UnixDgram::new(names()))
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_pair(out: gex_kmem::PAddr) -> i32 {
+    let (a, b) = UnixDgram::pair(names());
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&(keep_dgram(a) as u32).to_le_bytes());
+    bytes[4..].copy_from_slice(&(keep_dgram(b) as u32).to_le_bytes());
+    unsafe { gex_kmem::push_checked(out, bytes.as_ptr(), 8) };
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_bind(id: i32, path: gex_kmem::PAddr, len: u32) -> i32 {
+    let Some(s) = dgram_at(id) else { return -9 };
+    match s.bind(&path_of_raw(path, len)) {
+        Ok(_) => 0,
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_connect(id: i32, path: gex_kmem::PAddr, len: u32) -> i32 {
+    let Some(s) = dgram_at(id) else { return -9 };
+    match s.connect(&path_of_raw(path, len)) {
+        Ok(_) => 0,
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_dgram_sendto(
+    id: i32,
+    buf: gex_kmem::PAddr,
+    len: u32,
+    to: gex_kmem::PAddr,
+    to_len: u32,
+    has_to: i32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    has_cred: i32,
+) -> i32 {
+    let Some(s) = dgram_at(id) else { return -9 };
+    let mut data = vec![0u8; len as usize];
+    if len > 0 {
+        unsafe { gex_kmem::pull_checked(data.as_mut_ptr(), buf, len) };
+    }
+    let to_path = (has_to != 0).then(|| path_of_raw(to, to_len));
+    let cred = (has_cred != 0).then_some(Cred { pid, uid, gid, sid });
+    match s.send_to(&data, to_path.as_deref(), cred) {
+        Ok(n) => n as i32,
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_recvfrom(
+    id: i32,
+    buf: gex_kmem::PAddr,
+    len: u32,
+    peek: i32,
+    meta: gex_kmem::PAddr,
+    meta_cap: u32,
+) -> i32 {
+    let Some(s) = dgram_at(id) else { return -9 };
+    let mut data = vec![0u8; len as usize];
+    let (n, whole, from, cred) = match s.recv_from(&mut data, peek != 0) {
+        Ok(r) => r,
+        Err(e) => return -e.0,
+    };
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(buf, data.as_ptr(), n as u32) };
+    }
+    if meta_cap >= 28 {
+        let mut out = [0u8; 28 + 256];
+        let mut flags = 0u32;
+        if let Some(c) = cred {
+            flags |= 1;
+            out[8..12].copy_from_slice(&c.pid.to_le_bytes());
+            out[12..16].copy_from_slice(&c.uid.to_le_bytes());
+            out[16..20].copy_from_slice(&c.gid.to_le_bytes());
+            out[20..24].copy_from_slice(&c.sid.to_le_bytes());
+        }
+        let max_from = (meta_cap as usize - 28).min(256);
+        let mut from_len = 0usize;
+        if let Some(f) = from {
+            flags |= 2;
+            from_len = f.len().min(max_from);
+            out[28..28 + from_len].copy_from_slice(&f.as_bytes()[..from_len]);
+        }
+        out[0..4].copy_from_slice(&(whole as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&flags.to_le_bytes());
+        out[24..28].copy_from_slice(&(from_len as u32).to_le_bytes());
+        unsafe { gex_kmem::push_checked(meta, out.as_ptr(), (28 + from_len) as u32) };
+    }
+    n as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_name(id: i32, peer: i32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let Some(s) = dgram_at(id) else { return -9 };
+    let name = if peer != 0 {
+        match s.peer_name() {
+            Ok(n) => n,
+            Err(e) => return -e.0,
+        }
+    } else {
+        s.name()
+    };
+    let Some(n) = name else { return -1 };
+    let len = n.len().min(cap as usize);
+    if len > 0 {
+        unsafe { gex_kmem::push_checked(out, n.as_ptr(), len as u32) };
+    }
+    len as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_dgram_state(id: i32, op: u32) -> i32 {
+    use gex_kernel::vfs::FileHandle;
+    if op == 4 {
+        let s = dgrams().lock().unwrap_or_else(|e| e.into_inner()).get_mut(id as usize).and_then(Option::take);
+        drop(s);
+        return 0;
+    }
+    let Some(s) = dgram_at(id) else { return if op == 3 { -9 } else { 0 } };
+    match op {
+        0 => s.poll_readable() as i32,
+        1 => s.available().unwrap_or(0) as i32,
+        2 => s.wait_queue() as i32,
+        3 => keep_dgram(s),
+        5 => {
+            s.set_passcred(true);
+            0
+        }
+        6 => {
+            s.set_passcred(false);
+            0
+        }
+        7 => s.passcred() as i32,
+        _ => 0,
+    }
 }
 
 /// Another id on the same end, so a descriptor in flight to another process
@@ -4925,11 +5180,44 @@ unsafe fn kernel_bytes_mut<'a>(at: gex_kmem::PAddr, len: u32) -> &'a mut [u8] {
 // module's memory rather than a process's (the loopback ports and UDP's
 // streams are unix sockets in the table above).
 extern "C" fn kl_sock_bind(path: gex_kmem::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32) -> i32 {
-    sock_bind(String::from_utf8_lossy(unsafe { kernel_bytes(path, path_len) }).into_owned(), Cred { pid, uid, gid, sid: 0 })
+    sock_bind(String::from_utf8_lossy(unsafe { kernel_bytes(path, path_len) }).into_owned(), Cred { pid, uid, gid, sid: 0 }, false)
+}
+
+extern "C" fn kl_sock_bind_ex(
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    seqpacket: i32,
+) -> i32 {
+    sock_bind(String::from_utf8_lossy(unsafe { kernel_bytes(path, path_len) }).into_owned(), Cred { pid, uid, gid, sid }, seqpacket != 0)
 }
 
 extern "C" fn kl_sock_connect(path: gex_kmem::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32, addr: u32, port: u32) -> i32 {
-    sock_connect(String::from_utf8_lossy(unsafe { kernel_bytes(path, path_len) }).into_owned(), Cred { pid, uid, gid, sid: 0 }, addr, port)
+    sock_connect(String::from_utf8_lossy(unsafe { kernel_bytes(path, path_len) }).into_owned(), Cred { pid, uid, gid, sid: 0 }, false, addr, port)
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn kl_sock_connect_ex(
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    seqpacket: i32,
+    addr: u32,
+    port: u32,
+) -> i32 {
+    sock_connect(
+        String::from_utf8_lossy(unsafe { kernel_bytes(path, path_len) }).into_owned(),
+        Cred { pid, uid, gid, sid },
+        seqpacket != 0,
+        addr,
+        port,
+    )
 }
 
 extern "C" fn kl_sock_peer_addr(id: i32, out: gex_kmem::PAddr) -> i32 {
@@ -4996,6 +5284,54 @@ extern "C" fn kl_sock_pair(_out: gex_kmem::PAddr, _pid: i32, _uid: u32, _gid: u3
     -38
 }
 
+extern "C" fn kl_sock_pair_ex(_out: gex_kmem::PAddr, _pid: i32, _uid: u32, _gid: u32, _sid: u32, _seqpacket: i32) -> i32 {
+    -38
+}
+
+extern "C" fn kl_sock_name(id: i32, peer: i32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let Some(s) = sock_at(id) else { return -9 };
+    let name = if peer != 0 {
+        match s.peer_name() {
+            Ok(n) => n,
+            Err(e) => return -e.0,
+        }
+    } else {
+        s.local_name()
+    };
+    let Some(n) = name else { return -1 };
+    let len = n.len().min(cap as usize);
+    if len > 0 {
+        unsafe { kernel_bytes_mut(out, len as u32) }.copy_from_slice(&n.as_bytes()[..len]);
+    }
+    len as i32
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn kl_sock_read_fds_ex(
+    id: i32,
+    at: gex_kmem::PAddr,
+    len: u32,
+    _max_fds: u32,
+    peek: i32,
+    _pid: i32,
+    out: gex_kmem::PAddr,
+    out_cap: u32,
+    meta_out: gex_kmem::PAddr,
+) -> i32 {
+    let Some(s) = sock_at(id) else { return -9 };
+    let r = match s.recv_full(unsafe { kernel_bytes_mut(at, len) }, 0, peek != 0) {
+        Ok(r) => r,
+        Err(e) => return -e.0,
+    };
+    if out_cap >= 4 {
+        unsafe { kernel_bytes_mut(out, 4) }.fill(0);
+    }
+    let meta = unsafe { kernel_bytes_mut(meta_out, 8) };
+    meta[0..4].copy_from_slice(&(r.len as u32).to_le_bytes());
+    meta[4..8].copy_from_slice(&(r.cut as u32).to_le_bytes());
+    r.n as i32
+}
+
 extern "C" fn kl_sock_write_fds(_id: i32, _at: gex_kmem::PAddr, _len: u32, _d: gex_kmem::PAddr, _dl: u32) -> i32 {
     -38
 }
@@ -5026,6 +5362,12 @@ fn kernel_sockets() -> gex_kernel::unix::Remote {
         describe: |_| None,
         rebuild: |_, _| None,
         rename: k_sock_rename,
+        bind_ex: kl_sock_bind_ex,
+        connect_ex: kl_sock_connect_ex,
+        pair_ex: kl_sock_pair_ex,
+        meta: k_sock_meta,
+        name: kl_sock_name,
+        read_fds_ex: kl_sock_read_fds_ex,
     }
 }
 
@@ -5405,23 +5747,56 @@ pub extern "C" fn k_sock_read_fds(
     out: gex_kmem::PAddr,
     out_cap: u32,
 ) -> i32 {
+    sock_read_fds_inner(id, at, len, max_fds, peek, pid, out, out_cap, None)
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_sock_read_fds_ex(
+    id: i32,
+    at: gex_kmem::PAddr,
+    len: u32,
+    max_fds: u32,
+    peek: i32,
+    pid: i32,
+    out: gex_kmem::PAddr,
+    out_cap: u32,
+    meta_out: gex_kmem::PAddr,
+) -> i32 {
+    sock_read_fds_inner(id, at, len, max_fds, peek, pid, out, out_cap, Some(meta_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sock_read_fds_inner(
+    id: i32,
+    at: gex_kmem::PAddr,
+    len: u32,
+    max_fds: u32,
+    peek: i32,
+    pid: i32,
+    out: gex_kmem::PAddr,
+    out_cap: u32,
+    meta_out: Option<gex_kmem::PAddr>,
+) -> i32 {
     let Some(s) = sock_at(id) else { return -9 };
     let mut buf = vec![0u8; len as usize];
-    // One step (`recv_with`), so a second reader cannot take these.
-    let (n, received) = match s.recv_with(&mut buf, max_fds as usize, peek != 0) {
-        Ok((n, fds)) => (n as usize, fds),
+    let r = match s.recv_full(&mut buf, max_fds as usize, peek != 0) {
+        Ok(r) => r,
         Err(e) => return -e.0,
     };
+    let n = r.n as usize;
     if n > 0 {
         unsafe { gex_kmem::push_checked(at, buf.as_ptr(), n as u32) };
     }
     let mut text = String::new();
-    for f in received {
+    let mut cut = r.cut;
+    for f in r.fds {
         let Some((serial, desc)) = f.path.split_once(' ') else { continue };
         let Ok(serial) = serial.parse::<u64>() else { continue };
         if 4 + text.len() + desc.len() + 1 > out_cap as usize {
             // No room to say it: the token drops untaken and its reference
             // goes back, as Linux closes what MSG_CTRUNC cut off.
+            cut = true;
             continue;
         }
         let (flags, name) = desc_name(desc);
@@ -5442,6 +5817,12 @@ pub extern "C" fn k_sock_read_fds(
     let mut hdr = (text.len() as u32).to_le_bytes().to_vec();
     hdr.extend_from_slice(text.as_bytes());
     unsafe { gex_kmem::push_checked(out, hdr.as_ptr(), hdr.len() as u32) };
+    if let Some(meta_addr) = meta_out {
+        let mut meta = [0u8; 8];
+        meta[0..4].copy_from_slice(&(r.len as u32).to_le_bytes());
+        meta[4..8].copy_from_slice(&(cut as u32).to_le_bytes());
+        unsafe { gex_kmem::push_checked(meta_addr, meta.as_ptr(), 8) };
+    }
     n as i32
 }
 

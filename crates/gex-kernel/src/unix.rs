@@ -15,7 +15,7 @@ use crate::file::OpenFile;
 use crate::vfs::{FileHandle, FileType, Metadata};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// How much a stream socket buffers before a write blocks. Sized so a slow
 /// Wayland compositor cannot deadlock a client still sending.
@@ -1305,6 +1305,46 @@ const DGRAM_BYTES: usize = 4 << 20;
 /// page those of the process's own Worker, so a page's datagram sockets do
 /// not reach another process (its stream sockets do, through the global
 /// kernel).
+/// Cross-process datagram sockets in the global kernel (`hosts/kernel`).
+#[derive(Clone, Copy, Debug)]
+pub struct DgramRemote {
+    pub new_sock: extern "C" fn() -> i32,
+    pub pair: extern "C" fn(out: crate::PAddr) -> i32,
+    pub bind: extern "C" fn(id: i32, path: crate::PAddr, len: u32) -> i32,
+    pub connect: extern "C" fn(id: i32, path: crate::PAddr, len: u32) -> i32,
+    pub sendto: extern "C" fn(
+        id: i32,
+        buf: crate::PAddr,
+        len: u32,
+        to: crate::PAddr,
+        to_len: u32,
+        has_to: i32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        sid: u32,
+        has_cred: i32,
+    ) -> i32,
+    pub recvfrom: extern "C" fn(
+        id: i32,
+        buf: crate::PAddr,
+        len: u32,
+        peek: i32,
+        meta: crate::PAddr,
+        meta_cap: u32,
+    ) -> i32,
+    pub name: extern "C" fn(id: i32, peer: i32, out: crate::PAddr, cap: u32) -> i32,
+    /// `op`: 0=readable, 1=available, 2=queue, 3=dup, 4=close, 5=passcred(1),
+    /// 6=passcred(0), 7=get_passcred.
+    pub state: extern "C" fn(id: i32, op: u32) -> i32,
+}
+
+static DGRAM_REMOTE: OnceLock<DgramRemote> = OnceLock::new();
+
+pub fn set_dgram_remote(r: DgramRemote) {
+    let _ = DGRAM_REMOTE.set(r);
+}
+
 #[derive(Debug)]
 pub struct UnixDgram {
     me: Weak<UnixDgram>,
@@ -1324,6 +1364,8 @@ pub struct UnixDgram {
     passcred: AtomicBool,
     /// Who waits on it (`crate::wait`): readers.
     queue: crate::wait::Queue,
+    /// When backed by the global kernel: its id and table of operations.
+    remote: Option<(i32, DgramRemote)>,
 }
 
 impl UnixDgram {
@@ -1411,7 +1453,7 @@ impl UnixDgram {
 }
 
 impl UnixDgram {
-    pub fn new(names: &Arc<SocketNames>) -> Arc<UnixDgram> {
+    fn make_local(names: &Arc<SocketNames>, remote: Option<(i32, DgramRemote)>) -> Arc<UnixDgram> {
         Arc::new_cyclic(|me| UnixDgram {
             me: me.clone(),
             names: Arc::clone(names),
@@ -1421,21 +1463,60 @@ impl UnixDgram {
             nonblocking: AtomicBool::new(false),
             passcred: AtomicBool::new(false),
             queue: crate::wait::Queue::new(),
+            remote,
         })
+    }
+
+    pub fn new(names: &Arc<SocketNames>) -> Arc<UnixDgram> {
+        if let Some(&r) = DGRAM_REMOTE.get() {
+            let id = (r.new_sock)();
+            if id >= 0 {
+                return Self::make_local(names, Some((id, r)));
+            }
+        }
+        Self::make_local(names, None)
+    }
+
+    /// Wrap an already-duplicated global-kernel datagram socket id.
+    pub fn adopt_remote(id: i32) -> Option<Arc<UnixDgram>> {
+        let &r = DGRAM_REMOTE.get()?;
+        let names = Arc::new(SocketNames::new());
+        Some(Self::make_local(&names, Some((id, r))))
+    }
+
+    /// Another global-kernel id on this datagram socket, for fork or `SCM_RIGHTS`.
+    pub fn dup_id(&self) -> Option<i32> {
+        let (id, r) = self.remote?;
+        let dup = (r.state)(id, 3);
+        (dup >= 0).then_some(dup)
     }
 
     /// `SO_PASSCRED`, set and read.
     pub fn set_passcred(&self, on: bool) {
         self.passcred.store(on, Ordering::Relaxed);
+        if let Some((id, r)) = self.remote {
+            (r.state)(id, if on { 5 } else { 6 });
+        }
     }
 
     pub fn passcred(&self) -> bool {
+        if let Some((id, r)) = self.remote {
+            return (r.state)(id, 7) != 0;
+        }
         self.passcred.load(Ordering::Relaxed)
     }
 
     /// `socketpair(AF_UNIX, SOCK_DGRAM)`: two sockets connected to each other.
     pub fn pair(names: &Arc<SocketNames>) -> (Arc<UnixDgram>, Arc<UnixDgram>) {
-        let (a, b) = (UnixDgram::new(names), UnixDgram::new(names));
+        if let Some(&r) = DGRAM_REMOTE.get() {
+            let mut ids = [0u8; 8];
+            if (r.pair)(ids.as_mut_ptr() as crate::PAddr) == 0 {
+                let a = i32::from_le_bytes(ids[0..4].try_into().unwrap());
+                let b = i32::from_le_bytes(ids[4..8].try_into().unwrap());
+                return (Self::make_local(names, Some((a, r))), Self::make_local(names, Some((b, r))));
+            }
+        }
+        let (a, b) = (Self::make_local(names, None), Self::make_local(names, None));
         *a.peer.lock().unwrap() = Some((Arc::downgrade(&b), None));
         *b.peer.lock().unwrap() = Some((Arc::downgrade(&a), None));
         (a, b)
@@ -1446,12 +1527,28 @@ impl UnixDgram {
     }
 
     pub fn name(&self) -> Option<String> {
+        if let Some((id, r)) = self.remote {
+            let mut buf = [0u8; 256];
+            let n = (r.name)(id, 0, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+            return (n >= 0).then(|| String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).into_owned());
+        }
         self.name.lock().unwrap().clone()
     }
 
     /// The name `connect` gave, for `getpeername`; `ENOTCONN` when it was
     /// not connected (a socketpair's end has an unnamed peer: `Ok(None)`).
     pub fn peer_name(&self) -> Result<Option<String>, Errno> {
+        if let Some((id, r)) = self.remote {
+            let mut buf = [0u8; 256];
+            let n = (r.name)(id, 1, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+            if n == -1 {
+                return Ok(None);
+            }
+            if n < 0 {
+                return Err(Errno(-n));
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).into_owned()));
+        }
         match &*self.peer.lock().unwrap() {
             Some((_, name)) => Ok(name.clone()),
             None => Err(Errno::ENOTCONN),
@@ -1459,6 +1556,10 @@ impl UnixDgram {
     }
 
     pub fn bind(&self, path: &str) -> SysResult {
+        if let Some((id, r)) = self.remote {
+            let rc = (r.bind)(id, path.as_ptr() as crate::PAddr, path.len() as u32);
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(0) };
+        }
         let names = &self.names;
         let mut name = self.name.lock().unwrap();
         if name.is_some() {
@@ -1475,6 +1576,10 @@ impl UnixDgram {
     }
 
     pub fn connect(&self, path: &str) -> SysResult {
+        if let Some((id, r)) = self.remote {
+            let rc = (r.connect)(id, path.as_ptr() as crate::PAddr, path.len() as u32);
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(0) };
+        }
         let target = self.names.dgram_target(path)?;
         *self.peer.lock().unwrap() = Some((Arc::downgrade(&target), Some(path.to_string())));
         Ok(0)
@@ -1496,6 +1601,30 @@ impl UnixDgram {
     /// `sendto`: to the socket bound to `to`, or (`None`) to the connected
     /// one, from the process `cred` is.
     pub fn send_to(&self, data: &[u8], to: Option<&str>, cred: Option<Cred>) -> SysResult {
+        if let Some((id, r)) = self.remote {
+            let (to_ptr, to_len, has_to) = match to {
+                Some(p) => (p.as_ptr() as crate::PAddr, p.len() as u32, 1),
+                None => (0, 0, 0),
+            };
+            let (pid, uid, gid, sid, has_cred) = match cred {
+                Some(c) => (c.pid, c.uid, c.gid, c.sid, 1),
+                None => (0, 0, 0, 0, 0),
+            };
+            let rc = (r.sendto)(
+                id,
+                data.as_ptr() as crate::PAddr,
+                data.len() as u32,
+                to_ptr,
+                to_len,
+                has_to,
+                pid,
+                uid,
+                gid,
+                sid,
+                has_cred,
+            );
+            return if rc < 0 { Err(Errno(-rc)) } else { Ok(rc as u64) };
+        }
         if data.len() > DGRAM_BYTES {
             return Err(Errno::EMSGSIZE);
         }
@@ -1514,6 +1643,35 @@ impl UnixDgram {
     /// whole length too, for `MSG_TRUNC`.
     #[allow(clippy::type_complexity)]
     pub fn recv_from(&self, buf: &mut [u8], peek: bool) -> Result<(usize, usize, Option<String>, Option<Cred>), Errno> {
+        if let Some((id, r)) = self.remote {
+            let mut meta = [0u8; 28 + 256];
+            let n = (r.recvfrom)(
+                id,
+                buf.as_mut_ptr() as crate::PAddr,
+                buf.len() as u32,
+                peek as i32,
+                meta.as_mut_ptr() as crate::PAddr,
+                meta.len() as u32,
+            );
+            if n < 0 {
+                return Err(Errno(-n));
+            }
+            let w = |i: usize| u32::from_le_bytes(meta[i * 4..i * 4 + 4].try_into().unwrap());
+            let whole = w(0) as usize;
+            let flags = w(1);
+            let cred = if flags & 1 != 0 {
+                Some(Cred { pid: w(2) as i32, uid: w(3), gid: w(4), sid: w(5) })
+            } else {
+                None
+            };
+            let from_len = (w(6) as usize).min(meta.len() - 28);
+            let from = if flags & 2 != 0 {
+                Some(String::from_utf8_lossy(&meta[28..28 + from_len]).into_owned())
+            } else {
+                None
+            };
+            return Ok((n as usize, whole, from, cred));
+        }
         let mut inbox = self.inbox.lock().unwrap();
         let (data, from, cred) = if peek {
             inbox.front().cloned().ok_or(Errno::EAGAIN)?
@@ -1528,6 +1686,10 @@ impl UnixDgram {
 
 impl Drop for UnixDgram {
     fn drop(&mut self) {
+        if let Some((id, r)) = self.remote {
+            (r.state)(id, 4);
+            return;
+        }
         // Its name is free again (a filesystem name's node stays, as on Linux).
         if let Some(n) = self.name.get_mut().unwrap().take() {
             self.names.dgram.lock().unwrap().retain(|p, w| !(p == &n && w.strong_count() == 0));
@@ -1563,6 +1725,9 @@ impl FileHandle for UnixDgram {
     /// whoever writes ([`Sender`]). The syscalls that carry a name call
     /// [`UnixDgram::send_to`] themselves.
     fn write_at(&self, _offset: u64, buf: &[u8]) -> SysResult {
+        if self.remote.is_some() {
+            return self.send_to(buf, None, Sender::current());
+        }
         if buf.len() > DGRAM_BYTES {
             return Err(Errno::EMSGSIZE);
         }
@@ -1593,6 +1758,9 @@ impl FileHandle for UnixDgram {
     }
 
     fn poll_readable(&self) -> bool {
+        if let Some((id, r)) = self.remote {
+            return (r.state)(id, 0) != 0;
+        }
         !self.inbox.lock().unwrap().is_empty()
     }
 
@@ -1601,14 +1769,23 @@ impl FileHandle for UnixDgram {
     }
 
     fn wait_queue(&self) -> u32 {
+        if let Some((id, r)) = self.remote {
+            return (r.state)(id, 2) as u32;
+        }
         self.queue.id()
     }
 
     fn wakes(&self) -> Option<u64> {
+        if self.remote.is_some() {
+            return None;
+        }
         Some(self.queue.wakes())
     }
 
     fn available(&self) -> Option<u64> {
+        if let Some((id, r)) = self.remote {
+            return Some((r.state)(id, 1).max(0) as u64);
+        }
         Some(self.inbox.lock().unwrap().front().map_or(0, |(d, _, _)| d.len() as u64))
     }
 
@@ -2869,6 +3046,41 @@ pub struct Remote {
     /// The socket file at a name unlinked (`to_len` 0) or renamed
     /// ([`SocketNames::rename_name`]).
     pub rename: extern "C" fn(from: crate::PAddr, from_len: u32, to: crate::PAddr, to_len: u32),
+    /// Extended `bind` carrying the caller's SELinux SID and `SOCK_SEQPACKET` flag.
+    pub bind_ex: extern "C" fn(path: crate::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32, sid: u32, seqpacket: i32) -> i32,
+    /// Extended `connect` carrying the caller's SELinux SID and `SOCK_SEQPACKET` flag.
+    pub connect_ex: extern "C" fn(
+        path: crate::PAddr,
+        path_len: u32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        sid: u32,
+        seqpacket: i32,
+        addr: u32,
+        port: u32,
+    ) -> i32,
+    /// Extended `socketpair` carrying the caller's SELinux SID and `SOCK_SEQPACKET` flag.
+    pub pair_ex: extern "C" fn(out: crate::PAddr, pid: i32, uid: u32, gid: u32, sid: u32, seqpacket: i32) -> i32,
+    /// Socket metadata queries and updates: 0=peer_sid, 1=is_seqpacket,
+    /// 2=get_passcred, 3=set_passcred(arg != 0).
+    pub meta: extern "C" fn(id: i32, op: u32, arg: u32) -> i32,
+    /// Local (`peer == 0`) or peer (`peer == 1`) bound address; -1 for unnamed,
+    /// negated errno otherwise.
+    pub name: extern "C" fn(id: i32, peer: i32, out: crate::PAddr, cap: u32) -> i32,
+    /// `read_fds` plus `[whole_len: u32, flags: u32]` written at `meta_out`
+    /// (`flags & 1` = `MSG_CTRUNC`).
+    pub read_fds_ex: extern "C" fn(
+        id: i32,
+        at: crate::PAddr,
+        len: u32,
+        max_fds: u32,
+        peek: i32,
+        pid: i32,
+        out: crate::PAddr,
+        out_cap: u32,
+        meta_out: crate::PAddr,
+    ) -> i32,
 }
 
 /// One end of a socket in the global kernel.
@@ -2881,6 +3093,7 @@ pub struct RemoteUnix {
     pub listening: bool,
     pub peer: Option<String>,
     pub remote: Remote,
+    pub seqpacket: bool,
     nonblocking: AtomicBool,
     /// `SO_PASSCRED` (this process's, as the option is the descriptor's).
     passcred: AtomicBool,
@@ -2905,26 +3118,62 @@ impl RemoteUnix {
             return None;
         }
         let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-        Some(Cred { pid: w(0) as i32, uid: w(1), gid: w(2), sid: 0 })
+        let sid = (self.remote.meta)(self.id, 0, 0).max(0) as u32;
+        Some(Cred { pid: w(0) as i32, uid: w(1), gid: w(2), sid })
     }
 
     pub fn new(id: i32, listening: bool, peer: Option<String>, remote: Remote) -> RemoteUnix {
+        let seqpacket = (remote.meta)(id, 1, 0) != 0;
+        let passcred = (remote.meta)(id, 2, 0) != 0;
         RemoteUnix {
             id,
             listening,
             peer,
             remote,
+            seqpacket,
             nonblocking: AtomicBool::new(false),
-            passcred: AtomicBool::new(false),
+            passcred: AtomicBool::new(passcred),
         }
+    }
+
+    pub fn is_seqpacket(&self) -> bool {
+        self.seqpacket
     }
 
     pub fn set_passcred(&self, on: bool) {
         self.passcred.store(on, Ordering::Relaxed);
+        (self.remote.meta)(self.id, 3, on as u32);
     }
 
     pub fn passcred(&self) -> bool {
-        self.passcred.load(Ordering::Relaxed)
+        (self.remote.meta)(self.id, 2, 0) != 0
+    }
+
+    pub fn local_name(&self) -> Option<String> {
+        if self.listening && self.peer.is_some() {
+            return self.peer.clone();
+        }
+        let mut buf = [0u8; 256];
+        let n = (self.remote.name)(self.id, 0, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+        (n >= 0).then(|| String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).into_owned())
+    }
+
+    pub fn peer_name(&self) -> Result<Option<String>, Errno> {
+        if self.listening {
+            return Err(Errno::ENOTCONN);
+        }
+        if self.peer.is_some() {
+            return Ok(self.peer.clone());
+        }
+        let mut buf = [0u8; 256];
+        let n = (self.remote.name)(self.id, 1, buf.as_mut_ptr() as crate::PAddr, buf.len() as u32);
+        if n == -1 {
+            return Ok(None);
+        }
+        if n < 0 {
+            return Err(Errno(-n));
+        }
+        Ok(Some(String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]).into_owned()))
     }
 
     pub fn set_nonblocking(&self, on: bool) {
@@ -2980,6 +3229,42 @@ impl RemoteUnix {
         Ok(n as u64)
     }
 
+    /// Receive into `buf` and up to `max_fds` descriptors, returning
+    /// `(copied, whole_len, cut, descs)`.
+    pub fn recv_full_described(
+        &self,
+        buf: &mut [u8],
+        max_fds: usize,
+        peek: bool,
+        pid: i32,
+    ) -> Result<(u64, u64, bool, Vec<String>), Errno> {
+        if self.listening {
+            return Err(Errno::ENOTCONN);
+        }
+        let mut out = vec![0u8; 4 + 4096usize.max(300 * max_fds.min(253))];
+        let mut meta = [0u8; 8];
+        let n = (self.remote.read_fds_ex)(
+            self.id,
+            buf.as_mut_ptr() as crate::PAddr,
+            buf.len() as u32,
+            max_fds as u32,
+            peek as i32,
+            pid,
+            out.as_mut_ptr() as crate::PAddr,
+            out.len() as u32,
+            meta.as_mut_ptr() as crate::PAddr,
+        );
+        if n < 0 {
+            return Err(Errno(-n));
+        }
+        let whole = u32::from_le_bytes(meta[0..4].try_into().unwrap()) as u64;
+        let cut = u32::from_le_bytes(meta[4..8].try_into().unwrap()) & 1 != 0;
+        let len = (u32::from_le_bytes(out[..4].try_into().unwrap()) as usize).min(out.len() - 4);
+        let text = String::from_utf8_lossy(&out[4..4 + len]);
+        let descs = text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        Ok((n as u64, whole, cut, descs))
+    }
+
     /// Receive into `buf` and up to `max_fds` descriptors, which come back
     /// as their descriptions, now held for `pid`.
     pub fn recv_described(
@@ -2989,27 +3274,8 @@ impl RemoteUnix {
         peek: bool,
         pid: i32,
     ) -> Result<(u64, Vec<String>), Errno> {
-        if self.listening {
-            return Err(Errno::ENOTCONN);
-        }
-        let mut out = vec![0u8; 4 + 4096usize.max(300 * max_fds.min(253))];
-        let n = (self.remote.read_fds)(
-            self.id,
-            buf.as_mut_ptr() as crate::PAddr,
-            buf.len() as u32,
-            max_fds as u32,
-            peek as i32,
-            pid,
-            out.as_mut_ptr() as crate::PAddr,
-            out.len() as u32,
-        );
-        if n < 0 {
-            return Err(Errno(-n));
-        }
-        let len = (u32::from_le_bytes(out[..4].try_into().unwrap()) as usize).min(out.len() - 4);
-        let text = String::from_utf8_lossy(&out[4..4 + len]);
-        let descs = text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
-        Ok((n as u64, descs))
+        let (n, _, _, descs) = self.recv_full_described(buf, max_fds, peek, pid)?;
+        Ok((n, descs))
     }
 
     /// Another handle on the same end, for a descriptor going to another
@@ -3079,6 +3345,10 @@ impl crate::vfs::FileHandle for RemoteUnix {
 
     fn is_stream(&self) -> bool {
         true
+    }
+
+    fn keeps_records(&self) -> bool {
+        self.seqpacket
     }
 
     fn poll_readable(&self) -> bool {

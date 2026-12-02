@@ -746,7 +746,19 @@ extern "C" {
     // reports (`k_sock_peer_cred`); `connect` also with the IPv4 address and
     // port a loopback TCP end connects from (`k_sock_peer_addr`, 0 for none).
     fn k_sock_bind(path: gex_kernel::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32) -> i32;
+    fn k_sock_bind_ex(path: gex_kernel::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32, sid: u32, seqpacket: i32) -> i32;
     fn k_sock_connect(path: gex_kernel::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32, addr: u32, port: u32) -> i32;
+    fn k_sock_connect_ex(
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        sid: u32,
+        seqpacket: i32,
+        addr: u32,
+        port: u32,
+    ) -> i32;
     fn k_sock_peer_cred(id: i32, out: gex_kernel::PAddr) -> i32;
     fn k_sock_peer_addr(id: i32, out: gex_kernel::PAddr) -> i32;
     fn k_sock_rename(from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32);
@@ -762,7 +774,41 @@ extern "C" {
     fn k_sock_shutdown(id: i32, how: u32) -> i32;
     fn k_sock_exists(path: gex_kernel::PAddr, path_len: u32) -> i32;
     fn k_sock_pair(out: gex_kernel::PAddr, pid: i32, uid: u32, gid: u32) -> i32;
+    fn k_sock_pair_ex(out: gex_kernel::PAddr, pid: i32, uid: u32, gid: u32, sid: u32, seqpacket: i32) -> i32;
+    fn k_sock_meta(id: i32, op: u32, arg: u32) -> i32;
+    fn k_sock_name(id: i32, peer: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_sock_dup(id: i32) -> i32;
+    fn k_sock_read_fds_ex(
+        id: i32,
+        at: gex_kernel::PAddr,
+        len: u32,
+        max_fds: u32,
+        peek: i32,
+        pid: i32,
+        out: gex_kernel::PAddr,
+        out_cap: u32,
+        meta_out: gex_kernel::PAddr,
+    ) -> i32;
+    fn k_dgram_new() -> i32;
+    fn k_dgram_pair(out: gex_kernel::PAddr) -> i32;
+    fn k_dgram_bind(id: i32, path: gex_kernel::PAddr, len: u32) -> i32;
+    fn k_dgram_connect(id: i32, path: gex_kernel::PAddr, len: u32) -> i32;
+    fn k_dgram_sendto(
+        id: i32,
+        buf: gex_kernel::PAddr,
+        len: u32,
+        to: gex_kernel::PAddr,
+        to_len: u32,
+        has_to: i32,
+        pid: i32,
+        uid: u32,
+        gid: u32,
+        sid: u32,
+        has_cred: i32,
+    ) -> i32;
+    fn k_dgram_recvfrom(id: i32, buf: gex_kernel::PAddr, len: u32, peek: i32, meta: gex_kernel::PAddr, meta_cap: u32) -> i32;
+    fn k_dgram_name(id: i32, peer: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_dgram_state(id: i32, op: u32) -> i32;
     /// Internet sockets moved to the global kernel (`net::InetRemote`).
     fn k_inet_adopt(state: gex_kernel::PAddr, len: u32) -> i32;
     fn k_inet_op(id: i32, op: u32, a: u64, b: u64, buf: gex_kernel::PAddr, len: u32) -> i64;
@@ -1896,11 +1942,36 @@ fn global_ptys() -> Option<gex_kernel::pty::Remote> {
 extern "C" fn rs_bind(path: gex_kernel::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32) -> i32 {
     unsafe { k_sock_bind(path, path_len, pid, uid, gid) }
 }
+extern "C" fn rs_bind_ex(
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    seqpacket: i32,
+) -> i32 {
+    unsafe { k_sock_bind_ex(path, path_len, pid, uid, gid, sid, seqpacket) }
+}
 extern "C" fn rs_rename(from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32) {
     unsafe { k_sock_rename(from, from_len, to, to_len) }
 }
 extern "C" fn rs_connect(path: gex_kernel::PAddr, path_len: u32, pid: i32, uid: u32, gid: u32, addr: u32, port: u32) -> i32 {
     unsafe { k_sock_connect(path, path_len, pid, uid, gid, addr, port) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rs_connect_ex(
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    seqpacket: i32,
+    addr: u32,
+    port: u32,
+) -> i32 {
+    unsafe { k_sock_connect_ex(path, path_len, pid, uid, gid, sid, seqpacket, addr, port) }
 }
 extern "C" fn rs_peer_cred(id: i32, out: gex_kernel::PAddr) -> i32 {
     unsafe { k_sock_peer_cred(id, out) }
@@ -1944,6 +2015,15 @@ extern "C" fn rs_exists(path: gex_kernel::PAddr, path_len: u32) -> i32 {
 extern "C" fn rs_pair(out: gex_kernel::PAddr, pid: i32, uid: u32, gid: u32) -> i32 {
     unsafe { k_sock_pair(out, pid, uid, gid) }
 }
+extern "C" fn rs_pair_ex(out: gex_kernel::PAddr, pid: i32, uid: u32, gid: u32, sid: u32, seqpacket: i32) -> i32 {
+    unsafe { k_sock_pair_ex(out, pid, uid, gid, sid, seqpacket) }
+}
+extern "C" fn rs_meta(id: i32, op: u32, arg: u32) -> i32 {
+    unsafe { k_sock_meta(id, op, arg) }
+}
+extern "C" fn rs_name(id: i32, peer: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_sock_name(id, peer, out, cap) }
+}
 extern "C" fn rs_dup(id: i32) -> i32 {
     unsafe { k_sock_dup(id) }
 }
@@ -1962,6 +2042,64 @@ extern "C" fn rs_read_fds(
     out_cap: u32,
 ) -> i32 {
     unsafe { k_sock_read_fds(id, at, len, max_fds, peek, pid, out, out_cap) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rs_read_fds_ex(
+    id: i32,
+    at: gex_kernel::PAddr,
+    len: u32,
+    max_fds: u32,
+    peek: i32,
+    pid: i32,
+    out: gex_kernel::PAddr,
+    out_cap: u32,
+    meta_out: gex_kernel::PAddr,
+) -> i32 {
+    unsafe { k_sock_read_fds_ex(id, at, len, max_fds, peek, pid, out, out_cap, meta_out) }
+}
+extern "C" fn rd_new() -> i32 {
+    unsafe { k_dgram_new() }
+}
+extern "C" fn rd_pair(out: gex_kernel::PAddr) -> i32 {
+    unsafe { k_dgram_pair(out) }
+}
+extern "C" fn rd_bind(id: i32, path: gex_kernel::PAddr, len: u32) -> i32 {
+    unsafe { k_dgram_bind(id, path, len) }
+}
+extern "C" fn rd_connect(id: i32, path: gex_kernel::PAddr, len: u32) -> i32 {
+    unsafe { k_dgram_connect(id, path, len) }
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rd_sendto(
+    id: i32,
+    buf: gex_kernel::PAddr,
+    len: u32,
+    to: gex_kernel::PAddr,
+    to_len: u32,
+    has_to: i32,
+    pid: i32,
+    uid: u32,
+    gid: u32,
+    sid: u32,
+    has_cred: i32,
+) -> i32 {
+    unsafe { k_dgram_sendto(id, buf, len, to, to_len, has_to, pid, uid, gid, sid, has_cred) }
+}
+extern "C" fn rd_recvfrom(
+    id: i32,
+    buf: gex_kernel::PAddr,
+    len: u32,
+    peek: i32,
+    meta: gex_kernel::PAddr,
+    meta_cap: u32,
+) -> i32 {
+    unsafe { k_dgram_recvfrom(id, buf, len, peek, meta, meta_cap) }
+}
+extern "C" fn rd_name(id: i32, peer: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_dgram_name(id, peer, out, cap) }
+}
+extern "C" fn rd_state(id: i32, op: u32) -> i32 {
+    unsafe { k_dgram_state(id, op) }
 }
 
 /// Descriptors for `SCM_RIGHTS` that cannot leave this process -- an epoll
@@ -2156,6 +2294,16 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
     if gc != 0 {
         gex_kernel::set_guest_clock((gc >> 32) as f64 / 1000.0, gc as u32 as i32 as i64);
     }
+    gex_kernel::unix::set_dgram_remote(gex_kernel::unix::DgramRemote {
+        new_sock: rd_new,
+        pair: rd_pair,
+        bind: rd_bind,
+        connect: rd_connect,
+        sendto: rd_sendto,
+        recvfrom: rd_recvfrom,
+        name: rd_name,
+        state: rd_state,
+    });
     Some(gex_kernel::unix::Remote {
         queue: rs_queue,
         bind: rs_bind,
@@ -2180,6 +2328,12 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
         describe: scm_describe,
         rebuild: scm_rebuild,
         rename: rs_rename,
+        bind_ex: rs_bind_ex,
+        connect_ex: rs_connect_ex,
+        pair_ex: rs_pair_ex,
+        meta: rs_meta,
+        name: rs_name,
+        read_fds_ex: rs_read_fds_ex,
     })
 }
 
@@ -10947,6 +11101,11 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
         let dup = sock.dup_id()?;
         return Some(format!("sock:{dup}:{}", sock.listening as i32));
     }
+    if let Some(dg) = Arc::clone(&file.handle).as_unix_dgram() {
+        if let Some(dup) = dg.dup_id() {
+            return Some(format!("dgram:{dup}"));
+        }
+    }
     // A process descriptor, by its pid; a fork's child does not get the one
     // its parent made for it in the same `clone` (`forget_own_pidfds`).
     if let Some(pid) = file.handle.pidfd() {
@@ -11250,6 +11409,12 @@ fn rebuild_carried(
         let sock = Arc::new(gex_kernel::unix::RemoteUnix::new(id, listening == "1", None, r));
         sock.set_nonblocking(flags & oflags::O_NONBLOCK != 0);
         let handle: Arc<dyn FileHandle> = sock;
+        OpenFile::new(handle, "socket".to_string(), flags, true, true)
+    } else if let Some(id) = path.strip_prefix("dgram:").and_then(|v| v.parse::<i32>().ok()) {
+        global_sockets().ok_or("no global kernel")?;
+        let dg = gex_kernel::unix::UnixDgram::adopt_remote(id).ok_or("no datagram socket remote")?;
+        dg.set_nonblocking(flags & oflags::O_NONBLOCK != 0);
+        let handle: Arc<dyn FileHandle> = dg;
         OpenFile::new(handle, "socket".to_string(), flags, true, true)
     } else if path.starts_with("inetg:") {
         // `Socket::move_out`'s name: a hold on the global kernel's socket,

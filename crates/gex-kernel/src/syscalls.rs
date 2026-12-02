@@ -2804,8 +2804,11 @@ impl FdIo<'_> {
         control: u64,
         controllen: u64,
         room: usize,
-        peek: bool,
+        flags: u64,
     ) -> SysResult {
+        const MSG_TRUNC: u64 = 0x20;
+        const MSG_CTRUNC: u32 = 0x08;
+        let peek = flags & Kernel::MSG_PEEK != 0;
         let mut parts = Vec::new();
         let mut want = 0usize;
         for i in 0..iovlen.min(1024) {
@@ -2818,7 +2821,7 @@ impl FdIo<'_> {
             }
         }
         let mut tmp = vec![0u8; want];
-        let (n, descs) = sock.recv_described(&mut tmp, room, peek, self.pid)?;
+        let (n, whole, cut, descs) = sock.recv_full_described(&mut tmp, room, peek, self.pid)?;
         let mut at = 0usize;
         for (base, len) in parts {
             if at >= n as usize {
@@ -2842,8 +2845,15 @@ impl FdIo<'_> {
         let creds = if sock.passcred() { self.write_scm_creds(m, control, controllen, sock.peer_cred())? } else { 0 };
         let written = creds + self.write_scm_rights(m, control + creds, controllen - creds, files)?;
         self.msg_wr(m, msg, 5, written)?;
-        m.write_u32(msg + if self.compat { 24 } else { 48 }, 0)?;
-        Ok(n)
+        let mut msg_flags = 0u32;
+        if cut {
+            msg_flags |= MSG_CTRUNC;
+        }
+        if sock.is_seqpacket() && whole > n {
+            msg_flags |= MSG_TRUNC as u32;
+        }
+        m.write_u32(msg + if self.compat { 24 } else { 48 }, msg_flags)?;
+        Ok(if flags & MSG_TRUNC != 0 && sock.is_seqpacket() { whole } else { n })
     }
 
     /// The park of a `recvmsg` on a blocking socket: until it is readable,
@@ -2885,7 +2895,7 @@ impl FdIo<'_> {
         let unix_sock = self.unix_of(fd).ok();
         if unix_sock.is_none() {
             if let Ok(sock) = self.remote_unix_of(fd) {
-                return self.recvmsg_remote(m, &sock, msg, iov, iovlen, control, controllen, room, peek);
+                return self.recvmsg_remote(m, &sock, msg, iov, iovlen, control, controllen, room, flags);
             }
         }
         // The read and the sender address it set, as one (`recv_turn`).
@@ -6879,13 +6889,7 @@ impl NetIo<'_> {
             nr::GETPEERNAME if matches!(socket_family_type(io, fd), Ok((1, _))) => {
                 let peer = match io.unix_of(fd) {
                     Ok(sock) => sock.peer_name()?,
-                    Err(_) => {
-                        let r = io.remote_unix_of(fd)?;
-                        if r.listening {
-                            return Err(Errno::ENOTCONN);
-                        }
-                        r.peer.clone()
-                    }
+                    Err(_) => io.remote_unix_of(fd)?.peer_name()?,
                 };
                 match peer {
                     Some(p) => Kernel::write_sockaddr_un(m, a[1], a[2], &p).map(|_| 0),
@@ -6924,7 +6928,7 @@ impl NetIo<'_> {
                 Ok((1, _)) => {
                     let name = match io.unix_of(fd) {
                         Ok(sock) => sock.local_name(),
-                        Err(_) => io.remote_unix_of(fd).ok().filter(|r| r.listening).and_then(|r| r.peer.clone()),
+                        Err(_) => io.remote_unix_of(fd).ok().and_then(|r| r.local_name()),
                     };
                     match name {
                         Some(p) => Kernel::write_sockaddr_un(m, a[1], a[2], &p).map(|_| 0),
@@ -7240,10 +7244,11 @@ impl NetIo<'_> {
         // end and hands the other to the child), and with a Worker per
         // process a local pair cannot cross a fork.
         const SOCK_STREAM: u64 = 1;
-        if let (Some(r), SOCK_STREAM) = (self.unix_remote, ty & 0xf) {
+        const SOCK_SEQPACKET: u64 = 5;
+        if let (Some(r), kind @ (SOCK_STREAM | SOCK_SEQPACKET)) = (self.unix_remote, ty & 0xf) {
             let mut ids = [0u8; 8];
             let me = io.cred();
-            let rc = (r.pair)(ids.as_mut_ptr() as crate::PAddr, me.pid, me.uid, me.gid);
+            let rc = (r.pair_ex)(ids.as_mut_ptr() as crate::PAddr, me.pid, me.uid, me.gid, me.sid, (kind == SOCK_SEQPACKET) as i32);
             if rc < 0 {
                 return Err(Errno(-rc));
             }
@@ -7326,7 +7331,15 @@ impl NetIo<'_> {
         // only whether the name answers.
         if let Some(r) = self.unix_remote {
             let me = io.cred();
-            let id = (r.bind)(name.as_ptr() as crate::PAddr, name.len() as u32, me.pid, me.uid, me.gid);
+            let id = (r.bind_ex)(
+                name.as_ptr() as crate::PAddr,
+                name.len() as u32,
+                me.pid,
+                me.uid,
+                me.gid,
+                me.sid,
+                sock.is_seqpacket() as i32,
+            );
             if id < 0 {
                 return Err(Errno(-id));
             }
@@ -7379,13 +7392,26 @@ impl NetIo<'_> {
         // local path is still tried when the kernel does not know the name.
         if let Some(r) = self.unix_remote {
             let me = io.cred();
-            let id = (r.connect)(name.as_ptr() as crate::PAddr, name.len() as u32, me.pid, me.uid, me.gid, 0, 0);
+            let id = (r.connect_ex)(
+                name.as_ptr() as crate::PAddr,
+                name.len() as u32,
+                me.pid,
+                me.uid,
+                me.gid,
+                me.sid,
+                sock.is_seqpacket() as i32,
+                0,
+                0,
+            );
             if id >= 0 {
                 let flags = io.fds.get(fd)?.flags();
                 let cloexec = io.fds.cloexec(fd).unwrap_or(false);
                 let remote = Arc::new(unix::RemoteUnix::new(id, false, Some(path.clone()), r));
                 install_remote_unix(io, fd, remote, flags, cloexec)?;
                 return Ok(0);
+            }
+            if id == -Errno::EPROTOTYPE.0 {
+                return Err(Errno::EPROTOTYPE);
             }
         }
         // This process's own host first -- its compositor, its GPU device --
@@ -7594,6 +7620,15 @@ fn recvfrom(io: &FdIo<'_>, m: &mut GuestMem<'_>, fd: i32, buf: u64, len: u64, fl
         }
         return Ok(if flags & MSG_TRUNC != 0 && sock.is_seqpacket() { r.len } else { r.n });
     }
+    if let Ok(sock) = io.remote_unix_of(fd) {
+        const MSG_TRUNC: u64 = 0x20;
+        let (n, whole, _, _) = sock.recv_full_described(&mut tmp, 0, flags & Kernel::MSG_PEEK != 0, io.pid)?;
+        m.write(buf, &tmp[..n as usize])?;
+        if addr != 0 {
+            Kernel::write_sockaddr_unnamed(m, addr, addrlen)?;
+        }
+        return Ok(if flags & MSG_TRUNC != 0 && sock.is_seqpacket() { whole } else { n });
+    }
     // The read and the sender address it set, as one (`recv_turn`).
     let inet = if addr != 0 { io.socket_of(fd).ok() } else { None };
     let _turn = inet.as_ref().map(|s| s.recv_turn());
@@ -7740,8 +7775,9 @@ fn socket_family_type(io: &FdIo<'_>, fd: i32) -> Result<(u64, u32), Errno> {
         const SOCK_SEQPACKET: u32 = 5;
         return Ok((AF_UNIX, if s.is_seqpacket() { SOCK_SEQPACKET } else { SOCK_STREAM }));
     }
-    if io.remote_unix_of(fd).is_ok() {
-        return Ok((AF_UNIX, SOCK_STREAM));
+    if let Ok(s) = io.remote_unix_of(fd) {
+        const SOCK_SEQPACKET: u32 = 5;
+        return Ok((AF_UNIX, if s.is_seqpacket() { SOCK_SEQPACKET } else { SOCK_STREAM }));
     }
     let f = io.fds.get(fd)?;
     match f.handle.metadata() {
@@ -8033,7 +8069,13 @@ fn getsockopt_kernel(io: &FdIo<'_>, m: &mut GuestMem<'_>, fd: i32, level: u64, n
     // name this way.
     if level == SOL_SOCKET && name == SO_PEERSEC {
         socket_family_type(io, fd)?;
-        let sid = io.unix_of(fd).ok().filter(|s| s.stream).and_then(|s| s.peer_cred()).map_or(0, |c| c.sid);
+        let sid = io
+            .unix_of(fd)
+            .ok()
+            .filter(|s| s.stream)
+            .and_then(|s| s.peer_cred())
+            .or_else(|| io.remote_unix_of(fd).ok().and_then(|s| s.peer_cred()))
+            .map_or(0, |c| c.sid);
         if sid == 0 {
             return Err(Errno::ENOPROTOOPT);
         }
@@ -8174,7 +8216,12 @@ fn getsockopt_kernel(io: &FdIo<'_>, m: &mut GuestMem<'_>, fd: i32, level: u64, n
         (SOL_SOCKET, 18 | 19) => (1, 4),
         // SO_ACCEPTCONN
         (SOL_SOCKET, 30) => {
-            let listening = io.socket_of(fd).map(|s| s.is_listening()).or_else(|_| io.unix_of(fd).map(|s| s.is_listening())).unwrap_or(false);
+            let listening = io
+                .socket_of(fd)
+                .map(|s| s.is_listening())
+                .or_else(|_| io.unix_of(fd).map(|s| s.is_listening()))
+                .or_else(|_| io.remote_unix_of(fd).map(|s| s.listening))
+                .unwrap_or(false);
             (listening as u64, 4)
         }
         // SO_LINGER: off (struct linger, two ints)
