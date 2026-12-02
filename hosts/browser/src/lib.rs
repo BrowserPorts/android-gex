@@ -5519,6 +5519,42 @@ fn guest() -> GuestMem<'static> {
     GuestMem::of_span(unsafe { gex_atomic::mem::Span::from_address_zero(GUEST_LIMIT as usize) })
 }
 
+/// Count resident 4 KiB pages (non-zero in linear memory) within `[start, end)`
+/// for `/proc/<pid>/status` `VmRSS` and `/proc/<pid>/statm`, reflecting both
+/// lazy demand allocation and `madvise(MADV_DONTNEED)` zeroing.
+fn resident_bytes(start: u64, end: u64) -> Option<u64> {
+    let gm = guest();
+    let cap = gm.len() as u64;
+    let lo = start & !0xfff;
+    let hi = end.min(cap);
+    if lo >= hi {
+        return Some(0);
+    }
+    let mut bytes = 0u64;
+    let mut addr = lo;
+    while addr < hi {
+        let len = (hi - addr).min(4096) as usize;
+        if let Ok(page) = gm.read(addr, len) {
+            let mut non_zero = false;
+            let mut chunks = page.chunks_exact(8);
+            for c in &mut chunks {
+                if u64::from_ne_bytes(c.try_into().unwrap()) != 0 {
+                    non_zero = true;
+                    break;
+                }
+            }
+            if !non_zero && chunks.remainder().iter().any(|&b| b != 0) {
+                non_zero = true;
+            }
+            if non_zero {
+                bytes += 4096;
+            }
+        }
+        addr += 4096;
+    }
+    Some(bytes)
+}
+
 /// The whole guest memory as one slice, from address 0, for the
 /// translator's API, which takes guest memory that way and nothing else.
 /// Its users: `gex_xlate::translate_runtime` (`dispatch_miss`),
@@ -7435,6 +7471,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     // This host's memory has to be allocated up to whatever the map hands
     // out, so the map asks before it hands anything out.
     kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
+    kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     // The table every process shares, when the host has wired one up. This
     // process is the first, so it keeps the pid the kernel gave it -- the
     // global table's `INIT_PID` is the same 1.
@@ -13276,6 +13313,7 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     kernel.creds.set_uid(unsafe { IDENTITY.0 });
     kernel.creds.set_gid(unsafe { IDENTITY.1 });
     kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
+    kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     if winspace::windows_space() != 0 {
         wine32_address_space(&mut kernel.mem.lock(), winspace::windows_space());
     }
@@ -13692,6 +13730,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     h.kernel.mem.lock().renew(program.as_ref().map(|p| p.exe.brk).unwrap_or(0));
     // A fresh map for a fresh image, and it grows the same way.
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
+    h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     // Old code the new program may put something else at: what lies in the
     // donated arena. Code elsewhere (ld.so at its fixed base) can only come
     // back as the same object at the same place, and keeps its translations
@@ -14601,6 +14640,7 @@ fn snap_put(h: &mut Host, raw: &[u8]) -> Option<LinkedImage> {
 
     h.kernel.mem.lock().renew(brk);
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
+    h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     // One read per file, not per mapping: a library is four mappings (text,
     // rodata, relro, data), and re-reading `libc.so.6` for each is wasteful.
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();

@@ -877,12 +877,20 @@ impl Socket {
     /// UDP: the error first, and the socket disconnected, its port given
     /// back unless `bind` chose it.
     pub fn abort(&self) -> Result<(), Errno> {
-        if self.moved().is_some() || self.remote_listener.lock().unwrap().is_some() {
+        if self.moved().is_some() {
             crate::bpf::say_once("SOCK_DESTROY of a socket the global kernel holds");
             return Err(Errno::EOPNOTSUPP);
         }
         match self.kind {
             Kind::Tcp => {
+                let had_remote = if let Some(id) = self.remote_listener.lock().unwrap().take() {
+                    if let Some(r) = self.remote {
+                        (r.close)(id);
+                    }
+                    true
+                } else {
+                    false
+                };
                 if let Some(q) = self.backlog.lock().unwrap().take() {
                     let port = self.local.lock().unwrap().map_or(0, |l| l.1);
                     let mut listeners = self.ports.listeners.lock().unwrap();
@@ -893,7 +901,7 @@ impl Socket {
                     for (t, _) in q {
                         t.close();
                     }
-                } else {
+                } else if !had_remote {
                     let mut t = self.transport.lock().unwrap();
                     match t.as_ref().map(|t| t.status()) {
                         None | Some(Status::Refused) => return Err(Errno::ENOENT),
