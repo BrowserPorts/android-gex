@@ -507,6 +507,10 @@ pub fn load_or_compile(
 ) -> Result<Loaded> {
     let path = dir.join(format!("{key}.cwasm"));
     let meta_path = dir.join(format!("{key}.meta"));
+    // One compile of a key at a time: threads that miss the same code at
+    // once (a cold boot's threads did, a dozen compiling one unit each)
+    // wait for the first, then find its entry as a hit.
+    let _compiling = Compiling::claim(dir, key);
     // Both halves must be present: a module without its metadata says nothing
     // about where its dispatch pages went.
     if let (Some(found), Ok(metadata)) = (artifact(engine, &path), std::fs::read(&meta_path)) {
@@ -573,6 +577,41 @@ pub fn load_or_compile(
         metadata,
         hit: false,
     })
+}
+
+/// A key being compiled by this process ([`load_or_compile`]): held from the
+/// lookup to the store, so another thread asking for the same key waits
+/// for it and then reads what it stored. Let go when dropped, on an error
+/// too.
+struct Compiling(Option<String>);
+
+impl Compiling {
+    fn state() -> &'static (std::sync::Mutex<std::collections::HashSet<String>>, std::sync::Condvar) {
+        static S: std::sync::OnceLock<(std::sync::Mutex<std::collections::HashSet<String>>, std::sync::Condvar)> = std::sync::OnceLock::new();
+        S.get_or_init(Default::default)
+    }
+
+    /// Wait while another thread compiles `key` in `dir`, then hold it.
+    fn claim(dir: &Path, key: &str) -> Compiling {
+        let name = format!("{}/{key}", dir.display());
+        let (set, cv) = Self::state();
+        let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+        while g.contains(&name) {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.insert(name.clone());
+        Compiling(Some(name))
+    }
+}
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        if let Some(name) = self.0.take() {
+            let (set, cv) = Self::state();
+            set.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+            cv.notify_all();
+        }
+    }
 }
 
 /// A module just compiled and stored at `path`, as the stored file mapped
