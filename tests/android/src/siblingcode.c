@@ -89,14 +89,16 @@ int main(int argc, char **argv) {
     // Two alive at once, each with its own code at the address.
     int go, said;
     pid_t h = holder(one, &go, &said);
-    char x = 0, y = 0;
-    read(said, &x, 1);
+    char x1 = 0, y1 = 0;
+    read(said, &x1, 1);
     int e = child(two);
     write(go, "g", 1);
-    read(said, &y, 1);
+    read(said, &y1, 1);
     waitpid(h, NULL, 0);
-    printf("holder: %d, beside it: %d, holder again: %d\n", x, e, y);
+    printf("holder: %d, beside it: %d, holder again: %d\n", x1, e, y1);
+    if (x1 != 1 || e != 2 || y1 != 1) a = -1;
     // The same code in both, each translating it.
+    char x = 0, y = 0;
     h = holder(one, &go, &said);
     read(said, &x, 1);
     int f2 = child(one);
@@ -105,7 +107,6 @@ int main(int argc, char **argv) {
     waitpid(h, NULL, 0);
     printf("same code: holder %d, beside it %d, holder again %d\n", x, f2, y);
     if (x != 1 || f2 != 1 || y != 1) a = -1;
-    a = a == 1 && x == 1 && e == 2 && y == 1 ? a : -1;
     unlink(one);
     unlink(two);
     int ok = a == 1 && b == 2 && c == 1 && d == 2;

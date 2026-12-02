@@ -316,13 +316,14 @@ run() {
         # What gexc says of the crash is the test: natively the message is
         # a crash dumper's to find.
         if [ "$GEXC" = native ]; then
-            echo "SKIP abortmsg: gexc's own line"
+            echo "SKIP $1: gexc's own line"
         else
-            "$GEXC" run "$HERE/bin/abortmsg" >/dev/null 2>"$ERR/abortmsg.err"
-            if grep -q "crashed: SIGABRT.*abort message: the reason it gave" "$ERR/abortmsg.err"; then
-                echo "PASS abortmsg"
+            errf="$ERR/$(echo "$1" | tr / _).err"
+            "$GEXC" run "$HERE/bin/$1" >/dev/null 2>"$errf"
+            if grep -q "crashed: SIGABRT.*abort message: the reason it gave" "$errf"; then
+                echo "PASS $1"
             else
-                echo "FAIL abortmsg: gexc did not say the abort message; stderr in $ERR/abortmsg.err"
+                echo "FAIL $1: gexc did not say the abort message; stderr in $errf"
                 fail=1
             fi
         fi

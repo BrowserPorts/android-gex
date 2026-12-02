@@ -115,7 +115,8 @@ int main(void) {
         for (int k = 0; k < TABLES; k++) mprotect(tables[k], 4096, PROT_NONE);
         found += pass(4 * SLOTS);
     }
+    int ok = found == ROUNDS * TABLES && faults == ROUNDS * TABLES;
     printf("passes %d, tables found %ld of %d, faults %s\n", ROUNDS, found, ROUNDS * TABLES, faults == ROUNDS * TABLES ? "one a table" : "not one a table");
-    printf("%s\n", found == ROUNDS * TABLES ? "regionfault ok" : "regionfault: a probe lost its bound");
-    return 0;
+    printf("%s\n", ok ? "regionfault ok" : "regionfault: a probe lost its bound or fault count mismatched");
+    return !ok;
 }

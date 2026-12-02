@@ -81,6 +81,10 @@ int main(void) {
     int h = heap("system");
     if (h < 0) {
         printf("dmaheap: no system heap here\n");
+        umount2(sys, MNT_DETACH);
+        umount2(base, MNT_DETACH);
+        rmdir(base);
+        return 77;
     } else {
         char path[160], ev[160], want_ev[160], dev[32];
         snprintf(path, sizeof path, "%s/class/dma_heap/system/uevent", sys);
