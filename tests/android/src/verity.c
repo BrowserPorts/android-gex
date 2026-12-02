@@ -52,7 +52,7 @@ static int enable(int fd, const char *salt, unsigned salt_size, unsigned block) 
     return ioctl(fd, FS_IOC_ENABLE_VERITY, &a);
 }
 
-static void digest(const char *what, int fd) {
+static void digest(const char *what, int fd, const char *want_hex) {
     _Alignas(struct fsverity_digest) unsigned char buf[sizeof(struct fsverity_digest) + 64] = {0};
     struct fsverity_digest *d = (struct fsverity_digest *)buf;
     d->digest_size = 64;
@@ -61,10 +61,13 @@ static void digest(const char *what, int fd) {
         bad = 1;
         return;
     }
-    printf("%s: alg %u size %u ", what, d->digest_algorithm, d->digest_size);
-    for (int i = 0; i < d->digest_size; i++)
-        printf("%02x", d->digest[i]);
-    printf("\n");
+    char got[160];
+    int pos = snprintf(got, sizeof got, "alg %u size %u ", d->digest_algorithm, d->digest_size);
+    for (int i = 0; i < d->digest_size && pos + 2 < (int)sizeof got; i++)
+        pos += snprintf(got + pos, sizeof got - pos, "%02x", d->digest[i]);
+    char want[160];
+    snprintf(want, sizeof want, "alg 1 size 32 %s", want_hex);
+    expect(what, got, want);
 }
 
 static long metadata(int fd, unsigned type, unsigned char *buf, unsigned len) {
@@ -92,7 +95,7 @@ int main(void) {
     expect("a salt too long", err(enable(fd, long_salt, 33, 4096)), strerror(EMSGSIZE));
     expect("enable", err(enable(fd, NULL, 0, 4096)), "ok");
     expect("enable again", err(enable(fd, NULL, 0, 4096)), strerror(EEXIST));
-    digest("digest", fd);
+    digest("digest", fd, "c2ec13393cca7e10e9b9da43c5fd4c231dafb68850418cdcd98ef502e60e9e5a");
     unsigned flags = 0;
     ioctl(fd, FS_IOC_GETFLAGS, &flags);
     expect("verity flag", flags & FS_VERITY_FL ? "set" : "clear", "set");
@@ -108,7 +111,7 @@ int main(void) {
 
     int fg = make(g);
     expect("enable salted", err(enable(fg, "android", 7, 4096)), "ok");
-    digest("salted digest", fg);
+    digest("salted digest", fg, "c0604b2758e9126a4c35229f5049bf9cb9ff00861787639535036ae72d072cc3");
     close(fg);
 
     unlink(f);

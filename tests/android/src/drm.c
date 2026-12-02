@@ -56,6 +56,15 @@
 
 // What Linux 7.0 printed (filled in from its run).
 static const char expected[] = "";
+static int failed = 0;
+
+#define CHECK(cond, msg)                                  \
+    do {                                                  \
+        if (!(cond)) {                                    \
+            printf("drm: FAIL: %s\n", (msg));             \
+            failed = 1;                                   \
+        }                                                 \
+    } while (0)
 
 static char out_buf[16384];
 static size_t used;
@@ -194,7 +203,9 @@ int main(void) {
     // Who it is.
     char name[32] = {0}, date[32] = {0}, desc[32] = {0};
     struct drm_version v = {.name_len = 4, .name = name, .date_len = 31, .date = date, .desc_len = 31, .desc = desc};
-    SAY("version: %d, %d.%d.%d, name %s (%zu) date %s desc %s\n", io(render, DRM_IOCTL_VERSION, &v), v.version_major, v.version_minor, v.version_patchlevel, name, v.name_len, date, desc);
+    int vr = io(render, DRM_IOCTL_VERSION, &v);
+    CHECK(vr == 0 && v.name_len > 0, "DRM_IOCTL_VERSION");
+    SAY("version: %d, %d.%d.%d, name %s (%zu) date %s desc %s\n", vr, v.version_major, v.version_minor, v.version_patchlevel, name, v.name_len, date, desc);
     SAY("caps:");
     for (uint64_t c = 0; c <= 0x16; c++) {
         struct drm_get_cap gc = {.capability = c, .value = 99};
@@ -206,12 +217,16 @@ int main(void) {
     // The render node takes no mode setting.
     struct drm_mode_card_res res = {0};
     struct drm_set_client_cap cc = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
-    SAY("render node: resources %d, client cap %d\n", io(render, DRM_IOCTL_MODE_GETRESOURCES, &res), io(render, DRM_IOCTL_SET_CLIENT_CAP, &cc));
+    int rn_res = io(render, DRM_IOCTL_MODE_GETRESOURCES, &res);
+    int rn_cc = io(render, DRM_IOCTL_SET_CLIENT_CAP, &cc);
+    CHECK(rn_res == -EACCES && rn_cc == -EACCES, "render node refuses mode setting");
+    SAY("render node: resources %d, client cap %d\n", rn_res, rn_cc);
 
     // The objects.
     uint32_t crtcs[4], conns[4], encs[4], fbs[8];
     res = (struct drm_mode_card_res){.crtc_id_ptr = (uintptr_t)crtcs, .count_crtcs = 4, .connector_id_ptr = (uintptr_t)conns, .count_connectors = 4, .encoder_id_ptr = (uintptr_t)encs, .count_encoders = 4, .fb_id_ptr = (uintptr_t)fbs, .count_fbs = 8};
     int r = io(card, DRM_IOCTL_MODE_GETRESOURCES, &res);
+    CHECK(r == 0 && res.count_crtcs >= 1 && res.count_connectors >= 1 && res.count_encoders >= 1, "GETRESOURCES");
     uint32_t crtc = crtcs[0], conn = conns[0], enc = encs[0];
     SAY("resources: %d, %u crtcs %u connectors %u encoders %u fbs, %ux%u to %ux%u; connector is the crtc + %d, encoder + %d\n", r, res.count_crtcs, res.count_connectors, res.count_encoders, res.count_fbs, res.min_width, res.min_height, res.max_width, res.max_height, (int)(conn - crtc), (int)(enc - crtc));
     uint32_t planes[4];
@@ -295,8 +310,11 @@ int main(void) {
     p = mmap(NULL, d.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, md.offset);
     SAY("mapping by a file with no handle: %d\n", p == MAP_FAILED ? -errno : 0);
     uint32_t *px = mmap(NULL, d.size, PROT_READ | PROT_WRITE, MAP_SHARED, render, md.offset);
+    CHECK(px != MAP_FAILED, "dumb buffer mmap");
     SAY("mapping: %d\n", px == MAP_FAILED ? -errno : 0);
-    for (int i = 0; i < 640 * 480; i++) px[i] = 0xff000000u | (uint32_t)i;
+    if (px != MAP_FAILED) {
+        for (int i = 0; i < 640 * 480; i++) px[i] = 0xff000000u | (uint32_t)i;
+    }
 
     // PRIME.
     struct drm_prime_handle ph = {.handle = d.handle, .flags = 4};
@@ -324,9 +342,11 @@ int main(void) {
     uint32_t *view = mmap(NULL, d.size, PROT_READ, MAP_SHARED, buf, 0);
     sy.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
     io(buf, DMA_BUF_IOCTL_SYNC, &sy);
+    CHECK(r == 0 && view != MAP_FAILED && px != MAP_FAILED && view[0] == px[0] && view[640 * 480 - 1] == px[640 * 480 - 1], "PRIME dma-buf pixel match");
     SAY("dma-buf mapping: %d, same pixels %d %d; private %d\n", view == MAP_FAILED ? -errno : 0, view != MAP_FAILED && view[0] == px[0], view != MAP_FAILED && view[640 * 480 - 1] == px[640 * 480 - 1], mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, buf, 0) == MAP_FAILED ? -errno : 0);
     struct drm_prime_handle imp = {.fd = buf};
     r = io(card, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imp);
+    CHECK(r == 0 && imp.handle > 0, "PRIME FD_TO_HANDLE");
     uint32_t h = imp.handle;
     imp.handle = 0;
     io(card, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imp);
@@ -363,6 +383,7 @@ int main(void) {
     fb.pitches[0] = 2560;
     r = io(card, DRM_IOCTL_MODE_ADDFB2, &fb);
     uint32_t fbid = fb.fb_id;
+    CHECK(r == 0 && fbid > 0, "MODE_ADDFB2");
     SAY("addfb2: %d, the newer above the older %d\n", r, fbid > fb565);
     res = (struct drm_mode_card_res){.fb_id_ptr = (uintptr_t)fbs, .count_fbs = 8};
     io(card, DRM_IOCTL_MODE_GETRESOURCES, &res);
@@ -442,6 +463,7 @@ int main(void) {
     struct sync_fence_info fi = {0};
     struct sync_file_info sfi = {.num_fences = 1, .sync_fence_info = (uintptr_t)&fi};
     int ir = io(fence, SYNC_IOC_FILE_INFO, &sfi);
+    CHECK(r == 0 && fence >= 0 && pr2 == 1 && ir == 0 && sfi.num_fences == 1, "atomic modeset + out-fence");
     char tl[32];
     snprintf(tl, sizeof tl, "CRTC:%u-crtc-0", crtc);
     SAY("commit: %d, fence %d, poll %d %x, info %d, status %d, %u fences, driver %s, timeline is the crtc's %d, cloexec %d\n", r, fence >= 0, pr2, pf.revents, ir, sfi.status, sfi.num_fences, fi.driver_name, !strcmp(fi.obj_name, tl), (fcntl(fence, F_GETFD) & FD_CLOEXEC) != 0);
@@ -462,6 +484,7 @@ int main(void) {
     r = commit(card, &q, DRM_MODE_PAGE_FLIP_EVENT);
     struct drm_event_vblank ev = {0};
     ssize_t n = read(card, &ev, sizeof ev);
+    CHECK(r == 0 && n == (ssize_t)sizeof ev && ev.base.type == DRM_EVENT_FLIP_COMPLETE && ev.crtc_id == crtc, "page flip event");
     SAY("flip: %d, read %zd, type %u length %u data %llx sequence %u crtc is ours %d\n", r, n, ev.base.type, ev.base.length, (unsigned long long)ev.user_data, ev.sequence, ev.crtc_id == crtc);
     fcntl(card, F_SETFL, O_NONBLOCK);
     n = read(card, &ev, sizeof ev);
@@ -492,6 +515,10 @@ int main(void) {
     close(render);
     umount(top);
     rmdir(top);
+    if (failed) {
+        printf("drm: one or more checks failed\n");
+        return 1;
+    }
     if (expected[0] && strcmp(out_buf, expected) != 0) {
         printf("drm: not what Linux shows\n");
         return 1;

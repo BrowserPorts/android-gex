@@ -14,6 +14,9 @@ use std::sync::Mutex;
 pub fn get(name: &str) -> Option<&'static [u8]> {
     static READ: Mutex<Option<HashMap<String, &'static [u8]>>> = Mutex::new(None);
     let Some(dir) = std::env::var_os("GEX_TEST_FIXTURES") else {
+        if std::env::var_os("GEX_REQUIRE_FIXTURES").is_some() {
+            panic!("missing fixture {name}: GEX_REQUIRE_FIXTURES is set but GEX_TEST_FIXTURES is unset (run tests/fixtures.sh)");
+        }
         eprintln!("skipped: this test needs {name}; set GEX_TEST_FIXTURES to the directory tests/fixtures.sh makes");
         return None;
     };

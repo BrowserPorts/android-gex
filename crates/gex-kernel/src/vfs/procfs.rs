@@ -1172,12 +1172,10 @@ impl ProcFs {
             Some((ids, caps))
         };
         let Some(mine) = self.source.others().into_iter().find(|o| o.pid == me) else {
-            // A source that lists no entry for its own process (a test's):
-            // nothing to decide by.
-            return true;
+            return false;
         };
         let (Some((my_ids, my_caps)), Some((its_ids, _))) = (ids(&mine.creds), ids(&e.creds)) else {
-            return true;
+            return false;
         };
         // The filesystem ids are the effective ones here.
         let (fsuid, fsgid) = (my_ids[1], my_ids[4]);
@@ -1202,10 +1200,10 @@ impl ProcFs {
             Some((euid, caps))
         };
         let Some(mine) = self.source.others().into_iter().find(|o| o.pid == me) else {
-            return true;
+            return false;
         };
         let (Some((my_uid, my_caps)), Some((its_uid, _))) = (ids(&mine.creds), ids(&e.creds)) else {
-            return true;
+            return false;
         };
         let owner = if e.undumpable { 0 } else { its_uid };
         my_uid == owner || my_caps >> CAP_DAC_OVERRIDE & 1 != 0
@@ -1890,7 +1888,7 @@ mod tests {
                 stopped: false, undumpable: false,
                 info: info.to_vec(),
                 tids: tids.to_vec(),
-                creds: Vec::new(),
+                creds: crate::syscalls::Creds::new(0, 0).save(),
                 usage: Usage::default(),
                 task_usage: Vec::new(),
             };
