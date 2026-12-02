@@ -856,6 +856,20 @@ fn compile_here(engine: &Engine, wasm: &[u8]) -> Result<Module> {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let trace = *TRACE.get_or_init(|| std::env::var_os("GEX_COMPILE_TRACE").is_some());
     let t0 = trace.then(std::time::Instant::now);
+    // A large one is named as it starts, so one that never ends is seen;
+    // with `GEX_COMPILE_DUMP=<dir>` its wasm is kept there too, to compile
+    // again apart from the run.
+    if trace && wasm.len() >= 1 << 20 {
+        eprintln!("gex: compiling {} KiB ({:?})", wasm.len() >> 10, std::thread::current().name().unwrap_or("?"));
+        if let Some(dir) = std::env::var_os("GEX_COMPILE_DUMP") {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(wasm, &mut h);
+            let path = std::path::Path::new(&dir).join(format!("{:016x}-{}.wasm", std::hash::Hasher::finish(&h), wasm.len()));
+            if let Err(e) = std::fs::write(&path, wasm) {
+                eprintln!("gex: keeping {}: {e}", path.display());
+            }
+        }
+    }
     let m = {
         let _slot = CompileSlot::take();
         new_module(engine, wasm)
