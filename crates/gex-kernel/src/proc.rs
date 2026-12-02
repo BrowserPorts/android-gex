@@ -145,7 +145,25 @@ pub struct Remote {
     pub count: extern "C" fn() -> i32,
     /// See [`ProcTable::set_crash`].
     pub set_crash: extern "C" fn(pid: i32, at: crate::PAddr, len: u32),
+    /// Per-process `/proc/<pid>` metadata stored in the global kernel
+    /// (`META_UMASK`..`META_DUMPABLE`).
+    pub set_meta: extern "C" fn(pid: i32, kind: u32, at: crate::PAddr, len: u32),
+    /// Read per-process metadata (`META_*`) into up to `cap` bytes at `at`.
+    /// Returns the full byte length (>= 0) or `-errno` (`-ENOENT`/`-ESRCH`).
+    pub get_meta: extern "C" fn(pid: i32, kind: u32, at: crate::PAddr, cap: u32) -> i32,
+    /// Atomically update `pid`'s `oom_score_adj` in the global kernel.
+    /// Returns `0` or `-errno` (`-EINVAL`, `-EACCES`, `-ESRCH`).
+    pub set_oom: extern "C" fn(pid: i32, value: i32, has_cap: u32) -> i32,
 }
+
+/// Metadata kinds for [`Remote::set_meta`] / [`Remote::get_meta`].
+pub const META_UMASK: u32 = 1;
+pub const META_RLIMITS: u32 = 2;
+pub const META_MAPS: u32 = 3;
+pub const META_ENVIRON: u32 = 4;
+pub const META_CMDLINE: u32 = 5;
+pub const META_OOM: u32 = 6;
+pub const META_DUMPABLE: u32 = 7;
 
 /// What a process has used, as it last said ([`ProcTable::set_usage`]):
 /// processor time, memory, and when it started.
@@ -463,6 +481,13 @@ struct Proc {
     ended: Option<i32>,
     /// Its crash has been reported: once a process.
     crash_told: bool,
+    /// Remote-published `/proc/<pid>` metadata for cross-Worker reads.
+    umask: u32,
+    rlimits: Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]>,
+    oom: [i32; 2],
+    maps: Vec<u8>,
+    environ: Vec<u8>,
+    cmdline_live: Vec<u8>,
 }
 
 /// Another process's memory as a host holds it: bytes at a guest address,
@@ -961,6 +986,12 @@ impl Proc {
             ended: None,
             crash_told: false,
             noticed: Vec::new(),
+            umask: 0o022,
+            rlimits: None,
+            oom: [0, 0],
+            maps: Vec::new(),
+            environ: Vec::new(),
+            cmdline_live: Vec::new(),
         }
     }
 }
@@ -1004,6 +1035,12 @@ impl ProcTable {
                     ended: None,
                     crash_told: false,
                     noticed: Vec::new(),
+                    umask: 0o022,
+                    rlimits: None,
+                    oom: [0, 0],
+                    maps: Vec::new(),
+                    environ: Vec::new(),
+                    cmdline_live: Vec::new(),
                 }],
                 gone_cpu_ns: 0,
                 load: Load::default(),
@@ -1027,14 +1064,14 @@ impl ProcTable {
         let pid = t.next_pid;
         t.next_pid += 1;
         // (and the parent's ids, which a fork copies, until the child says)
-        let (pgid, sid, creds, undumpable) = match t.procs.iter().find(|p| p.pid == ppid) {
-            Some(p) => (p.pgid, p.sid, p.creds.clone(), p.undumpable),
-            None => (pid, pid, Vec::new(), false),
+        let (pgid, sid, creds, undumpable, umask, rlimits, oom, maps, environ) = match t.procs.iter().find(|p| p.pid == ppid) {
+            Some(p) => (p.pgid, p.sid, p.creds.clone(), p.undumpable, p.umask, p.rlimits, p.oom, p.maps.clone(), p.environ.clone()),
+            None => (pid, pid, Vec::new(), false, 0o022, None, [0, 0], Vec::new(), Vec::new()),
         };
         // The virtual init runs nothing, so a child of it is the host's.
         let host_child = ppid == INIT_PID && self.virtual_init.load(Ordering::Acquire);
-        // A fork's copy of the address space keeps its dumpable flag.
-        t.procs.push(Proc { undumpable, ..Proc::fresh(pid, ppid, pgid, sid, creds, host_child) });
+        // A fork's copy of the address space keeps its dumpable flag and metadata.
+        t.procs.push(Proc { undumpable, umask, rlimits, oom, maps, environ, ..Proc::fresh(pid, ppid, pgid, sid, creds, host_child) });
         drop(t);
         crate::cgroup::fork(ppid, pid);
         pid
@@ -1416,15 +1453,207 @@ impl ProcTable {
     /// `PR_SET_PDEATHSIG` for `pid`: the signal it is sent when its parent
     /// ends, 0 for none.
     /// Whether `pid` is dumpable now (`PR_SET_DUMPABLE`, an id change, an
-    /// exec), for whom `/proc` lets read its memory. The page's host keeps
-    /// no such flag.
+    /// exec), for whom `/proc` lets read its memory.
     pub fn set_dumpable(&self, pid: i32, dumpable: bool) {
-        if self.remote.is_some() {
+        if let Some(r) = self.remote {
+            let b = [u8::from(dumpable)];
+            (r.set_meta)(pid, META_DUMPABLE, b.as_ptr() as crate::PAddr, 1);
             return;
         }
         if let Some(p) = self.lock().procs.iter_mut().find(|p| p.pid == pid) {
             p.undumpable = !dumpable;
         }
+    }
+
+    /// Store raw per-process metadata (`META_*`) in this table (or remote).
+    pub fn set_meta_raw(&self, pid: i32, kind: u32, data: &[u8]) {
+        if let Some(r) = self.remote {
+            (r.set_meta)(pid, kind, data.as_ptr() as crate::PAddr, data.len() as u32);
+            return;
+        }
+        let mut t = self.lock();
+        let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) else {
+            return;
+        };
+        match kind {
+            META_UMASK if data.len() >= 4 => {
+                p.umask = u32::from_le_bytes(data[..4].try_into().unwrap()) & 0o777;
+            }
+            META_RLIMITS if data.len() >= crate::syscalls::RLIM_NLIMITS * 16 => {
+                let mut lim = [[0u64; 2]; crate::syscalls::RLIM_NLIMITS];
+                for (i, slot) in lim.iter_mut().enumerate() {
+                    let at = i * 16;
+                    slot[0] = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+                    slot[1] = u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap());
+                }
+                p.rlimits = Some(lim);
+            }
+            META_MAPS => {
+                p.maps = data.to_vec();
+            }
+            META_ENVIRON => {
+                p.environ = data.to_vec();
+            }
+            META_CMDLINE => {
+                p.cmdline_live = data.to_vec();
+            }
+            META_OOM if data.len() >= 8 => {
+                p.oom = [
+                    i32::from_le_bytes(data[..4].try_into().unwrap()),
+                    i32::from_le_bytes(data[4..8].try_into().unwrap()),
+                ];
+            }
+            META_DUMPABLE if !data.is_empty() => {
+                p.undumpable = data[0] == 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// Read raw per-process metadata (`META_*`) from this table (or remote).
+    pub fn get_meta_raw(&self, pid: i32, kind: u32) -> Option<Vec<u8>> {
+        if let Some(r) = self.remote {
+            let mut cap = 256usize;
+            loop {
+                let mut buf = vec![0u8; cap];
+                let n = (r.get_meta)(pid, kind, buf.as_mut_ptr() as crate::PAddr, cap as u32);
+                if n < 0 {
+                    return None;
+                }
+                let n = n as usize;
+                if n <= cap {
+                    buf.truncate(n);
+                    return Some(buf);
+                }
+                cap = n;
+            }
+        }
+        let t = self.lock();
+        let p = t.procs.iter().find(|p| p.pid == pid)?;
+        match kind {
+            META_UMASK => Some(p.umask.to_le_bytes().to_vec()),
+            META_RLIMITS => {
+                let lim = p.rlimits?;
+                let mut out = Vec::with_capacity(crate::syscalls::RLIM_NLIMITS * 16);
+                for [s, h] in lim {
+                    out.extend_from_slice(&s.to_le_bytes());
+                    out.extend_from_slice(&h.to_le_bytes());
+                }
+                Some(out)
+            }
+            META_MAPS => (!p.maps.is_empty()).then(|| p.maps.clone()),
+            META_ENVIRON => (!p.environ.is_empty()).then(|| p.environ.clone()),
+            META_CMDLINE => (!p.cmdline_live.is_empty()).then(|| p.cmdline_live.clone()),
+            META_OOM => {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&p.oom[0].to_le_bytes());
+                out.extend_from_slice(&p.oom[1].to_le_bytes());
+                Some(out)
+            }
+            META_DUMPABLE => Some(vec![u8::from(!p.undumpable)]),
+            _ => None,
+        }
+    }
+
+    pub fn set_umask(&self, pid: i32, umask: u32) {
+        if self.remote.is_some() {
+            self.set_meta_raw(pid, META_UMASK, &(umask & 0o777).to_le_bytes());
+        }
+    }
+
+    pub fn umask_of(&self, pid: i32) -> Option<u32> {
+        let b = self.get_meta_raw(pid, META_UMASK)?;
+        Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+    }
+
+    pub fn set_rlimits(&self, pid: i32, limits: &[[u64; 2]; crate::syscalls::RLIM_NLIMITS]) {
+        if self.remote.is_some() {
+            let mut out = Vec::with_capacity(crate::syscalls::RLIM_NLIMITS * 16);
+            for [s, h] in limits {
+                out.extend_from_slice(&s.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+            }
+            self.set_meta_raw(pid, META_RLIMITS, &out);
+        }
+    }
+
+    pub fn rlimits_of(&self, pid: i32) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
+        let b = self.get_meta_raw(pid, META_RLIMITS)?;
+        if b.len() < crate::syscalls::RLIM_NLIMITS * 16 {
+            return None;
+        }
+        let mut lim = [[0u64; 2]; crate::syscalls::RLIM_NLIMITS];
+        for (i, slot) in lim.iter_mut().enumerate() {
+            let at = i * 16;
+            slot[0] = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+            slot[1] = u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap());
+        }
+        Some(lim)
+    }
+
+    pub fn set_maps(&self, pid: i32, maps: &str) {
+        if self.remote.is_some() {
+            self.set_meta_raw(pid, META_MAPS, maps.as_bytes());
+        }
+    }
+
+    pub fn maps_of(&self, pid: i32) -> Option<String> {
+        let b = self.get_meta_raw(pid, META_MAPS)?;
+        String::from_utf8(b).ok()
+    }
+
+    pub fn set_environ(&self, pid: i32, env: &[u8]) {
+        if self.remote.is_some() {
+            self.set_meta_raw(pid, META_ENVIRON, env);
+        }
+    }
+
+    pub fn environ_of(&self, pid: i32) -> Option<Vec<u8>> {
+        self.get_meta_raw(pid, META_ENVIRON)
+    }
+
+    pub fn set_cmdline_live(&self, pid: i32, cmdline: &[u8]) {
+        if self.remote.is_some() {
+            self.set_meta_raw(pid, META_CMDLINE, cmdline);
+        }
+    }
+
+    pub fn cmdline_of(&self, pid: i32) -> Option<Vec<u8>> {
+        self.get_meta_raw(pid, META_CMDLINE)
+    }
+
+    pub fn set_oom_raw(&self, pid: i32, adj: i32, min: i32) {
+        if self.remote.is_some() {
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&adj.to_le_bytes());
+            b[4..8].copy_from_slice(&min.to_le_bytes());
+            self.set_meta_raw(pid, META_OOM, &b);
+        }
+    }
+
+    pub fn oom_of(&self, pid: i32) -> Option<i32> {
+        let b = self.get_meta_raw(pid, META_OOM)?;
+        Some(i32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+    }
+
+    pub fn set_oom_of(&self, pid: i32, value: i32, has_cap: bool) -> Result<(), Errno> {
+        if let Some(r) = self.remote {
+            let rc = (r.set_oom)(pid, value, u32::from(has_cap));
+            return if rc == 0 { Ok(()) } else { Err(Errno(-rc)) };
+        }
+        if !(-1000..=1000).contains(&value) {
+            return Err(Errno::EINVAL);
+        }
+        let mut t = self.lock();
+        let p = t.procs.iter_mut().find(|p| p.pid == pid).ok_or(Errno::ESRCH)?;
+        if value < p.oom[1] && !has_cap {
+            return Err(Errno::EACCES);
+        }
+        p.oom[0] = value;
+        if has_cap {
+            p.oom[1] = value;
+        }
+        Ok(())
     }
 
     pub fn set_pdeathsig(&self, pid: i32, signo: u32) {

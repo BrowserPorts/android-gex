@@ -67,8 +67,8 @@ export const OPTIONS = [
   ['cpus',           'GEX_CPUS',             'cpus',          'GEX_CPUS',              'num',    'extra', false],
   // Benchmarks only: the monotonic clocks N times real speed, the wall clock
   // starting at Unix time S.
-  ['timeScale',      'GEX_TIME_SCALE',       'timescale',     null,                    'num',    'extra', true],
-  ['fixedTime',      'GEX_FIXED_TIME',       'fixedtime',     null,                    'num',    'extra', true],
+  ['timeScale',      'GEX_TIME_SCALE',       'timescale',     'GEX_TIME_SCALE',        'num',    'extra', true],
+  ['fixedTime',      'GEX_FIXED_TIME',       'fixedtime',     'GEX_FIXED_TIME',        'num',    'extra', true],
   // A forked child does not copy any inherited region larger than N MiB,
   // leaving those pages zero: a destructive diagnostic (`adoptProcess`).
   ['forkSkip',       'GEX_FORK_SKIP_MIB',    'forkskip',      null,                    'num0',   'extra', true],

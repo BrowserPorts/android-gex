@@ -2473,6 +2473,76 @@ pub extern "C" fn k_proc_snapshot(at: gex_kmem::PAddr, cap: u32) -> i32 {
     b.len() as i32
 }
 
+/// Store per-process `/proc/<pid>` metadata (`META_*`) in the global table.
+#[no_mangle]
+pub extern "C" fn k_proc_set_meta(pid: i32, kind: u32, at: gex_kmem::PAddr, len: u32) {
+    let len = len.min(1024 * 1024);
+    let mut buf = vec![0u8; len as usize];
+    if len > 0 {
+        unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };
+    }
+    procs().set_meta_raw(pid, kind, &buf);
+}
+
+/// Read per-process `/proc/<pid>` metadata (`META_*`) from the global table.
+/// Returns the full byte length (>= 0) or `-ENOENT` when unset/missing.
+#[no_mangle]
+pub extern "C" fn k_proc_get_meta(pid: i32, kind: u32, at: gex_kmem::PAddr, cap: u32) -> i32 {
+    let Some(b) = procs().get_meta_raw(pid, kind) else {
+        return -2; // -ENOENT
+    };
+    let n = (b.len() as u32).min(cap);
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(at, b.as_ptr(), n) };
+    }
+    b.len() as i32
+}
+
+/// Atomically update `pid`'s `oom_score_adj` in the global table.
+/// Returns `0` or `-errno`.
+#[no_mangle]
+pub extern "C" fn k_proc_set_oom(pid: i32, value: i32, has_cap: u32) -> i32 {
+    match procs().set_oom_of(pid, value, has_cap != 0) {
+        Ok(()) => 0,
+        Err(e) => -e.0,
+    }
+}
+
+/// Shared SELinux security server snapshot store across Workers.
+static SELINUX_SNAP: Mutex<(u32, Vec<u8>)> = Mutex::new((0, Vec::new()));
+
+/// Current generation of the global SELinux security server snapshot (0 = unset).
+#[no_mangle]
+pub extern "C" fn k_selinux_gen() -> u32 {
+    SELINUX_SNAP.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Replace the global SELinux security server snapshot and return the new generation.
+#[no_mangle]
+pub extern "C" fn k_selinux_set(at: gex_kmem::PAddr, len: u32) -> u32 {
+    let len = len.min(16 * 1024 * 1024);
+    let mut buf = vec![0u8; len as usize];
+    if len > 0 {
+        unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };
+    }
+    let mut guard = SELINUX_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = guard.0.wrapping_add(1).max(1);
+    guard.1 = buf;
+    guard.0
+}
+
+/// Copy the global SELinux security server snapshot into up to `cap` bytes at `at`.
+/// Returns the full byte length (0 if unset).
+#[no_mangle]
+pub extern "C" fn k_selinux_get(at: gex_kmem::PAddr, cap: u32) -> i32 {
+    let guard = SELINUX_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    let n = (guard.1.len() as u32).min(cap);
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(at, guard.1.as_ptr(), n) };
+    }
+    guard.1.len() as i32
+}
+
 /// What a process has used, said by the process itself
 /// (`ProcTable::set_usage`).
 #[no_mangle]

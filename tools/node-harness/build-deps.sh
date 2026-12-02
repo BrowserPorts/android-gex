@@ -90,8 +90,8 @@ build_node() {
 build_wasm() {
     echo "=== building AArch64 memory64 browser shim + global kernel ==="
     TDIR=${CARGO_TARGET_DIR:-$BUILD/cargo-target}
-    (cd "$ROOT" && GEX_MEM64=1 GEX_BIG64="${GEX_BIG64:-1}" CARGO_TARGET_DIR="$TDIR" \
-        sh hosts/browser/build.sh)
+    (cd "$ROOT" && GEX_MEM64=1 GEX_MEM64_ONLY="${GEX_MEM64_ONLY:-1}" GEX_BIG64="${GEX_BIG64:-1}" \
+        CARGO_TARGET_DIR="$TDIR" sh hosts/browser/build.sh)
 }
 
 case "$TARGET" in

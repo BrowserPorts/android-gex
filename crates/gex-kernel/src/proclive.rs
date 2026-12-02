@@ -60,9 +60,16 @@ pub struct ProcCell {
     /// formatting the VMA tree is the expensive part, and between two
     /// changes to the map it is the same string.
     maps: Mutex<(u64, String)>,
+    /// Live memory reader for this process (used by wasm hosts where `procs`
+    /// is remote and has no `PeerVm`), so `/proc/self/cmdline` reads live
+    /// argument strings directly from guest memory.
+    self_mem: RwLock<Option<Arc<dyn crate::proc::PeerMem>>>,
 }
 
 impl ProcCell {
+    pub fn set_mem(&self, mem: Arc<dyn crate::proc::PeerMem>) {
+        *self.self_mem.write().unwrap_or_else(|e| e.into_inner()) = Some(mem);
+    }
     fn get(&self) -> Option<Arc<Live>> {
         self.live.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -123,21 +130,39 @@ impl ProcSource for KernelProcSource {
         Ok(l.creds.capable(CAP_MAC_ADMIN))
     }
     fn oom_score_adj(&self) -> Option<i32> {
-        self.0.get().map(|l| l.creds.oom_score_adj())
+        let l = self.0.get()?;
+        if l.procs.is_remote() {
+            if let Some(v) = l.procs.oom_of(l.pid) {
+                return Some(v);
+            }
+        }
+        Some(l.creds.oom_score_adj())
     }
     fn set_oom_score_adj(&self, value: i32) -> Result<(), crate::errno::Errno> {
+        const CAP_SYS_RESOURCE: u64 = 24;
         let l = self.0.get().ok_or(crate::errno::Errno::ESRCH)?;
+        if l.procs.is_remote() {
+            l.procs.set_oom_of(l.pid, value, l.creds.capable(CAP_SYS_RESOURCE))?;
+            let _ = l.creds.set_oom_score_adj(value);
+            return Ok(());
+        }
         l.creds.set_oom_score_adj(value)
     }
     fn oom_score_adj_of(&self, pid: i32) -> Option<i32> {
-        let vm = self.0.get()?.procs.vm(pid).ok()?;
-        Some(vm.creds.as_ref()?.upgrade()?.oom_score_adj())
+        let l = self.0.get()?;
+        if let Ok(vm) = l.procs.vm(pid) {
+            return Some(vm.creds.as_ref()?.upgrade()?.oom_score_adj());
+        }
+        l.procs.oom_of(pid)
     }
     fn set_oom_score_adj_of(&self, pid: i32, value: i32) -> Result<(), crate::errno::Errno> {
+        const CAP_SYS_RESOURCE: u64 = 24;
         let l = self.0.get().ok_or(crate::errno::Errno::ESRCH)?;
-        let vm = l.procs.vm(pid)?;
-        let theirs = vm.creds.as_ref().and_then(std::sync::Weak::upgrade).ok_or(crate::errno::Errno::ESRCH)?;
-        theirs.set_oom_score_adj_by(value, &l.creds)
+        if let Ok(vm) = l.procs.vm(pid) {
+            let theirs = vm.creds.as_ref().and_then(std::sync::Weak::upgrade).ok_or(crate::errno::Errno::ESRCH)?;
+            return theirs.set_oom_score_adj_by(value, &l.creds);
+        }
+        l.procs.set_oom_of(pid, value, l.creds.capable(CAP_SYS_RESOURCE))
     }
     fn set_attr_id(&self, which: usize, sid: u32) {
         if let Some(l) = self.0.get() {
@@ -307,28 +332,68 @@ impl ProcSource for KernelProcSource {
         self.0.get().and_then(|l| l.vfs.upgrade()).map_or((0, 0), |v| (v.mounts(), v.mounts_queue()))
     }
     fn umask_of(&self, pid: i32) -> Option<u32> {
-        let vm = self.0.get()?.procs.vm(pid).ok()?;
-        Some(vm.fs.as_ref()?.upgrade()?.umask())
+        let l = self.0.get()?;
+        if let Ok(vm) = l.procs.vm(pid) {
+            return Some(vm.fs.as_ref()?.upgrade()?.umask());
+        }
+        l.procs.umask_of(pid)
     }
     fn rlimits(&self) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
-        Some(self.0.get()?.rlimits.upgrade()?.get())
+        let l = self.0.get()?;
+        let mut lim = l.rlimits.upgrade()?.get();
+        if let Some(fds) = l.fds.upgrade() {
+            lim[crate::syscalls::RLIMIT_NOFILE][0] = fds.limit() as u64;
+        }
+        Some(lim)
     }
     fn maps_of(&self, pid: i32) -> Option<String> {
-        let vm = self.0.get()?.procs.vm(pid).ok()?;
-        let maps = vm.mm.lock().proc_maps();
-        Some(maps)
+        let l = self.0.get()?;
+        if pid == l.pid {
+            return Some(self.maps());
+        }
+        if let Ok(vm) = l.procs.vm(pid) {
+            let maps = vm.mm.lock().proc_maps();
+            return Some(maps);
+        }
+        l.procs.maps_of(pid)
     }
     fn environ_of(&self, pid: i32) -> Option<Vec<u8>> {
-        let vm = self.0.get()?.procs.vm(pid).ok()?;
-        crate::proc::environ_from(&vm)
+        let l = self.0.get()?;
+        if let Ok(vm) = l.procs.vm(pid) {
+            return crate::proc::environ_from(&vm);
+        }
+        l.procs.environ_of(pid)
     }
     fn cmdline_of(&self, pid: i32) -> Option<Vec<u8>> {
-        let vm = self.0.get()?.procs.vm(pid).ok()?;
-        crate::proc::cmdline_from(&vm)
+        let l = self.0.get()?;
+        if pid == l.pid {
+            if let Some(mem) = self.0.self_mem.read().unwrap_or_else(|e| e.into_inner()).clone() {
+                let vm = crate::proc::PeerVm {
+                    mm: l.mm.clone(),
+                    mem,
+                    fs: None,
+                    rlimits: None,
+                    creds: None,
+                };
+                if let Some(bytes) = crate::proc::cmdline_from(&vm) {
+                    return Some(bytes);
+                }
+            }
+        }
+        if let Ok(vm) = l.procs.vm(pid) {
+            return crate::proc::cmdline_from(&vm);
+        }
+        l.procs.cmdline_of(pid)
     }
     fn rlimits_of(&self, pid: i32) -> Option<[[u64; 2]; crate::syscalls::RLIM_NLIMITS]> {
-        let vm = self.0.get()?.procs.vm(pid).ok()?;
-        Some(vm.rlimits.as_ref()?.upgrade()?.get())
+        let l = self.0.get()?;
+        if pid == l.pid {
+            return self.rlimits();
+        }
+        if let Ok(vm) = l.procs.vm(pid) {
+            return Some(vm.rlimits.as_ref()?.upgrade()?.get());
+        }
+        l.procs.rlimits_of(pid)
     }
     fn task_owner(&self, id: i32) -> Option<i32> {
         self.0.get()?.procs.task_owner(id)
@@ -425,6 +490,19 @@ impl Kernel {
         // The ids as they are now, for the other processes' `status` (an
         // exec's capabilities, a fork child's own).
         self.procs.set_creds(self.pid, &self.creds.save());
+        if self.procs.is_remote() {
+            self.procs.set_umask(self.pid, self.proc_fs.umask());
+            let mut lim = self.rlimits.get();
+            lim[crate::syscalls::RLIMIT_NOFILE][0] = self.fds.limit() as u64;
+            self.procs.set_rlimits(self.pid, &lim);
+            let (adj, min) = self.creds.oom_pair();
+            self.procs.set_oom_raw(self.pid, adj, min);
+            self.procs.set_dumpable(self.pid, self.signals.process().prctl().dumpable == 1);
+            self.procs.set_maps(self.pid, &self.mem.lock().proc_maps());
+            if !self.envp.is_empty() {
+                self.procs.set_environ(self.pid, &nul_joined(&self.envp));
+            }
+        }
         if same {
             return;
         }

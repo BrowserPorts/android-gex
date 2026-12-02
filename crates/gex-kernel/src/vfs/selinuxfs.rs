@@ -277,6 +277,9 @@ impl SelinuxFs {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Server> {
+        if Arc::ptr_eq(&self.server, &crate::selinux::raw_kernel_server()) {
+            crate::selinux::sync_from_remote();
+        }
         self.server.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -445,6 +448,9 @@ impl std::fmt::Debug for File {
 
 impl File {
     fn lock(&self) -> std::sync::MutexGuard<'_, Server> {
+        if Arc::ptr_eq(&self.server, &crate::selinux::raw_kernel_server()) {
+            crate::selinux::sync_from_remote();
+        }
         self.server.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -544,6 +550,9 @@ impl FileHandle for File {
         let mut s = self.lock();
         let status = s.status();
         let done = self.command(&mut s, offset, buf, &text);
+        if done.is_ok() && Arc::ptr_eq(&self.server, &crate::selinux::raw_kernel_server()) {
+            crate::selinux::push_to_remote(&s);
+        }
         if s.status() != status {
             // Every process's mapping of the status page is behind: have
             // each look at its next system call.

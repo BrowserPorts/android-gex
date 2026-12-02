@@ -165,6 +165,14 @@ impl Home {
         self.thread_fs.files_of(ctx_addr)
     }
 
+    /// Push this process's current `/proc/<pid>/maps` to the remote proc table.
+    pub(crate) fn publish_maps(&self) {
+        if self.procs.is_remote() {
+            let maps = self.mm.lock().proc_maps();
+            self.procs.set_maps(self.pid, &maps);
+        }
+    }
+
     /// The context slot of an ended thread back, for the next (`CtxSlots::give`).
     pub(crate) fn give_ctx(&self, ctx: u64) {
         self.slots.give(ctx);

@@ -1778,7 +1778,12 @@ impl FileHandle for Attr {
         }
         let buf = &buf[..buf.len().min(4096)];
         let server = crate::selinux::kernel_server();
-        let (sid, n) = procattr::written(&mut server.lock().unwrap_or_else(|e| e.into_inner()), self.which, buf, mac_admin)?;
+        let (sid, n) = {
+            let mut s = server.lock().unwrap_or_else(|e| e.into_inner());
+            let r = procattr::written(&mut s, self.which, buf, mac_admin)?;
+            crate::selinux::push_to_remote(&s);
+            r
+        };
         self.source.set_attr_id(self.which, sid);
         Ok(n)
     }

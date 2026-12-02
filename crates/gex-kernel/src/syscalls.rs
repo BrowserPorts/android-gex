@@ -3966,7 +3966,13 @@ impl PathIo<'_> {
             nr::FCHDIR => self.sys_fchdir(a[0] as i32),
             // There is one process's view of the world and nothing consults
             // a umask, but a program that sets one wants the old value back.
-            nr::UMASK => Ok(self.fs.set_umask(a[0] as u32) as u64),
+            nr::UMASK => {
+                let old = self.fs.set_umask(a[0] as u32);
+                if self.procs.is_remote() {
+                    self.procs.set_umask(self.pid, self.fs.umask());
+                }
+                Ok(old as u64)
+            }
             nr::UNLINKAT => self.sys_unlinkat(m, a[0] as i32, a[1], a[2]),
             nr::RENAMEAT => self.sys_renameat(m, a[0] as i32, a[1], a[2] as i32, a[3]),
             nr::RENAMEAT2 => self.sys_renameat2(m, a[0] as i32, a[1], a[2] as i32, a[3], a[4] as u32),
@@ -8700,6 +8706,14 @@ impl Creds {
         self.oom[0].load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Both `(oom_score_adj, oom_score_adj_min)`.
+    pub fn oom_pair(&self) -> (i32, i32) {
+        (
+            self.oom[0].load(std::sync::atomic::Ordering::Relaxed),
+            self.oom[1].load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// A write of `value` to it by a process whose ids these are
     /// (`__set_oom_adj`): from -1000 to 1000 (`EINVAL`), and not below
     /// the least it has been set to by one with `CAP_SYS_RESOURCE`
@@ -8865,11 +8879,14 @@ impl Creds {
         for sid in self.sec() {
             v.extend_from_slice(&sid.to_le_bytes());
         }
+        let (adj, min) = self.oom_pair();
+        v.extend_from_slice(&adj.to_le_bytes());
+        v.extend_from_slice(&min.to_le_bytes());
         v
     }
 
     /// The length of [`Creds::save`]'s bytes.
-    pub const SAVED: usize = 6 * 4 + 5 * 8 + 4 + 6 * 4;
+    pub const SAVED: usize = 6 * 4 + 5 * 8 + 4 + 6 * 4 + 2 * 4;
 
     /// [`Creds::save`]'s bytes back; anything else changes nothing.
     pub fn restore(&self, b: &[u8]) {
@@ -8889,6 +8906,10 @@ impl Creds {
         for (i, sid) in Self::sec_of_saved(b).into_iter().flatten().enumerate() {
             Self::st32(&self.sec[i], sid);
         }
+        let adj = i32::from_le_bytes(b[92..96].try_into().unwrap());
+        let min = i32::from_le_bytes(b[96..100].try_into().unwrap());
+        self.oom[0].store(adj, std::sync::atomic::Ordering::Release);
+        self.oom[1].store(min, std::sync::atomic::Ordering::Release);
     }
 
     /// The capabilities an `execve` leaves, as Linux computes them for a
@@ -11194,7 +11215,15 @@ fn free_call_untagged(f: &Free<'_>, m: &mut GuestMem<'_>, ctx_addr: u64, call: F
             }
             nr::SYSINFO => sysinfo(m, compat, a[0], f.procs, f.futex.clock),
             nr::PROCESS_VM_READV | nr::PROCESS_VM_WRITEV => process_vm(f.procs, m, compat, n == nr::PROCESS_VM_WRITEV, a),
-            _ => prlimit(f.rlimits, f.io.fds, f.creds.capable(CAP_SYS_RESOURCE), m, a[1], a[2], a[3]),
+            _ => {
+                let r = prlimit(f.rlimits, f.io.fds, f.creds.capable(CAP_SYS_RESOURCE), m, a[1], a[2], a[3]);
+                if r.is_ok() && a[2] != 0 && f.procs.is_remote() {
+                    let mut lim = f.rlimits.get();
+                    lim[RLIMIT_NOFILE][0] = f.io.fds.limit() as u64;
+                    f.procs.set_rlimits(f.pid, &lim);
+                }
+                r
+            }
         }
     } else if is_socket_call(n) {
         // As the full call: a blocking `connect`, `accept` or `recvfrom`
@@ -17659,7 +17688,13 @@ impl Kernel {
     }
 
     fn sys_prlimit(&mut self, m: &mut GuestMem<'_>, resource: u64, new: u64, old: u64) -> SysResult {
-        prlimit(&self.rlimits, &self.fds, self.creds.capable(CAP_SYS_RESOURCE), m, resource, new, old)
+        let r = prlimit(&self.rlimits, &self.fds, self.creds.capable(CAP_SYS_RESOURCE), m, resource, new, old)?;
+        if new != 0 && self.procs.is_remote() {
+            let mut lim = self.rlimits.get();
+            lim[RLIMIT_NOFILE][0] = self.fds.limit() as u64;
+            self.procs.set_rlimits(self.pid, &lim);
+        }
+        Ok(r)
     }
 }
 

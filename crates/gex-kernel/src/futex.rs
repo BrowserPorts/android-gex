@@ -68,17 +68,37 @@ struct Queue {
     /// wakeup without re-reading guest memory.
     generation: Mutex<u64>,
     ready: Condvar,
+    /// Active waiters on this queue (one per `wait()` or `park()`, regardless
+    /// of how many times `Parked` is cloned).
+    waiters: std::sync::atomic::AtomicU32,
+}
+
+#[derive(Debug)]
+struct WaiterGuard(Arc<Queue>);
+
+impl WaiterGuard {
+    fn new(queue: &Arc<Queue>) -> Self {
+        queue.waiters.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WaiterGuard(Arc::clone(queue))
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// A place on a futex queue, held by a host that polls instead of blocking.
 ///
 /// Holding it keeps the queue alive, so [`FutexTable::gc`] cannot drop the
-/// generation counter this is watching. `Clone` shares the same queue and
-/// snapshot -- both observe the same generation, which is what lets the
-/// snapshot be taken in the kernel and carried to the host in a `BlockOp`.
+/// generation counter this is watching. `Clone` shares the same queue,
+/// waiter token, and snapshot -- cloning `Parked` never double-counts the
+/// waiter in [`FutexTable::wake`].
 #[derive(Debug, Clone)]
 pub struct Parked {
     queue: Arc<Queue>,
+    _guard: Arc<WaiterGuard>,
     at: u64,
     /// The guest address parked on, so a deadlock can be named rather than
     /// just counted.
@@ -228,6 +248,7 @@ impl FutexTable {
         read: &dyn Fn() -> Option<u32>,
     ) -> Result<(), Errno> {
         let queue = self.queue(addr);
+        let _guard = WaiterGuard::new(&queue);
         let mut gen = queue.generation.lock().unwrap();
         match read() {
             None => return Err(Errno::EFAULT),
@@ -284,7 +305,7 @@ impl FutexTable {
         };
         let mut gen = queue.generation.lock().unwrap();
         *gen = gen.wrapping_add(1);
-        let waiting = (Arc::strong_count(&queue) as u64).saturating_sub(2);
+        let waiting = queue.waiters.load(std::sync::atomic::Ordering::Relaxed) as u64;
         match count {
             0 => 0,
             1 => {
@@ -315,8 +336,9 @@ impl FutexTable {
     /// as in [`Self::wait`] -- a single-threaded host cannot be raced.
     pub fn park(&self, addr: u64) -> Parked {
         let queue = self.queue(addr);
+        let _guard = Arc::new(WaiterGuard::new(&queue));
         let at = *queue.generation.lock().unwrap();
-        Parked { queue, at, addr }
+        Parked { queue, _guard, at, addr }
     }
 
     /// Wake every waiter on every queue.

@@ -512,6 +512,12 @@ extern "C" {
     fn k_proc_set_crash(pid: i32, at: gex_kernel::PAddr, len: u32);
     fn k_proc_set_creds(pid: i32, at: gex_kernel::PAddr, len: u32);
     fn k_proc_snapshot(at: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_proc_set_meta(pid: i32, kind: u32, at: gex_kernel::PAddr, len: u32);
+    fn k_proc_get_meta(pid: i32, kind: u32, at: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_proc_set_oom(pid: i32, value: i32, has_cap: u32) -> i32;
+    fn k_selinux_gen() -> u32;
+    fn k_selinux_set(at: gex_kernel::PAddr, len: u32) -> u32;
+    fn k_selinux_get(at: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_proc_set_usage(pid: i32, cpu_ns: u64, rss: u64, vsize: u64, start_ns: u64);
     fn k_proc_add_task_cpu(tid: i32, ns: u64);
     fn k_proc_set_task_name(tid: i32, at: gex_kernel::PAddr, len: u32);
@@ -1199,6 +1205,11 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
         chain: |from, to| unsafe { k_wq_chain(from, to) },
         unchain: |from, to| unsafe { k_wq_unchain(from, to) },
     });
+    gex_kernel::selinux::set_remote(gex_kernel::selinux::Remote {
+        gen: r_selinux_gen,
+        set: r_selinux_set,
+        get: r_selinux_get,
+    });
     Some(Arc::new(gex_kernel::proc::ProcTable::shared(
         gex_kernel::proc::Remote {
             queue: r_queue,
@@ -1242,8 +1253,30 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
             rss_total: r_rss_total,
             set_crash: r_set_crash,
             count: r_count,
+            set_meta: r_set_meta,
+            get_meta: r_get_meta,
+            set_oom: r_set_oom,
         },
     )))
+}
+
+extern "C" fn r_set_meta(pid: i32, kind: u32, at: gex_kernel::PAddr, len: u32) {
+    unsafe { k_proc_set_meta(pid, kind, at, len) }
+}
+extern "C" fn r_get_meta(pid: i32, kind: u32, at: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_proc_get_meta(pid, kind, at, cap) }
+}
+extern "C" fn r_set_oom(pid: i32, value: i32, has_cap: u32) -> i32 {
+    unsafe { k_proc_set_oom(pid, value, has_cap) }
+}
+extern "C" fn r_selinux_gen() -> u32 {
+    unsafe { k_selinux_gen() }
+}
+extern "C" fn r_selinux_set(at: gex_kernel::PAddr, len: u32) -> u32 {
+    unsafe { k_selinux_set(at, len) }
+}
+extern "C" fn r_selinux_get(at: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_selinux_get(at, cap) }
 }
 
 extern "C" fn r_queue(pid: i32) -> u32 {
@@ -2526,8 +2559,26 @@ fn mount_devices(kernel: &mut Kernel) -> Option<crate::wl::WaylandDevice> {
 /// Matters more than it looks: a program that cannot open `/proc/self/maps`
 /// gets a null `FILE*`, and the next `fgets` calls through it -- surfacing as a
 /// dispatch miss at pc=0 with nothing to blame the filesystem.
+struct BrowserSelfMem;
+
+impl gex_kernel::proc::PeerMem for BrowserSelfMem {
+    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+        let gm = guest();
+        let Ok(bytes) = gm.read(addr, out.len()) else {
+            return false;
+        };
+        out.copy_from_slice(&bytes);
+        true
+    }
+    fn write(&self, addr: u64, data: &[u8]) -> bool {
+        let mut gm = guest();
+        gm.write(addr, data).is_ok()
+    }
+}
+
 fn mount_procfs(kernel: &mut Kernel) -> Arc<gex_kernel::KernelProcSource> {
     let proc_state: Arc<gex_kernel::KernelProcSource> = Arc::new(gex_kernel::KernelProcSource::new());
+    proc_state.0.set_mem(Arc::new(BrowserSelfMem));
     kernel.vfs.mount_own(
         "/proc",
         Arc::new(gex_kernel::vfs::ProcFs::new(proc_state.clone())),
@@ -6760,6 +6811,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     // `FILE*` and faults at pc=0, blaming nothing.
     root.add_dir("/proc");
     let proc_state: Arc<gex_kernel::KernelProcSource> = Arc::new(gex_kernel::KernelProcSource::new());
+    proc_state.0.set_mem(Arc::new(BrowserSelfMem));
     kernel.vfs.mount_own(
         "/proc",
         Arc::new(gex_kernel::vfs::ProcFs::new(proc_state.clone())),
@@ -6782,6 +6834,40 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     // Replace the descriptors `Kernel::new` opened on `std::io` with ones the
     // host can actually see.
     install_console(&mut kernel);
+
+    // argv arrives as a NUL-separated blob in the shim's own region.
+    let args: Vec<String> = if argv_len == 0 {
+        vec!["prog".to_string()]
+    } else {
+        let blob = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::with_exposed_provenance::<u8>(std::hint::black_box(argv as usize)),
+                argv_len as usize,
+            )
+        };
+        blob.split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect()
+    };
+    // `/proc/self/{cmdline,exe,maps}` read these. A relative argv[0] is resolved
+    // against the root, which is where a bundled program lives -- unless the
+    // embedder named the program's path (`gex_set_exe`), as an ejected
+    // project does: its argv[0] is what was recorded, and glibc's `$ORIGIN`
+    // is the directory of `/proc/self/exe`, not of argv[0].
+    let named = std::mem::take(&mut *EXE_PATH.0.borrow_mut());
+    kernel.exe_path = if !named.is_empty() {
+        named
+    } else if args[0].starts_with('/') {
+        args[0].clone()
+    } else if args[0].contains('/') {
+        // `./prog` names a path from the working directory, as execve's
+        // argument would (`--argv0 ./prog --cwd /t` re-execs
+        // `/proc/self/exe`, which was `/prog`).
+        kernel.vfs.absolute(&args[0])
+    } else {
+        format!("/{}", args[0])
+    };
 
     let mut data = guest();
     for (seg, from) in program.placements() {
@@ -6809,30 +6895,16 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
             let w = IMAGE_PROGRAM.0.borrow();
             (!w.is_empty()).then(|| w.clone())
         });
+        let map_name = from.unwrap_or(&kernel.exe_path);
         kernel.mem.lock().insert_loaded(
             seg.vaddr,
             seg.vaddr + seg.mem_size,
             p,
-            "[image]",
+            map_name,
             whose.map(|f| (f, seg.vaddr)),
         );
     }
 
-    // argv arrives as a NUL-separated blob in the shim's own region.
-    let args: Vec<String> = if argv_len == 0 {
-        vec!["prog".to_string()]
-    } else {
-        let blob = unsafe {
-            std::slice::from_raw_parts(
-                std::ptr::with_exposed_provenance::<u8>(std::hint::black_box(argv as usize)),
-                argv_len as usize,
-            )
-        };
-        blob.split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect()
-    };
     // The environment pid 1 starts with, inherited by the whole run. Debian's
     // own default for root, with `sbin` (dpkg looks there for `ldconfig`); a
     // page overrides with `gex_add_env`.
@@ -6846,24 +6918,6 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
         } else {
             given
         }
-    };
-    // `/proc/self/{cmdline,exe}` read these. A relative argv[0] is resolved
-    // against the root, which is where a bundled program lives -- unless the
-    // embedder named the program's path (`gex_set_exe`), as an ejected
-    // project does: its argv[0] is what was recorded, and glibc's `$ORIGIN`
-    // is the directory of `/proc/self/exe`, not of argv[0].
-    let named = std::mem::take(&mut *EXE_PATH.0.borrow_mut());
-    kernel.exe_path = if !named.is_empty() {
-        named
-    } else if args[0].starts_with('/') {
-        args[0].clone()
-    } else if args[0].contains('/') {
-        // `./prog` names a path from the working directory, as execve's
-        // argument would (`--argv0 ./prog --cwd /t` re-execs
-        // `/proc/self/exe`, which was `/prog`).
-        kernel.vfs.absolute(&args[0])
-    } else {
-        format!("/{}", args[0])
     };
     // The program's own code, when it has a unit (a Linux eject's
     // programs), announced as the interpreter is above.
@@ -9657,8 +9711,8 @@ fn syscall_entry(ctx: i32, pc: i64) {
                 set_resume_ctx_none();
                 3
             }
-            SyscallOutcome::Blocking(op) => {
-                let waiting = match &op {
+            SyscallOutcome::Blocking(mut op) => {
+                let waiting = match &mut op {
                     gex_kernel::BlockOp::FutexWait {
                         table,
                         uaddr,
@@ -9677,13 +9731,11 @@ fn syscall_entry(ctx: i32, pc: i64) {
                         // in the sample already and the thread slept for
                         // good.
                         wake_gen: *shared_gen,
-                        // The place the kernel snapshotted BEFORE it checked the
-                        // word -- using it (not a fresh `park` here, after the
-                        // check) is what stops a wake between the check and the
-                        // park from being lost. Falls back to a fresh park only
-                        // if the kernel gave none, which it always does for a
-                        // real FUTEX_WAIT.
-                        parked: parked.clone().unwrap_or_else(|| table.park(*uaddr)),
+                        // Take (not clone) the kernel's `Parked` so each waiter
+                        // holds exactly one `Arc<Queue>` reference; cloning it
+                        // into `Waiting::Futex` while `BlockOp` also kept it
+                        // doubled `FutexTable::wake`'s waiter count.
+                        parked: parked.take().unwrap_or_else(|| table.park(*uaddr)),
                         deadline: deadline.map(|d| turn_now() + d.as_nanos() as u64),
                     },
                     gex_kernel::BlockOp::Sleep(d) => Waiting::Sleep(turn_now() + d.as_nanos() as u64),
@@ -10629,6 +10681,21 @@ fn do_fork(h: &mut Host, pid: i32, pc: u64, child_stack: u64, tls: Option<u64>, 
     // `child_stack` if `clone` named one. The `FORK` slots below are what the
     // host reads (via `gex_fork_pending`) to build the Worker, which then calls
     // `gex_adopt_child` to become the process.
+    // Publish any renamed cmdline and latest maps into the global proc table
+    // before the child starts, so `/proc/<ppid>/{cmdline,maps}` read live state.
+    if h.kernel.procs.is_remote() {
+        let vm = gex_kernel::proc::PeerVm {
+            mm: h.kernel.mem.shared(),
+            mem: Arc::new(BrowserSelfMem),
+            fs: None,
+            rlimits: None,
+            creds: None,
+        };
+        if let Some(cmd) = gex_kernel::proc::cmdline_from(&vm) {
+            h.kernel.procs.set_cmdline_live(h.kernel.pid, &cmd);
+        }
+        h.kernel.procs.set_maps(h.kernel.pid, &h.kernel.mem.lock().proc_maps());
+    }
     stage_fork_fds(h, pid, true);
     // The working directory is per-process state the child must inherit: its
     // fresh kernel starts at `/`, so hand it the parent's cwd to apply in
@@ -10710,7 +10777,8 @@ pub extern "C" fn gex_set_child_state(ptr: u32, len: u32) {
 /// process's own, so a `setuid` before an exec holds after it.
 fn state_bytes(k: &Kernel, pending: bool) -> Vec<u8> {
     let sig = k.signals.to_bytes(pending);
-    let limits = k.rlimits.get();
+    let mut limits = k.rlimits.get();
+    limits[gex_kernel::syscalls::RLIMIT_NOFILE][0] = k.fds.limit() as u64;
     let mut v = Vec::with_capacity(16 + sig.len() + limits.len() * 16);
     v.extend_from_slice(&(sig.len() as u32).to_le_bytes());
     v.extend_from_slice(&sig);
@@ -10746,6 +10814,7 @@ fn apply_state(k: &mut Kernel, b: &[u8]) {
         lim[1] = u64::from_le_bytes(rest[at + 8..at + 16].try_into().unwrap());
     }
     k.rlimits.set(limits);
+    k.fds.set_limit(limits[gex_kernel::syscalls::RLIMIT_NOFILE][0].min(usize::MAX as u64) as usize);
     let saved = ids + gex_kernel::syscalls::Creds::SAVED;
     k.creds.restore(&rest[ids..saved]);
     let root = String::from_utf8_lossy(&rest[saved..]);
@@ -10800,7 +10869,8 @@ pub(crate) fn stage_fork_fds(h: &Host, child: i32, maps: bool) {
             h.kernel.map_io().flush_all_shared(&guest());
         }
     }
-    for (fd, file, cloexec) in h.kernel.fds.entries() {
+    let fds = h.kernel.thread_fs.files_of(h.kernel.ctx_addr).unwrap_or_else(|| Arc::clone(&h.kernel.fds));
+    for (fd, file, cloexec) in fds.entries() {
         let Some(name) = carry_name(&file, child) else {
             continue;
         };
@@ -10905,6 +10975,9 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
         if let Some(name) = sock.carry().or_else(|| sock.move_out()) {
             return Some(name);
         }
+    }
+    if let Some(rest) = file.path.strip_prefix("/proc/self/") {
+        return Some(format!("/proc/{}/{rest}", my_pid()));
     }
     file.path.starts_with('/').then(|| file.path.clone())
 }
@@ -12879,6 +12952,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     h.kernel.close_on_exec();
     // Handlers are addresses in the image being replaced; see Signals::exec.
     let leader = h.kernel.pid;
+    h.kernel.exec_selinux(path);
     h.kernel.exec_signals(leader);
     h.kernel.creds.exec();
     // The old image goes, and not only from the memory map. `execve` reuses
@@ -15394,6 +15468,11 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
         gex_kernel::phase::mark(10);
         o
     };
+    if matches!(n, nr::MMAP | nr::MUNMAP | nr::MPROTECT | nr::MREMAP) {
+        if let Some(home) = sigs::home() {
+            home.publish_maps();
+        }
+    }
     if n == nr::FUTEX || n == nr::EXIT {
         // Every futex this call woke (an `exit` wakes its thread's joiner),
         // relayed to the shared per-address counter, so a waiter parked in
@@ -15473,8 +15552,8 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
 /// the wait goes into the thread's own run state, and the scheduler's first
 /// turn is made here (`FIRST_PICK`), as the locked `Blocking` arm makes it
 /// under its take. `gex_syscall`'s stop value.
-fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> i32 {
-    let waiting = match &op {
+fn park_free(mut op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> i32 {
+    let waiting = match &mut op {
         gex_kernel::BlockOp::ReadStream { handle, .. } => {
             if tracing() {
                 trace_line(&format!("[gex:{}] park read {}\n", my_pid(), handle.debug_state()));
@@ -15491,7 +15570,7 @@ fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> 
         gex_kernel::BlockOp::FutexWait { table, uaddr, deadline, parked, val, shared_gen } => Waiting::Futex {
             val: *val,
             wake_gen: *shared_gen,
-            parked: parked.clone().unwrap_or_else(|| table.park(*uaddr)),
+            parked: parked.take().unwrap_or_else(|| table.park(*uaddr)),
             deadline: deadline.map(|d| turn_now() + d.as_nanos() as u64),
         },
         // A priority-inheritance lock found held: tried again when the

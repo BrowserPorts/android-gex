@@ -34,7 +34,71 @@ pub mod policy;
 pub mod procattr;
 pub mod server;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Cross-Worker SELinux security server bridge (backed by `hosts/kernel`).
+#[derive(Clone, Copy)]
+pub struct Remote {
+    pub gen: extern "C" fn() -> u32,
+    pub set: extern "C" fn(crate::PAddr, u32) -> u32,
+    pub get: extern "C" fn(crate::PAddr, u32) -> i32,
+}
+
+static REMOTE: OnceLock<Remote> = OnceLock::new();
+static REMOTE_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// Install the remote SELinux security server bridge (called once by wasm hosts).
+pub fn set_remote(r: Remote) {
+    let _ = REMOTE.set(r);
+}
+
+/// Raw handle to the local security server without pulling from remote.
+pub fn raw_kernel_server() -> Arc<Mutex<server::Server>> {
+    static SERVER: OnceLock<Arc<Mutex<server::Server>>> = OnceLock::new();
+    Arc::clone(SERVER.get_or_init(Default::default))
+}
+
+/// Pull the latest SELinux security server state from the global kernel when
+/// another Worker has updated it.
+pub fn sync_from_remote() {
+    let Some(r) = REMOTE.get() else { return };
+    let rgen = (r.gen)();
+    if rgen == 0 || rgen == REMOTE_GEN.load(Ordering::Acquire) {
+        return;
+    }
+    let mut cap = 65536usize;
+    let bytes = loop {
+        let mut buf = vec![0u8; cap];
+        let n = (r.get)(buf.as_mut_ptr() as crate::PAddr, cap as u32);
+        if n <= 0 {
+            return;
+        }
+        let n = n as usize;
+        if n <= cap {
+            buf.truncate(n);
+            break buf;
+        }
+        cap = n;
+    };
+    let srv = raw_kernel_server();
+    let mut guard = srv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reader = crate::snap::R::new(&bytes);
+    if guard.unsnap(&mut reader).is_ok() {
+        REMOTE_GEN.store(rgen, Ordering::Release);
+    }
+}
+
+/// Push the local security server snapshot to the global kernel so other
+/// Workers observe policy loads, boolean changes, enforce flips, and new SIDs.
+pub fn push_to_remote(s: &server::Server) {
+    let Some(r) = REMOTE.get() else { return };
+    let mut w = crate::snap::W::new();
+    s.snap(&mut w);
+    let bytes = w.into_bytes();
+    let new_gen = (r.set)(bytes.as_ptr() as crate::PAddr, bytes.len() as u32);
+    REMOTE_GEN.store(new_gen, Ordering::Release);
+}
 
 /// `security_secid_to_secctx`: a SID's context as the loaded policy
 /// writes it, with the NUL that ends it; before a policy, a kernel SID's
@@ -72,6 +136,6 @@ pub fn shows_seclabel(fstype: &str) -> bool {
 /// The kernel's security server: the one every mount of selinuxfs is
 /// over, as Linux has one for the machine.
 pub fn kernel_server() -> Arc<Mutex<server::Server>> {
-    static SERVER: OnceLock<Arc<Mutex<server::Server>>> = OnceLock::new();
-    Arc::clone(SERVER.get_or_init(Default::default))
+    sync_from_remote();
+    raw_kernel_server()
 }
