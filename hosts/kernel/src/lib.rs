@@ -2770,6 +2770,113 @@ pub extern "C" fn k_gas_open() -> u32 {
     id
 }
 
+#[derive(Clone)]
+struct SharedLoop {
+    path: String,
+    offset: u64,
+    sizelimit: u64,
+    size: u64,
+    flags: u32,
+    block_size: u32,
+    clear_pending: bool,
+}
+
+#[derive(Default)]
+struct LoopRegistry {
+    gen: u64,
+    entries: std::collections::BTreeMap<u32, SharedLoop>,
+}
+
+fn loop_registry() -> &'static Mutex<LoopRegistry> {
+    static R: std::sync::OnceLock<Mutex<LoopRegistry>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+pub(crate) fn loop_reap_unmounted() {
+    mounts::with_loop_mount_check(|has_mount| {
+        let mut r = loop_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let to_drop: Vec<u32> = r
+            .entries
+            .iter()
+            .filter(|(&m, e)| e.clear_pending && !has_mount(m))
+            .map(|(&m, _)| m)
+            .collect();
+        for m in to_drop {
+            r.entries.remove(&m);
+            r.gen = r.gen.wrapping_add(1);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn k_loop_gen() -> u64 {
+    loop_registry().lock().unwrap_or_else(|e| e.into_inner()).gen
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_loop_set(
+    minor: u32,
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    offset: u64,
+    sizelimit: u64,
+    size: u64,
+    flags: u32,
+    block_size: u32,
+    create: u32,
+) -> i32 {
+    let path = path_of_raw(path, path_len);
+    let mut r = loop_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if create != 0 && r.entries.contains_key(&minor) {
+        return -gex_kernel::errno::Errno::EBUSY.0;
+    }
+    r.entries.insert(
+        minor,
+        SharedLoop { path, offset, sizelimit, size, flags, block_size, clear_pending: false },
+    );
+    r.gen = r.gen.wrapping_add(1);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn k_loop_clear(minor: u32) {
+    mounts::with_loop_mount_check(|has_mount| {
+        let mut r = loop_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if has_mount(minor) {
+            if let Some(e) = r.entries.get_mut(&minor) {
+                e.clear_pending = true;
+            }
+        } else if r.entries.remove(&minor).is_some() {
+            r.gen = r.gen.wrapping_add(1);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn k_loop_list(out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let r = loop_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut buf = Vec::new();
+    for (&minor, e) in &r.entries {
+        let pb = e.path.as_bytes();
+        buf.extend_from_slice(&minor.to_le_bytes());
+        buf.extend_from_slice(&e.offset.to_le_bytes());
+        buf.extend_from_slice(&e.sizelimit.to_le_bytes());
+        buf.extend_from_slice(&e.size.to_le_bytes());
+        buf.extend_from_slice(&e.flags.to_le_bytes());
+        buf.extend_from_slice(&e.block_size.to_le_bytes());
+        buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(pb);
+    }
+    if buf.len() > cap as usize {
+        return -gex_kernel::errno::Errno::ERANGE.0;
+    }
+    if !buf.is_empty() {
+        unsafe { gex_kmem::push_checked(out, buf.as_ptr(), buf.len() as u32) };
+    }
+    buf.len() as i32
+}
+
 #[no_mangle]
 pub extern "C" fn k_gas_dup(id: u32) -> i32 {
     let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());

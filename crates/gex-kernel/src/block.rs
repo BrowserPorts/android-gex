@@ -279,6 +279,7 @@ pub fn unsnap_block(r: &mut crate::snap::R<'_>) -> Result<Arc<dyn FileHandle>, c
 }
 
 pub fn open(dev: u64, node: NodeMeta) -> Result<Arc<dyn FileHandle>, Errno> {
+    crate::loopdev::sync_remote();
     let entry = match entry(dev) {
         Some(e) => e,
         None => {

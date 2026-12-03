@@ -84,6 +84,7 @@ pub(crate) fn on_exit(pid: i32) {
     mnt_state().lock().unwrap_or_else(|e| e.into_inner()).by_pid.remove(&pid);
     quiescent_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
     bpf_on_exit(pid);
+    crate::loop_reap_unmounted();
 }
 
 // -- cgroup exports ----------------------------------------------------------
@@ -339,11 +340,27 @@ pub extern "C" fn k_mnt_mount_ext4(
     0
 }
 
+/// Run `f` while holding `mnt_state()`, passing a predicate that reports
+/// whether any mount namespace currently mounts loop device `7:minor`.
+/// Lock ordering: always acquire `mnt_state()` before `loop_registry()`.
+pub(crate) fn with_loop_mount_check<R>(f: impl FnOnce(&dyn Fn(u32) -> bool) -> R) -> R {
+    let s = mnt_state().lock().unwrap_or_else(|e| e.into_inner());
+    let has = |minor: u32| -> bool {
+        let want = gex_kernel::vfs::devices::makedev(7, minor);
+        let check = |ns: &Arc<MountNs>| ns.entries().iter().any(|(_, fs)| fs.dev() == want);
+        check(&s.root_ns) || s.by_pid.values().any(check)
+    };
+    f(&has)
+}
+
 #[no_mangle]
 pub extern "C" fn k_mnt_unmount(pid: i32, target: gex_kmem::PAddr, target_len: u32, detach: i32) -> i32 {
     let target = crate::path_of_raw(target, target_len);
     match ns_of(pid).unmount_at(&target, detach != 0) {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::loop_reap_unmounted();
+            0
+        }
         Err(e) => -e.0,
     }
 }

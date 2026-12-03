@@ -528,6 +528,20 @@ extern "C" {
     fn k_sysctl_get(id: u32) -> i64;
     fn k_sysctl_set(id: u32, value: i64) -> i32;
     fn k_gas_open() -> u32;
+    fn k_loop_gen() -> u64;
+    fn k_loop_set(
+        minor: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        offset: u64,
+        sizelimit: u64,
+        size: u64,
+        flags: u32,
+        block_size: u32,
+        create: u32,
+    ) -> i32;
+    fn k_loop_clear(minor: u32);
+    fn k_loop_list(out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_gas_dup(id: u32) -> i32;
     fn k_gas_close(id: u32, out_offs: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_gas_add_own(id: u32, off: u64, size: u64);
@@ -1519,6 +1533,12 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
         may_map: r_gas_may_map,
         ping: r_gas_ping,
     });
+    gex_kernel::loopdev::set_remote(gex_kernel::loopdev::LoopRemote {
+        gen: r_loop_gen,
+        set: r_loop_set,
+        clear: r_loop_clear,
+        list: r_loop_list,
+    });
     Some(Arc::new(gex_kernel::proc::ProcTable::shared(
         gex_kernel::proc::Remote {
             queue: r_queue,
@@ -1606,6 +1626,83 @@ extern "C" fn r_sysctl_set(id: u32, value: i64) -> i32 {
 }
 extern "C" fn r_gas_open() -> u32 {
     unsafe { k_gas_open() }
+}
+
+fn r_loop_gen() -> u64 {
+    unsafe { k_loop_gen() }
+}
+
+fn r_loop_set(info: &gex_kernel::loopdev::RemoteLoopInfo, create: bool) -> Result<(), gex_kernel::errno::Errno> {
+    let pb = info.path.as_bytes();
+    let rc = unsafe {
+        k_loop_set(
+            info.minor,
+            pb.as_ptr() as gex_kernel::PAddr,
+            pb.len() as u32,
+            info.offset,
+            info.sizelimit,
+            info.size,
+            info.flags,
+            info.block_size,
+            create as u32,
+        )
+    };
+    if rc < 0 {
+        Err(gex_kernel::errno::Errno(-rc))
+    } else {
+        Ok(())
+    }
+}
+
+fn r_loop_clear(minor: u32) {
+    unsafe { k_loop_clear(minor) }
+}
+
+fn r_loop_list() -> Option<Vec<gex_kernel::loopdev::RemoteLoopInfo>> {
+    let mut cap = 8192usize;
+    let buf = loop {
+        let mut b = vec![0u8; cap];
+        let n = unsafe { k_loop_list(b.as_mut_ptr() as gex_kernel::PAddr, b.len() as u32) };
+        if n == -gex_kernel::errno::Errno::ERANGE.0 && cap < 1 << 20 {
+            cap *= 2;
+            continue;
+        }
+        if n < 0 {
+            return None;
+        }
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        b.truncate(n as usize);
+        break b;
+    };
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + 40 <= buf.len() {
+        let minor = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
+        let offset = u64::from_le_bytes(buf[p + 4..p + 12].try_into().unwrap());
+        let sizelimit = u64::from_le_bytes(buf[p + 12..p + 20].try_into().unwrap());
+        let size = u64::from_le_bytes(buf[p + 20..p + 28].try_into().unwrap());
+        let flags = u32::from_le_bytes(buf[p + 28..p + 32].try_into().unwrap());
+        let block_size = u32::from_le_bytes(buf[p + 32..p + 36].try_into().unwrap());
+        let plen = u32::from_le_bytes(buf[p + 36..p + 40].try_into().unwrap()) as usize;
+        p += 40;
+        if p + plen > buf.len() {
+            break;
+        }
+        let path = String::from_utf8_lossy(&buf[p..p + plen]).into_owned();
+        p += plen;
+        out.push(gex_kernel::loopdev::RemoteLoopInfo {
+            minor,
+            path,
+            offset,
+            sizelimit,
+            size,
+            flags,
+            block_size,
+        });
+    }
+    Some(out)
 }
 extern "C" fn r_gas_dup(id: u32) -> i32 {
     unsafe { k_gas_dup(id) }

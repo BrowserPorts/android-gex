@@ -724,6 +724,7 @@ impl FileSystem for SysFs {
     }
 
     fn open(&self, path: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        crate::loopdev::sync_remote();
         let path = &resolve(path, true)?;
         if let Some(rest) = cpu(path) {
             return super::SysCpuFs.open(rest, flags, mode);
@@ -781,6 +782,7 @@ impl FileSystem for SysFs {
     }
 
     fn metadata_nofollow(&self, path: &str) -> Result<Metadata, Errno> {
+        crate::loopdev::sync_remote();
         let path = &resolve(path, false)?;
         if let Some(rest) = cpu(path) {
             let mut md = super::SysCpuFs.metadata(rest)?;
@@ -799,6 +801,7 @@ impl FileSystem for SysFs {
     }
 
     fn read_link(&self, path: &str) -> Result<String, Errno> {
+        crate::loopdev::sync_remote();
         let path = &resolve(path, false)?;
         if let Some(rest) = cpu(path) {
             return super::SysCpuFs.read_link(rest);

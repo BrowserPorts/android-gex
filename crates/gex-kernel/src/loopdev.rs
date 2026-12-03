@@ -90,9 +90,93 @@ struct Backing {
     name: [u8; 64],
 }
 
+/// Cross-Worker shared loop device metadata (populated by the global kernel
+/// so `apexd` and other Workers can inspect `/sys/block/loopN/loop/*` and
+/// `LOOP_GET_STATUS64` for loop devices attached by an earlier Worker such as
+/// `apexd-bootstrap`).
+#[derive(Debug, Clone)]
+pub struct RemoteLoopInfo {
+    pub minor: u32,
+    pub path: String,
+    pub offset: u64,
+    pub sizelimit: u64,
+    pub size: u64,
+    pub flags: u32,
+    pub block_size: u32,
+}
+
+/// Host hooks for sharing loop device metadata across Workers.
+pub struct LoopRemote {
+    pub gen: fn() -> u64,
+    pub set: fn(&RemoteLoopInfo, bool) -> Result<(), Errno>,
+    pub clear: fn(u32),
+    pub list: fn() -> Option<Vec<RemoteLoopInfo>>,
+}
+
+static REMOTE: std::sync::OnceLock<LoopRemote> = std::sync::OnceLock::new();
+static LAST_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+pub fn set_remote(r: LoopRemote) {
+    let _ = REMOTE.set(r);
+}
+
+fn publish_remote(info: &RemoteLoopInfo, create: bool) -> Result<(), Errno> {
+    if let Some(r) = REMOTE.get() {
+        (r.set)(info, create)?;
+        LAST_SYNC_GEN.store(u64::MAX, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
+}
+
+fn clear_remote(number: u32) {
+    if let Some(r) = REMOTE.get() {
+        (r.clear)(number);
+        LAST_SYNC_GEN.store(u64::MAX, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Synchronize this Worker's loop device table with the global kernel's shared
+/// loop metadata. Fast-pathed via a generation counter when nothing changed.
+pub fn sync_remote() {
+    let Some(r) = REMOTE.get() else { return };
+    let g = (r.gen)();
+    if LAST_SYNC_GEN.load(std::sync::atomic::Ordering::Acquire) == g {
+        return;
+    }
+    block::boot();
+    let Some(list) = (r.list)() else { return };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut loops = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+    for info in list {
+        let minor = info.minor;
+        seen.insert(minor);
+        if !loops.contains_key(&minor) {
+            add(&mut loops, minor, false);
+        }
+        if let Some(lo) = loops.get(&minor) {
+            let mut st = lo.state();
+            if st.backing.is_none() {
+                st.remote = Some(info);
+            }
+        }
+    }
+    for (&minor, lo) in loops.iter() {
+        if !seen.contains(&minor) {
+            let mut st = lo.state();
+            if st.backing.is_none() && st.remote.is_some() {
+                st.remote = None;
+                st.rundown = false;
+            }
+        }
+    }
+    drop(loops);
+    LAST_SYNC_GEN.store(g, std::sync::atomic::Ordering::Release);
+}
+
 #[derive(Debug, Default)]
 struct State {
     backing: Option<Backing>,
+    remote: Option<RemoteLoopInfo>,
     flags: u32,
     block_size: u32,
     /// The device's size in bytes, as last set from the file's.
@@ -108,7 +192,20 @@ impl State {
     /// `Lo_bound`: a file is behind it, and it has not been asked to let
     /// go of it.
     fn bound(&self) -> bool {
-        self.backing.is_some() && !self.rundown
+        (self.backing.is_some() || self.remote.is_some()) && !self.rundown
+    }
+
+    fn remote_info(&self, minor: u32) -> Option<RemoteLoopInfo> {
+        let b = self.backing.as_ref()?;
+        Some(RemoteLoopInfo {
+            minor,
+            path: b.path.clone(),
+            offset: b.offset,
+            sizelimit: b.sizelimit,
+            size: self.size,
+            flags: self.flags,
+            block_size: self.block_size,
+        })
     }
 }
 
@@ -179,7 +276,7 @@ pub fn unsnap(r: &mut crate::snap::R<'_>, open: &mut dyn FnMut(&str) -> Result<A
             Arc::clone(&loops[&number])
         };
         let mut st = lo.state.lock().unwrap_or_else(|e| e.into_inner());
-        *st = State { backing, flags, block_size, size, openers: 0, rundown };
+        *st = State { backing, remote: None, flags, block_size, size, openers: 0, rundown };
     }
     Ok(())
 }
@@ -250,16 +347,11 @@ impl Loop {
     /// device, as `info` says (all zeros for `LOOP_SET_FD`) and with
     /// `block_size`, 0 for the usual 512.
     fn configure(&self, cx: &Caller<'_>, fd: u32, block_size: u32, info: &[u8]) -> SysResult {
+        sync_remote();
         let file = cx.fds.get(fd as i32).map_err(|_| Errno::EBADF)?;
         if !file.readable {
             return Err(Errno::EINVAL);
         }
-        let mut st = self.state();
-        if st.backing.is_some() {
-            return Err(Errno::EBUSY);
-        }
-        // A regular file, or a block device (another loop device's is
-        // not this one: `EBADF`).
         let md = file.handle.metadata()?;
         if let Some(other) = Arc::clone(&file.handle).as_block() {
             if md.rdev == dev(self.number) {
@@ -280,20 +372,45 @@ impl Loop {
         if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
             return Err(Errno::EINVAL);
         }
-        // Read-only when asked, or when the file cannot be written.
-        st.flags = flags | if file.writable { 0 } else { READ_ONLY };
+        let final_flags = flags | if file.writable { 0 } else { READ_ONLY };
+        let size = Loop::calculate(&file.handle, offset, sizelimit);
+        let pub_info = RemoteLoopInfo {
+            minor: self.number,
+            path: file.path.clone(),
+            offset,
+            sizelimit,
+            size,
+            flags: final_flags,
+            block_size,
+        };
+        {
+            let st = self.state();
+            if st.backing.is_some() || st.remote.is_some() {
+                return Err(Errno::EBUSY);
+            }
+        }
+        publish_remote(&pub_info, true)?;
+        let mut st = self.state();
+        if st.backing.is_some() || st.remote.is_some() {
+            drop(st);
+            return Err(Errno::EBUSY);
+        }
+        st.flags = final_flags;
         st.block_size = block_size;
-        st.size = Loop::calculate(&file.handle, offset, sizelimit);
+        st.size = size;
         st.backing = Some(Backing { file: Arc::clone(&file.handle), path: file.path.clone(), ino: md.ino, offset, sizelimit, name });
+        st.remote = None;
         drop(st);
         block::media_changed(dev(self.number));
         block::changed(dev(self.number));
         Ok(0)
     }
 
-    /// `__loop_clr_fd`: the file taken away.
+    /// `__loop_clr_fd`: the file taken away. Caller must call `clear_remote`
+    /// after dropping `st`.
     fn clear(&self, st: &mut State) {
         st.backing = None;
+        st.remote = None;
         st.flags = 0;
         st.block_size = 512;
         st.size = 0;
@@ -303,7 +420,7 @@ impl Loop {
     /// `LOOP_SET_STATUS64`.
     fn set_status(&self, info: &[u8]) -> SysResult {
         let mut st = self.state();
-        if !st.bound() {
+        if !st.bound() || st.backing.is_none() {
             return Err(Errno::ENXIO);
         }
         let (offset, sizelimit, name) = Loop::info(info)?;
@@ -314,6 +431,11 @@ impl Loop {
         (b.offset, b.sizelimit, b.name) = (offset, sizelimit, name);
         let size = Loop::calculate(&b.file, offset, sizelimit);
         st.size = size;
+        let pub_info = st.remote_info(self.number);
+        drop(st);
+        if let Some(info) = pub_info {
+            let _ = publish_remote(&info, false);
+        }
         Ok(0)
     }
 
@@ -323,28 +445,46 @@ impl Loop {
         if !st.bound() {
             return Err(Errno::ENXIO);
         }
-        let b = st.backing.as_ref().ok_or(Errno::ENXIO)?;
         let mut info = [0u8; INFO_SIZE];
-        // lo_device is the device the file is on, which no file here
-        // says; lo_rdevice is the file's own number when it is a device.
-        info[8..16].copy_from_slice(&b.ino.to_le_bytes());
-        info[16..24].copy_from_slice(&b.file.metadata().map_or(0, |m| m.rdev).to_le_bytes());
-        info[24..32].copy_from_slice(&b.offset.to_le_bytes());
-        info[32..40].copy_from_slice(&b.sizelimit.to_le_bytes());
-        info[40..44].copy_from_slice(&self.number.to_le_bytes());
-        info[52..56].copy_from_slice(&st.flags.to_le_bytes());
-        info[56..120].copy_from_slice(&b.name);
+        if let Some(b) = st.backing.as_ref() {
+            // lo_device is the device the file is on, which no file here
+            // says; lo_rdevice is the file's own number when it is a device.
+            info[8..16].copy_from_slice(&b.ino.to_le_bytes());
+            info[16..24].copy_from_slice(&b.file.metadata().map_or(0, |m| m.rdev).to_le_bytes());
+            info[24..32].copy_from_slice(&b.offset.to_le_bytes());
+            info[32..40].copy_from_slice(&b.sizelimit.to_le_bytes());
+            info[40..44].copy_from_slice(&self.number.to_le_bytes());
+            info[52..56].copy_from_slice(&st.flags.to_le_bytes());
+            info[56..120].copy_from_slice(&b.name);
+        } else if let Some(rem) = st.remote.as_ref() {
+            info[24..32].copy_from_slice(&rem.offset.to_le_bytes());
+            info[32..40].copy_from_slice(&rem.sizelimit.to_le_bytes());
+            info[40..44].copy_from_slice(&self.number.to_le_bytes());
+            info[52..56].copy_from_slice(&rem.flags.to_le_bytes());
+            let pb = rem.path.as_bytes();
+            let n = pb.len().min(63);
+            info[56..56 + n].copy_from_slice(&pb[..n]);
+        } else {
+            return Err(Errno::ENXIO);
+        }
         Ok(info)
     }
 }
 
 impl Disk for Loop {
     fn size(&self) -> u64 {
-        self.state().size
+        let st = self.state();
+        if st.backing.is_some() {
+            st.size
+        } else {
+            st.remote.as_ref().map_or(0, |r| r.size)
+        }
     }
 
     fn read_only(&self) -> bool {
-        self.state().flags & READ_ONLY != 0
+        let st = self.state();
+        let flags = if st.backing.is_some() { st.flags } else { st.remote.as_ref().map_or(st.flags, |r| r.flags) };
+        flags & READ_ONLY != 0
     }
 
     fn set_read_only(&self, ro: bool) {
@@ -353,7 +493,12 @@ impl Disk for Loop {
     }
 
     fn block_size(&self) -> u32 {
-        self.state().block_size
+        let st = self.state();
+        if st.backing.is_some() {
+            st.block_size
+        } else {
+            st.remote.as_ref().map_or(st.block_size, |r| r.block_size)
+        }
     }
 
     fn remote_slice(&self) -> Option<(i32, u64, u64)> {
@@ -414,9 +559,10 @@ impl Disk for Loop {
     fn released(&self) {
         let mut st = self.state();
         st.openers = st.openers.saturating_sub(1);
-        if st.openers == 0 && st.backing.is_some() && (st.flags & AUTOCLEAR != 0 || st.rundown) {
+        if st.openers == 0 && (st.backing.is_some() || st.remote.is_some()) && (st.flags & AUTOCLEAR != 0 || st.rundown) {
             self.clear(&mut st);
             drop(st);
+            clear_remote(self.number);
             block::media_changed(dev(self.number));
             block::changed(dev(self.number));
         }
@@ -458,12 +604,17 @@ impl Disk for Loop {
             }
             LOOP_SET_BLOCK_SIZE => {
                 let mut st = self.state();
-                if !st.bound() {
+                if !st.bound() || st.backing.is_none() {
                     Err(Errno::ENXIO)
                 } else if !(512..=4096).contains(&arg) || !arg.is_power_of_two() {
                     Err(Errno::EINVAL)
                 } else {
                     st.block_size = arg as u32;
+                    let pub_info = st.remote_info(self.number);
+                    drop(st);
+                    if let Some(info) = pub_info {
+                        let _ = publish_remote(&info, false);
+                    }
                     Ok(0)
                 }
             }
@@ -474,6 +625,11 @@ impl Disk for Loop {
                     None => Err(Errno::ENXIO),
                     Some(size) => {
                         st.size = size;
+                        let pub_info = st.remote_info(self.number);
+                        drop(st);
+                        if let Some(info) = pub_info {
+                            let _ = publish_remote(&info, false);
+                        }
                         Ok(0)
                     }
                 }
@@ -481,10 +637,15 @@ impl Disk for Loop {
             // Nothing is cached with or without it.
             LOOP_SET_DIRECT_IO => {
                 let mut st = self.state();
-                if !st.bound() {
+                if !st.bound() || st.backing.is_none() {
                     Err(Errno::ENXIO)
                 } else {
                     st.flags = if arg != 0 { st.flags | DIRECT_IO } else { st.flags & !DIRECT_IO };
+                    let pub_info = st.remote_info(self.number);
+                    drop(st);
+                    if let Some(info) = pub_info {
+                        let _ = publish_remote(&info, false);
+                    }
                     Ok(0)
                 }
             }
@@ -497,17 +658,25 @@ impl Disk for Loop {
     }
 
     fn sysfs_dir(&self) -> Option<(&'static str, Vec<&'static str>)> {
-        self.state().backing.as_ref().map(|_| ("loop", vec!["autoclear", "backing_file", "dio", "offset", "partscan", "sizelimit"]))
+        let st = self.state();
+        (st.backing.is_some() || st.remote.is_some())
+            .then(|| ("loop", vec!["autoclear", "backing_file", "dio", "offset", "partscan", "sizelimit"]))
     }
 
     fn sysfs_read(&self, name: &str) -> Option<String> {
         let st = self.state();
-        let b = st.backing.as_ref()?;
-        let flag = |f: u32| format!("{}\n", (st.flags & f != 0) as u32);
+        let (path, offset, sizelimit, flags) = if let Some(b) = st.backing.as_ref() {
+            (&b.path, b.offset, b.sizelimit, st.flags)
+        } else if let Some(r) = st.remote.as_ref() {
+            (&r.path, r.offset, r.sizelimit, r.flags)
+        } else {
+            return None;
+        };
+        let flag = |f: u32| format!("{}\n", (flags & f != 0) as u32);
         Some(match name {
-            "backing_file" => format!("{}\n", b.path),
-            "offset" => format!("{}\n", b.offset),
-            "sizelimit" => format!("{}\n", b.sizelimit),
+            "backing_file" => format!("{path}\n"),
+            "offset" => format!("{offset}\n"),
+            "sizelimit" => format!("{sizelimit}\n"),
             "autoclear" => flag(AUTOCLEAR),
             "partscan" => flag(PARTSCAN),
             "dio" => flag(DIRECT_IO),
@@ -551,13 +720,20 @@ impl FileHandle for Control {
 
     fn ioctl(&self, _m: &mut GuestMem<'_>, request: u64, arg: u64) -> Option<SysResult> {
         // The devices a kernel starts with are there before any is asked
-        // for.
+        // for, along with any loop devices bound in other Workers.
         block::boot();
+        sync_remote();
         let mut loops = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
         let number = arg as u32 as i32;
         Some(match request {
             LOOP_CTL_GET_FREE => {
-                let free = loops.values().find(|lo| lo.state().backing.is_none()).map(|lo| lo.number);
+                let free = loops
+                    .values()
+                    .find(|lo| {
+                        let st = lo.state();
+                        st.backing.is_none() && st.remote.is_none()
+                    })
+                    .map(|lo| lo.number);
                 Ok(match free {
                     Some(n) => n,
                     None => {
@@ -588,7 +764,7 @@ impl FileHandle for Control {
                         Some(lo) => {
                             let busy = {
                                 let st = lo.state();
-                                st.backing.is_some() || st.openers > 0
+                                st.backing.is_some() || st.remote.is_some() || st.openers > 0
                             };
                             if busy {
                                 Err(Errno::EBUSY)
