@@ -2187,6 +2187,22 @@ impl MemoryMap {
                 self.insert_mapped(addr, end, prot, name, origin);
                 return Ok(addr);
             }
+            // In AArch64 mem64, when a hint below 4 GiB is free in the guest's
+            // own map (`is_free`) but refused only because it touches runtime
+            // memory or the browser shim's heap, search the unused
+            // `[MMAP_TOP, min(4 GiB, limit))` band before falling through to
+            // the >= 4 GiB high arena. Otherwise callers that probe free low
+            // space with `msync` and reject >= 4 GiB results (such as ART's
+            // `MemMap::MapInternal` low-4GB reservation) loop scanning pages.
+            let low_hi = (1u64 << 32).min(self.limit());
+            if !gex_abi::X86 && gex_abi::mem64() && addr < low_hi && self.is_free(addr, end) {
+                if let Some(low) = self.first_fit(gex_abi::MMAP_TOP, low_hi, len) {
+                    if !hits_runtime(low, low + len) && self.claim(low, low + len).is_ok() {
+                        self.insert_mapped(low, low + len, prot, name, origin);
+                        return Ok(low);
+                    }
+                }
+            }
             self.say_hint_refused(addr, end, name);
         }
 
