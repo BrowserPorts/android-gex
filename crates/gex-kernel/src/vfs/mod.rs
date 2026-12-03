@@ -1733,6 +1733,18 @@ pub struct RemoteMounts {
         opts_len: u32,
         unless_there: i32,
     ) -> i32,
+    pub mount_ext4: extern "C" fn(
+        pid: i32,
+        target: crate::PAddr,
+        target_len: u32,
+        source: crate::PAddr,
+        source_len: u32,
+        flags: u64,
+        backing_handle: i32,
+        offset: u64,
+        size: u64,
+        rdev: u64,
+    ) -> i32,
     pub unmount: extern "C" fn(pid: i32, target: crate::PAddr, target_len: u32, detach: i32) -> i32,
     pub bind: extern "C" fn(
         pid: i32,
@@ -2167,6 +2179,9 @@ pub struct VfsView {
     own: std::sync::Mutex<BTreeMap<String, Arc<dyn FileSystem>>>,
     /// Cached `RemoteFs` instances by global-kernel filesystem id.
     remote_fs: std::sync::Mutex<std::collections::HashMap<u32, Arc<dyn FileSystem>>>,
+    /// Open local block-device handles kept alive while mounted remotely (so
+    /// `LO_FLAGS_AUTOCLEAR` stays held until `umount`).
+    remote_devs: std::sync::Mutex<BTreeMap<String, Arc<dyn FileHandle>>>,
 }
 
 impl VfsView {
@@ -2204,6 +2219,7 @@ impl VfsView {
             seen: std::sync::atomic::AtomicU64::new(init_seen),
             own: std::sync::Mutex::new(own),
             remote_fs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            remote_devs: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2498,6 +2514,43 @@ impl VfsView {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_remote_ext4(
+        &self,
+        at: &str,
+        source: &str,
+        flags: u64,
+        backing_handle: i32,
+        offset: u64,
+        size: u64,
+        rdev: u64,
+        hold: Arc<dyn FileHandle>,
+    ) -> Result<(), Errno> {
+        let Some(r) = REMOTE_MOUNTS.get() else {
+            return Err(Errno::ENOSYS);
+        };
+        let at = self.outer(at);
+        let rc = (r.mount_ext4)(
+            (r.pid)(),
+            at.as_ptr() as crate::PAddr,
+            at.len() as u32,
+            source.as_ptr() as crate::PAddr,
+            source.len() as u32,
+            flags,
+            backing_handle,
+            offset,
+            size,
+            rdev,
+        );
+        if rc < 0 {
+            return Err(Errno(-rc));
+        }
+        self.remote_devs.lock().unwrap_or_else(|e| e.into_inner()).insert(at, hold);
+        self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        self.sync();
+        Ok(())
+    }
+
     /// A program's unmount (`umount2`) of the mount at exactly `path`:
     /// `EINVAL` where there is none, `EBUSY` while programs' mounts are
     /// under it, unless `detach` (`MNT_DETACH`), which takes them too. What
@@ -2510,6 +2563,8 @@ impl VfsView {
         if let Some(r) = REMOTE_MOUNTS.get() {
             let rc = (r.unmount)((r.pid)(), at.as_ptr() as crate::PAddr, at.len() as u32, detach as i32);
             if rc == 0 {
+                let gone = self.remote_devs.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+                drop(gone);
                 self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
                 self.sync();
                 return Ok(());

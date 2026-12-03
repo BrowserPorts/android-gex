@@ -523,6 +523,8 @@ extern "C" {
     fn k_selinux_gen() -> u32;
     fn k_selinux_set(at: gex_kernel::PAddr, len: u32) -> u32;
     fn k_selinux_get(at: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_selinux_intern(at: gex_kernel::PAddr, len: u32, force: u32) -> u32;
+    fn k_selinux_lookup(sid: u32, force: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_proc_set_usage(pid: i32, cpu_ns: u64, rss: u64, vsize: u64, start_ns: u64);
     fn k_proc_add_task_cpu(tid: i32, ns: u64);
     fn k_proc_set_task_name(tid: i32, at: gex_kernel::PAddr, len: u32);
@@ -829,6 +831,19 @@ extern "C" {
         opts: gex_kernel::PAddr,
         opts_len: u32,
         unless_there: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn k_mnt_mount_ext4(
+        pid: i32,
+        target: gex_kernel::PAddr,
+        target_len: u32,
+        source: gex_kernel::PAddr,
+        source_len: u32,
+        flags: u64,
+        backing_handle: i32,
+        offset: u64,
+        size: u64,
+        rdev: u64,
     ) -> i32;
     fn k_mnt_unmount(pid: i32, target: gex_kernel::PAddr, target_len: u32, detach: i32) -> i32;
     fn k_mnt_bind(
@@ -1464,6 +1479,8 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
         gen: r_selinux_gen,
         set: r_selinux_set,
         get: r_selinux_get,
+        intern: r_selinux_intern,
+        lookup: r_selinux_lookup,
     });
     Some(Arc::new(gex_kernel::proc::ProcTable::shared(
         gex_kernel::proc::Remote {
@@ -1537,6 +1554,12 @@ extern "C" fn r_selinux_set(at: gex_kernel::PAddr, len: u32) -> u32 {
 }
 extern "C" fn r_selinux_get(at: gex_kernel::PAddr, cap: u32) -> i32 {
     unsafe { k_selinux_get(at, cap) }
+}
+extern "C" fn r_selinux_intern(at: gex_kernel::PAddr, len: u32, force: u32) -> u32 {
+    unsafe { k_selinux_intern(at, len, force) }
+}
+extern "C" fn r_selinux_lookup(sid: u32, force: u32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_selinux_lookup(sid, force, out, cap) }
 }
 
 extern "C" fn r_queue(pid: i32) -> u32 {
@@ -2617,6 +2640,21 @@ extern "C" fn rm_mount(
 ) -> i32 {
     unsafe { k_mnt_mount(pid, target, target_len, fstype, fstype_len, source, source_len, flags, opts, opts_len, unless_there) }
 }
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rm_mount_ext4(
+    pid: i32,
+    target: gex_kernel::PAddr,
+    target_len: u32,
+    source: gex_kernel::PAddr,
+    source_len: u32,
+    flags: u64,
+    backing_handle: i32,
+    offset: u64,
+    size: u64,
+    rdev: u64,
+) -> i32 {
+    unsafe { k_mnt_mount_ext4(pid, target, target_len, source, source_len, flags, backing_handle, offset, size, rdev) }
+}
 extern "C" fn rm_unmount(pid: i32, target: gex_kernel::PAddr, target_len: u32, detach: i32) -> i32 {
     unsafe { k_mnt_unmount(pid, target, target_len, detach) }
 }
@@ -3084,6 +3122,7 @@ fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
         ns_id: rm_ns_id,
         list: rm_list,
         mount: rm_mount,
+        mount_ext4: rm_mount_ext4,
         unmount: rm_unmount,
         bind: rm_bind,
         propagation: rm_propagation,
@@ -4179,6 +4218,14 @@ fn no_place_exec_fits(image: Option<(u64, u64, u32)>) -> bool {
 #[no_mangle]
 pub extern "C" fn gex_place_window() -> i32 {
     gex_kernel::mem::place_window() as i32
+}
+
+/// Set `/proc/bootconfig` text before guest startup (`--bootconfig`).
+#[no_mangle]
+pub extern "C" fn gex_set_bootconfig(ptr: u32, len: u32) {
+    if let Ok(text) = std::str::from_utf8(shim_slice(ptr, len)) {
+        gex_kernel::vfs::procfs::set_bootconfig(text.to_string());
+    }
 }
 
 /// Turn on gex-wayland protocol tracing (buffers, commits, "produced no frame")
@@ -7750,6 +7797,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     }
     kernel.clock = browser_clock;
     // And the clock a write stamps a file with.
+    gex_kernel::vfs::kmsg::set_console_sink(|s| warn_line(&format!("[kmsg] {s}\n")));
     gex_kernel::vfs::tmpfs::set_clock(browser_clock);
     kernel.net = page_net().cloned();
     {
@@ -13699,6 +13747,7 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     }
     kernel.clock = browser_clock;
     // And the clock a write stamps a file with.
+    gex_kernel::vfs::kmsg::set_console_sink(|s| warn_line(&format!("[kmsg] {s}\n")));
     gex_kernel::vfs::tmpfs::set_clock(browser_clock);
     kernel.net = page_net().cloned();
     // The dispositions, mask, umask and limits the parent had (`do_fork`'s

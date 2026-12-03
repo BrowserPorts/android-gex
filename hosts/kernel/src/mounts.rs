@@ -247,6 +247,92 @@ pub extern "C" fn k_mnt_mount(
     0
 }
 
+#[derive(Debug)]
+struct RemoteSliceFile {
+    backing: Arc<dyn gex_kernel::vfs::FileHandle>,
+    offset: u64,
+    size: u64,
+    rdev: u64,
+}
+
+impl gex_kernel::vfs::FileHandle for RemoteSliceFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> gex_kernel::errno::SysResult {
+        if offset >= self.size {
+            return Ok(0);
+        }
+        let want = (self.size - offset).min(buf.len() as u64) as usize;
+        let mut done = 0usize;
+        while done < want {
+            let n = self.backing.read_at(self.offset + offset + done as u64, &mut buf[done..want])? as usize;
+            if n == 0 {
+                buf[done..want].fill(0);
+                done = want;
+                break;
+            }
+            done += n;
+        }
+        Ok(done as u64)
+    }
+
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> gex_kernel::errno::SysResult {
+        Err(Errno::EROFS)
+    }
+
+    fn metadata(&self) -> Result<gex_kernel::vfs::Metadata, Errno> {
+        Ok(gex_kernel::vfs::Metadata {
+            file_type: gex_kernel::vfs::FileType::BlockDevice,
+            size: 0,
+            mode: 0o600,
+            ino: 1,
+            mtime: 0,
+            nlink: 1,
+            rdev: self.rdev,
+            dev: 0,
+            times: Default::default(),
+            owner: None,
+        })
+    }
+
+    fn device_size(&self) -> Option<u64> {
+        Some(self.size)
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_mnt_mount_ext4(
+    pid: i32,
+    target: gex_kmem::PAddr,
+    target_len: u32,
+    source: gex_kmem::PAddr,
+    source_len: u32,
+    flags: u64,
+    backing_handle: i32,
+    offset: u64,
+    size: u64,
+    rdev: u64,
+) -> i32 {
+    let target = crate::path_of_raw(target, target_len);
+    let source = crate::path_of_raw(source, source_len);
+    let Some(backing) = crate::handle_at(backing_handle) else {
+        return -Errno::EBADF.0;
+    };
+    let slice: Arc<dyn gex_kernel::vfs::FileHandle> = Arc::new(RemoteSliceFile {
+        backing,
+        offset,
+        size,
+        rdev,
+    });
+    let ext4 = match gex_kernel::vfs::ext4::Ext4Fs::new(slice) {
+        Ok(fs) => Arc::new(fs) as Arc<dyn FileSystem>,
+        Err(e) => return -e.0,
+    };
+    let wrapped = Mount::new(ext4, &source, flags);
+    let _ = fs_id_of(&wrapped);
+    ns_of(pid).mount_at(target, wrapped, false, true);
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn k_mnt_unmount(pid: i32, target: gex_kmem::PAddr, target_len: u32, detach: i32) -> i32 {
     let target = crate::path_of_raw(target, target_len);
@@ -267,7 +353,25 @@ pub extern "C" fn k_mnt_bind(
 ) -> i32 {
     let source = crate::path_of_raw(source, source_len);
     let target = crate::path_of_raw(target, target_len);
-    match ns_of(pid).bind_at(&source, &target, rec != 0) {
+    let ns = ns_of(pid);
+    let covered_by_non_root = ns.entries().iter().any(|(at, _)| {
+        at != "/" && (source == *at || source.starts_with(&format!("{at}/")))
+    });
+    if !covered_by_non_root {
+        if let Some((pfs, rel)) = crate::pagefs::find(&source) {
+            let base: Arc<dyn FileSystem> = pfs;
+            let sub: Arc<dyn FileSystem> = if rel.is_empty() {
+                base
+            } else {
+                Arc::new(gex_kernel::vfs::subtree::Subtree::new(base, &rel))
+            };
+            let wrapped = Mount::new(sub, &source, 0);
+            let _ = fs_id_of(&wrapped);
+            ns.mount_at(target, wrapped, false, true);
+            return 0;
+        }
+    }
+    match ns.bind_at(&source, &target, rec != 0) {
         Ok(()) => 0,
         Err(e) => -e.0,
     }
@@ -776,20 +880,6 @@ pub extern "C" fn k_mfs_xattr(
     len: u32,
     flags: u32,
 ) -> i32 {
-    if handle < 0 && fs_id == 0 && crate::pagefs::any() {
-        let p = crate::path_of(path, path_len);
-        if let Some((m, rel)) = crate::pagefs::find(&p) {
-            if let Err(e) = m.metadata_nofollow(&rel) {
-                return -e.0;
-            }
-            return match op {
-                xattr_op::GET => -Errno::ENODATA.0,
-                xattr_op::LIST => 0,
-                xattr_op::SET | xattr_op::REMOVE => -Errno::EROFS.0,
-                _ => -Errno::EINVAL.0,
-            };
-        }
-    }
     if handle >= 0 || fs_id == 0 {
         return crate::k_fs_xattr(handle, path, path_len, op, name, name_len, buf, len, flags);
     }

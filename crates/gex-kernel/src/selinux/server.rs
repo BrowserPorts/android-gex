@@ -62,8 +62,9 @@ struct Loaded {
     /// `booleans/<name>` is written.
     pending: Vec<bool>,
     initial: Vec<Option<Entry>>,
-    /// SID 28 and on, in the order given out.
-    others: Vec<Entry>,
+    /// SID 28 and on, in the order given out (sparse in Workers that cache
+    /// globally interned SIDs on demand).
+    others: Vec<Option<Entry>>,
     by_context: HashMap<Context, u32>,
 }
 
@@ -82,20 +83,42 @@ impl Loaded {
         if sid <= INITIAL_SIDS {
             self.initial.get(sid as usize)?.as_ref()
         } else {
-            self.others.get((sid - INITIAL_SIDS - 1) as usize)
+            self.others.get((sid - INITIAL_SIDS - 1) as usize)?.as_ref()
         }
+    }
+
+    fn set_remote_entry(&mut self, sid: u32, entry: Entry) {
+        if sid <= INITIAL_SIDS {
+            return;
+        }
+        let idx = (sid - INITIAL_SIDS - 1) as usize;
+        if self.others.len() <= idx {
+            self.others.resize(idx + 1, None);
+        }
+        if let Entry::Context(ref c) = entry {
+            self.by_context.entry(c.clone()).or_insert(sid);
+        }
+        self.others[idx] = Some(entry);
     }
 
     /// The context a SID has for a decision: an unmapped one is unlabeled
     /// (`sidtab_search`).
-    fn context(&self, sid: u32) -> Option<&Context> {
-        match self.entry(sid)? {
-            Entry::Context(c) => Some(c),
-            Entry::Unmapped(_) => match self.entry(SID_UNLABELED)? {
-                Entry::Context(c) => Some(c),
-                Entry::Unmapped(_) => None,
-            },
+    fn context(&self, sid: u32) -> Option<Context> {
+        if let Some(e) = self.entry(sid) {
+            return match e {
+                Entry::Context(c) => Some(c.clone()),
+                Entry::Unmapped(_) => match self.entry(SID_UNLABELED)? {
+                    Entry::Context(c) => Some(c.clone()),
+                    Entry::Unmapped(_) => None,
+                },
+            };
         }
+        if sid > INITIAL_SIDS {
+            if let Some(text) = crate::selinux::remote_lookup(sid, false) {
+                return self.policy.context_from_str(&text);
+            }
+        }
+        None
     }
 
     /// The SID of a context, given one if it has none
@@ -104,7 +127,11 @@ impl Loaded {
         if let Some(&sid) = self.by_context.get(&c) {
             return sid;
         }
-        self.others.push(Entry::Context(c.clone()));
+        if let Some(sid) = crate::selinux::remote_intern(&self.policy.context_string(&c), false) {
+            self.set_remote_entry(sid, Entry::Context(c));
+            return sid;
+        }
+        self.others.push(Some(Entry::Context(c.clone())));
         let sid = INITIAL_SIDS + self.others.len() as u32;
         self.by_context.insert(c, sid);
         sid
@@ -130,13 +157,17 @@ impl Server {
             w.len_of(l.others.len());
             for e in &l.others {
                 match e {
-                    Entry::Context(c) => {
+                    Some(Entry::Context(c)) => {
                         w.bool(true);
                         w.str(&l.policy.context_string(c));
                     }
-                    Entry::Unmapped(t) => {
+                    Some(Entry::Unmapped(t)) => {
                         w.bool(false);
                         w.str(t);
+                    }
+                    None => {
+                        w.bool(false);
+                        w.str("");
                     }
                 }
             }
@@ -166,12 +197,16 @@ impl Server {
             for i in 0..n {
                 let mapped = r.bool()?;
                 let text = r.str()?;
-                let e = match mapped.then(|| l.policy.context_from_str(text)).flatten() {
-                    Some(c) => {
-                        l.by_context.entry(c.clone()).or_insert(INITIAL_SIDS + 1 + i as u32);
-                        Entry::Context(c)
-                    }
-                    None => Entry::Unmapped(text.to_string()),
+                let e = if !mapped && text.is_empty() {
+                    None
+                } else {
+                    Some(match mapped.then(|| l.policy.context_from_str(text)).flatten() {
+                        Some(c) => {
+                            l.by_context.entry(c.clone()).or_insert(INITIAL_SIDS + 1 + i as u32);
+                            Entry::Context(c)
+                        }
+                        None => Entry::Unmapped(text.to_string()),
+                    })
                 };
                 l.others.push(e);
             }
@@ -181,6 +216,22 @@ impl Server {
         fresh.changes = r.u32()?;
         *self = fresh;
         Ok(())
+    }
+
+    /// Apply a Worker's snapshot onto the authoritative global server:
+    /// when `seqno` matches (enforce/boolean update, not a fresh policy load),
+    /// keep all globally interned SIDs intact.
+    pub fn apply_remote_snapshot(&mut self, fresh: Server) {
+        if let (Some(cur), Some(new)) = (&mut self.loaded, &fresh.loaded) {
+            if self.seqno == fresh.seqno && cur.bools.len() == new.bools.len() && cur.pending.len() == new.pending.len() {
+                cur.bools.clone_from(&new.bools);
+                cur.pending.clone_from(&new.pending);
+                self.enforcing = fresh.enforcing;
+                self.changes = fresh.changes;
+                return;
+            }
+        }
+        *self = fresh;
     }
 
     pub fn policy(&self) -> Option<&Policy> {
@@ -222,7 +273,7 @@ impl Server {
             // lacks is kept as text; one it has every name for but does
             // not allow stands, unless it is enforced.
             for e in &old.others {
-                others.push(match e {
+                others.push(e.as_ref().map(|e| match e {
                     Entry::Context(c) => match policy.convert_context(&old.policy, c) {
                         Some(new) if policy.context_ok(&new) || !self.enforcing => Entry::Context(new),
                         _ => Entry::Unmapped(old.policy.context_string(c)),
@@ -232,7 +283,7 @@ impl Server {
                         Some(c) => Entry::Context(c),
                         None => Entry::Unmapped(text.clone()),
                     },
-                });
+                }));
             }
         }
         let mut by_context = HashMap::new();
@@ -242,7 +293,7 @@ impl Server {
             }
         }
         for (i, e) in others.iter().enumerate() {
-            if let Entry::Context(c) = e {
+            if let Some(Entry::Context(c)) = e {
                 by_context.entry(c.clone()).or_insert(INITIAL_SIDS + 1 + i as u32);
             }
         }
@@ -264,10 +315,12 @@ impl Server {
             let sid = if sid == SID_INIT { SID_KERNEL } else { sid };
             return INITIAL_SID_NAMES.get(sid as usize).copied().flatten().map(str::to_string).ok_or(Error::Invalid);
         };
-        match l.entry(sid).ok_or(Error::Invalid)? {
-            Entry::Context(c) => Ok(l.policy.context_string(c)),
-            Entry::Unmapped(text) if force => Ok(text.clone()),
-            Entry::Unmapped(_) => l.context(sid).map(|c| l.policy.context_string(c)).ok_or(Error::Invalid),
+        match l.entry(sid) {
+            Some(Entry::Context(c)) => Ok(l.policy.context_string(c)),
+            Some(Entry::Unmapped(text)) if force => Ok(text.clone()),
+            Some(Entry::Unmapped(_)) => l.context(sid).map(|c| l.policy.context_string(&c)).ok_or(Error::Invalid),
+            None if sid > INITIAL_SIDS => crate::selinux::remote_lookup(sid, force).ok_or(Error::Invalid),
+            None => Err(Error::Invalid),
         }
     }
 
@@ -295,10 +348,14 @@ impl Server {
             other => return other,
         }
         let Some(l) = &mut self.loaded else { return Err(Error::Invalid) };
-        if let Some(at) = l.others.iter().position(|e| matches!(e, Entry::Unmapped(t) if t == text)) {
+        if let Some(at) = l.others.iter().position(|e| matches!(e, Some(Entry::Unmapped(t)) if t == text)) {
             return Ok(INITIAL_SIDS + 1 + at as u32);
         }
-        l.others.push(Entry::Unmapped(text.to_string()));
+        if let Some(sid) = crate::selinux::remote_intern(text, true) {
+            l.set_remote_entry(sid, Entry::Unmapped(text.to_string()));
+            return Ok(sid);
+        }
+        l.others.push(Some(Entry::Unmapped(text.to_string())));
         Ok(INITIAL_SIDS + l.others.len() as u32)
     }
 
@@ -307,7 +364,7 @@ impl Server {
         let all = Decision { allowed: !0, auditallow: 0, auditdeny: !0, flags: 0 };
         let Some(l) = &self.loaded else { return all };
         match (l.context(ssid), l.context(tsid)) {
-            (Some(s), Some(t)) => l.policy.compute_av(s, t, class, &l.bools),
+            (Some(s), Some(t)) => l.policy.compute_av(&s, &t, class, &l.bools),
             _ => Decision { allowed: 0, ..all },
         }
     }
@@ -342,7 +399,7 @@ impl Server {
     pub fn validate_transition(&self, old: u32, new: u32, task: u32, class: u32) -> Result<(), Error> {
         let Some(l) = &self.loaded else { return Ok(()) };
         let (Some(o), Some(n), Some(t)) = (l.context(old), l.context(new), l.context(task)) else { return Err(Error::Invalid) };
-        match l.policy.validate_transition(o, n, t, class) {
+        match l.policy.validate_transition(&o, &n, &t, class) {
             Some(true) => Ok(()),
             Some(false) => Err(Error::NotPermitted),
             None => Err(Error::Invalid),

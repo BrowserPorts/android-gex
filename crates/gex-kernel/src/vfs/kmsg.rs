@@ -24,6 +24,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Optional console output sink for kernel log messages written to `/dev/kmsg`.
+/// Used on wasm targets where `eprintln!` is a no-op.
+static CONSOLE_SINK: OnceLock<fn(&str)> = OnceLock::new();
+
+pub fn set_console_sink(sink: fn(&str)) {
+    let _ = CONSOLE_SINK.set(sink);
+}
+
 /// `PRINTKRB_RECORD_MAX`: the longest record a write may make.
 const RECORD_MAX: usize = 1024;
 /// How much text the log keeps before its oldest records go
@@ -97,7 +105,11 @@ fn emit(line: &[u8]) {
     let open = !text.ends_with('\n');
     let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
     if level < CONSOLE_LEVEL {
-        eprintln!("[kmsg] {text}");
+        if let Some(sink) = CONSOLE_SINK.get() {
+            sink(&text);
+        } else {
+            eprintln!("[kmsg] {text}");
+        }
     }
     let s = shared();
     let mut log = s.log.lock().unwrap_or_else(|e| e.into_inner());

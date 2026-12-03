@@ -18,12 +18,109 @@
 //! its bytes, then the data. The answer is the call's result (a count, a
 //! handle, or a negated errno) and its bytes, written where the call said.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gex_kernel::errno::{Errno, SysResult};
 use gex_kernel::fs::oflags;
-use gex_kernel::vfs::{DirEntry, FileHandle, FileSystem, FileType, Metadata};
+use gex_kernel::vfs::{DirEntry, FileHandle, FileSystem, FileType, Metadata, XattrOp};
+
+fn xattr_store() -> &'static Mutex<HashMap<(u32, String), BTreeMap<String, Option<Vec<u8>>>>> {
+    static S: OnceLock<Mutex<HashMap<(u32, String), BTreeMap<String, Option<Vec<u8>>>>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn owner_store() -> &'static Mutex<HashMap<(u32, String), (u32, u32)>> {
+    static S: OnceLock<Mutex<HashMap<(u32, String), (u32, u32)>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
+    const XATTR_CREATE: u32 = 1;
+    const XATTR_REPLACE: u32 = 2;
+    let key = (fs.id, rel.trim_matches('/').to_string());
+    match op {
+        XattrOp::Get { name, buf } => {
+            let cached = {
+                let store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                store.get(&key).and_then(|m| m.get(name)).cloned()
+            };
+            let val = match cached {
+                Some(Some(v)) => v,
+                Some(None) => return Err(Errno::ENODATA),
+                None => {
+                    let mut tmp = vec![0u8; 4096];
+                    match fs.req(GETXATTR).paths(&abs(rel), name).call(&mut tmp) {
+                        Ok(n) => {
+                            tmp.truncate(n.min(tmp.len()));
+                            let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                            store.entry(key).or_default().insert(name.to_string(), Some(tmp.clone()));
+                            tmp
+                        }
+                        Err(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
+                            let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                            store.entry(key).or_default().insert(name.to_string(), None);
+                            return Err(Errno::ENODATA);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            if buf.is_empty() {
+                return Ok(val.len());
+            }
+            if buf.len() < val.len() {
+                return Err(Errno::ERANGE);
+            }
+            buf[..val.len()].copy_from_slice(&val);
+            Ok(val.len())
+        }
+        XattrOp::Set { name, value, flags } => {
+            let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+            let map = store.entry(key).or_default();
+            let exists = matches!(map.get(name), Some(Some(_)));
+            if flags & XATTR_CREATE != 0 && exists {
+                return Err(Errno::EEXIST);
+            }
+            if flags & XATTR_REPLACE != 0 && !exists {
+                return Err(Errno::ENODATA);
+            }
+            map.insert(name.to_string(), Some(value.to_vec()));
+            Ok(0)
+        }
+        XattrOp::List { buf } => {
+            let store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = store.get(&key) else {
+                return Ok(0);
+            };
+            let keys: Vec<&String> = map.iter().filter_map(|(k, v)| v.as_ref().map(|_| k)).collect();
+            let need: usize = keys.iter().map(|k| k.len() + 1).sum();
+            if buf.is_empty() {
+                return Ok(need);
+            }
+            if buf.len() < need {
+                return Err(Errno::ERANGE);
+            }
+            let mut at = 0;
+            for k in keys {
+                buf[at..at + k.len()].copy_from_slice(k.as_bytes());
+                buf[at + k.len()] = 0;
+                at += k.len() + 1;
+            }
+            Ok(need)
+        }
+        XattrOp::Remove { name } => {
+            let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+            let map = store.entry(key).or_default();
+            if !matches!(map.get(name), Some(Some(_))) {
+                return Err(Errno::ENODATA);
+            }
+            map.insert(name.to_string(), None);
+            Ok(0)
+        }
+    }
+}
 
 #[link(wasm_import_module = "env")]
 extern "C" {
@@ -57,12 +154,14 @@ pub const HOSTCALL: u32 = 17;
 pub const HOSTREAD: u32 = 18;
 /// The program is done with answer `handle`.
 pub const HOSTDONE: u32 = 19;
+/// Read an extended attribute (`lgetxattr`): `path` is the path, `path2` is the attribute name.
+pub const GETXATTR: u32 = 20;
 
 /// The most one request carries or one answer brings back: a read or a write
 /// is cut into calls of this much (the host's slot holds it).
 pub const CHUNK: usize = 128 << 10;
-/// A STAT's answer: type, mode, size, mtime, ino.
-const STAT_BYTES: usize = 32;
+/// A STAT's answer: type, mode, size, mtime, ino, uid, gid.
+const STAT_BYTES: usize = 40;
 
 /// Whether anything is mounted: the one load every root export pays.
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -273,6 +372,15 @@ impl PageFs {
             }
             ino = (h >> 2) | 2;
         }
+        let uid = u32_at(b, 32);
+        let gid = u32_at(b, 36);
+        let key = (self.id, rel.trim_matches('/').to_string());
+        let owner = owner_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .or_else(|| (uid != u32::MAX && gid != u32::MAX).then_some((uid, gid)));
         Metadata {
             file_type: ft,
             size: u64_at(b, 8),
@@ -283,7 +391,7 @@ impl PageFs {
             rdev: 0,
             dev: 0,
             times: Default::default(),
-            owner: None,
+            owner,
         }
     }
 
@@ -350,7 +458,11 @@ impl FileSystem for PageFs {
     }
 
     fn unlink(&self, rel: &str) -> Result<(), Errno> {
-        self.req(UNLINK).paths(&abs(rel), "").unit()
+        self.req(UNLINK).paths(&abs(rel), "").unit()?;
+        let key = (self.id, rel.trim_matches('/').to_string());
+        owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        Ok(())
     }
 
     fn mkdir(&self, rel: &str, mode: u32) -> Result<(), Errno> {
@@ -358,11 +470,24 @@ impl FileSystem for PageFs {
     }
 
     fn rmdir(&self, rel: &str) -> Result<(), Errno> {
-        self.req(RMDIR).paths(&abs(rel), "").unit()
+        self.req(RMDIR).paths(&abs(rel), "").unit()?;
+        let key = (self.id, rel.trim_matches('/').to_string());
+        owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        Ok(())
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<(), Errno> {
-        self.req(RENAME).paths(&abs(from), &abs(to)).unit()
+        self.req(RENAME).paths(&abs(from), &abs(to)).unit()?;
+        let k_from = (self.id, from.trim_matches('/').to_string());
+        let k_to = (self.id, to.trim_matches('/').to_string());
+        if let Some(o) = owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&k_from) {
+            owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert(k_to.clone(), o);
+        }
+        if let Some(x) = xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&k_from) {
+            xattr_store().lock().unwrap_or_else(|e| e.into_inner()).insert(k_to, x);
+        }
+        Ok(())
     }
 
     fn rename2(&self, from: &str, to: &str, noreplace: bool) -> Result<(), Errno> {
@@ -374,6 +499,17 @@ impl FileSystem for PageFs {
 
     fn chmod(&self, rel: &str, mode: u32) -> Result<(), Errno> {
         self.req(CHMOD).mode(mode).paths(&abs(rel), "").unit()
+    }
+
+    fn chown(&self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        let cur = self.metadata_nofollow(rel)?;
+        let (cur_u, cur_g) = cur.owner.unwrap_or((0, 0));
+        let next = (uid.unwrap_or(cur_u), gid.unwrap_or(cur_g));
+        owner_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((self.id, rel.trim_matches('/').to_string()), next);
+        Ok(())
     }
 
     fn set_mtime(&self, rel: &str, secs: i64) -> Result<(), Errno> {
@@ -393,6 +529,11 @@ impl FileSystem for PageFs {
 
     fn link(&self, _from: &str, _to: &str) -> Result<(), Errno> {
         Err(Errno::EPERM)
+    }
+
+    fn xattr(&self, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
+        self.metadata_nofollow(rel)?;
+        page_xattr(self, rel, op)
     }
 }
 
@@ -505,5 +646,13 @@ impl FileHandle for PageFile {
 
     fn chmod(&self, mode: u32) -> Option<Result<(), Errno>> {
         Some(self.fs.chmod(&self.rel, mode))
+    }
+
+    fn chown(&self, uid: Option<u32>, gid: Option<u32>) -> Option<Result<(), Errno>> {
+        Some(self.fs.chown(&self.rel, uid, gid))
+    }
+
+    fn xattr(&self, op: XattrOp<'_>) -> Option<Result<usize, Errno>> {
+        Some(page_xattr(&self.fs, &self.rel, op))
     }
 }

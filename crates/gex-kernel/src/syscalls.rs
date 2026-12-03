@@ -5556,6 +5556,10 @@ impl PathIo<'_> {
                         let read_only = Arc::clone(&dev).as_block().is_some_and(|b| b.disk().read_only());
                         return Err(if read_only { Errno::EACCES } else { Errno::EROFS });
                     }
+                    if let Some((handle_id, offset, size)) = Arc::clone(&dev).as_block().and_then(|b| b.disk().remote_slice()) {
+                        let rdev = dev.metadata().map_or(0, |m| m.rdev);
+                        return self.view.mount_remote_ext4(&target, &source, a[3], handle_id, offset, size, rdev, dev).map(|()| 0);
+                    }
                     self.view.mount_own(&target, mounted(Arc::new(crate::vfs::ext4::Ext4Fs::new(dev)?)));
                     return Ok(0);
                 }

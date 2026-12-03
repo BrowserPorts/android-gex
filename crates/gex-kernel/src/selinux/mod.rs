@@ -43,6 +43,8 @@ pub struct Remote {
     pub gen: extern "C" fn() -> u32,
     pub set: extern "C" fn(crate::PAddr, u32) -> u32,
     pub get: extern "C" fn(crate::PAddr, u32) -> i32,
+    pub intern: extern "C" fn(crate::PAddr, u32, u32) -> u32,
+    pub lookup: extern "C" fn(u32, u32, crate::PAddr, u32) -> i32,
 }
 
 static REMOTE: OnceLock<Remote> = OnceLock::new();
@@ -98,6 +100,34 @@ pub fn push_to_remote(s: &server::Server) {
     let bytes = w.into_bytes();
     let new_gen = (r.set)(bytes.as_ptr() as crate::PAddr, bytes.len() as u32);
     REMOTE_GEN.store(new_gen, Ordering::Release);
+}
+
+/// Intern a context string in the global kernel's authoritative SID table so
+/// every Worker assigns the exact same numeric SID to a given context.
+pub(crate) fn remote_intern(text: &str, force: bool) -> Option<u32> {
+    let r = REMOTE.get()?;
+    let sid = (r.intern)(text.as_ptr() as crate::PAddr, text.len() as u32, force as u32);
+    if sid != 0 { Some(sid) } else { None }
+}
+
+/// Resolve a globally interned SID from the global kernel when it is not yet
+/// cached in this Worker's local SID table.
+pub(crate) fn remote_lookup(sid: u32, force: bool) -> Option<String> {
+    let r = REMOTE.get()?;
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let n = (r.lookup)(sid, force as u32, buf.as_mut_ptr() as crate::PAddr, cap as u32);
+        if n < 0 {
+            return None;
+        }
+        let n = n as usize;
+        if n <= cap {
+            buf.truncate(n);
+            return String::from_utf8(buf).ok();
+        }
+        cap = n;
+    }
 }
 
 /// `security_secid_to_secctx`: a SID's context as the loaded policy

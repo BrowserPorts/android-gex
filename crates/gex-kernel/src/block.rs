@@ -73,6 +73,12 @@ pub trait Disk: Send + Sync + std::fmt::Debug {
     fn slaves(&self) -> Vec<u64> {
         Vec::new()
     }
+    /// If backed by a contiguous byte slice of a global-kernel `RemoteHandle`,
+    /// return `(remote_handle_id, byte_offset, byte_len)` so `ext4` mounts on
+    /// this block device can live in the shared cross-Worker mount namespace.
+    fn remote_slice(&self) -> Option<(i32, u64, u64)> {
+        None
+    }
 }
 
 /// The disk numbered `dev`, when there is one.

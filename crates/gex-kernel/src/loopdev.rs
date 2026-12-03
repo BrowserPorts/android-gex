@@ -356,6 +356,13 @@ impl Disk for Loop {
         self.state().block_size
     }
 
+    fn remote_slice(&self) -> Option<(i32, u64, u64)> {
+        let st = self.state();
+        let b = st.backing.as_ref()?;
+        let id = b.file.remote_id()?;
+        Some((id, b.offset, st.size))
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         let (file, at) = {
             let st = self.state();

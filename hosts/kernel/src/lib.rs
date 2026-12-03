@@ -2621,10 +2621,59 @@ pub extern "C" fn k_selinux_set(at: gex_kmem::PAddr, len: u32) -> u32 {
     if len > 0 {
         unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) };
     }
+    let stored = if !buf.is_empty() {
+        let mut fresh = gex_kernel::selinux::server::Server::default();
+        let mut reader = gex_kernel::snap::R::new(&buf);
+        if fresh.unsnap(&mut reader).is_ok() {
+            let srv = gex_kernel::selinux::raw_kernel_server();
+            let mut s = srv.lock().unwrap_or_else(|e| e.into_inner());
+            let same_policy = s.seqno == fresh.seqno && s.policy().is_some();
+            s.apply_remote_snapshot(fresh);
+            if same_policy {
+                let mut w = gex_kernel::snap::W::new();
+                s.snap(&mut w);
+                w.into_bytes()
+            } else {
+                buf
+            }
+        } else {
+            buf
+        }
+    } else {
+        buf
+    };
     let mut guard = SELINUX_SNAP.lock().unwrap_or_else(|e| e.into_inner());
     guard.0 = guard.0.wrapping_add(1).max(1);
-    guard.1 = buf;
+    guard.1 = stored;
     guard.0
+}
+
+/// Intern a SELinux context string into the global kernel's authoritative SID
+/// table and return the canonical SID (0 on error).
+#[no_mangle]
+pub extern "C" fn k_selinux_intern(at: gex_kmem::PAddr, len: u32, force: u32) -> u32 {
+    let text = path_of_raw(at, len);
+    let srv = gex_kernel::selinux::raw_kernel_server();
+    let mut s = srv.lock().unwrap_or_else(|e| e.into_inner());
+    let res = if force != 0 { s.context_to_sid_force(&text) } else { s.context_to_sid(&text) };
+    res.unwrap_or(0)
+}
+
+/// Look up a SID in the global kernel's authoritative SID table and write its
+/// context string (without NUL) into `out`. Returns full byte length, or -1.
+#[no_mangle]
+pub extern "C" fn k_selinux_lookup(sid: u32, force: u32, out: gex_kmem::PAddr, cap: u32) -> i32 {
+    let srv = gex_kernel::selinux::raw_kernel_server();
+    let s = srv.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(text) = s.sid_to_context(sid, force != 0) else {
+        return -1;
+    };
+    let bytes = text.as_bytes();
+    let n = (bytes.len() as u32).min(cap);
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(out, bytes.as_ptr(), n) };
+    }
+    bytes.len() as i32
 }
 
 /// Copy the global SELinux security server snapshot into up to `cap` bytes at `at`.
@@ -4302,8 +4351,8 @@ pub extern "C" fn k_fs_xattr(
             return Err(gex_kernel::errno::Errno::EOPNOTSUPP);
         }
         let p = path_of(path, path_len);
-        if pagefs::find(&p).is_some() {
-            return Err(gex_kernel::errno::Errno::EOPNOTSUPP);
+        if let Some((m, rel)) = pagefs::find(&p) {
+            return m.xattr(&rel, o);
         }
         rootfs().xattr(&p, o)
     };

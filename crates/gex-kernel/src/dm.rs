@@ -303,6 +303,22 @@ impl Disk for Mapped {
         }
     }
 
+    fn remote_slice(&self) -> Option<(i32, u64, u64)> {
+        let st = self.state();
+        let active = st.active.as_ref()?;
+        if active.targets.len() != 1 {
+            return None;
+        }
+        let t = &active.targets[0];
+        let Kind::Linear { disk, offset, .. } = &t.kind else {
+            return None;
+        };
+        let (id, base, len) = disk.remote_slice()?;
+        let byte_off = offset.checked_mul(512)?;
+        let byte_len = t.len.checked_mul(512)?.min(len.saturating_sub(byte_off));
+        Some((id, base.checked_add(byte_off)?, byte_len))
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         let len = buf.len();
         self.io(offset, len, |t, within, range| match &t.kind {
