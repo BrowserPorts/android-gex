@@ -143,7 +143,11 @@ fn grow_locked(k: usize, from: u64, to: u64) -> Option<u32> {
     // Whole wasm pages: the arena's cursor stays page-aligned.
     let len = (4 * span * spp).next_multiple_of(65536);
     let Some(base) = crate::arena_take(len) else {
-        crate::warn_line(&format!("[gex] no arena for dispatch table {k}'s slot map ({} KiB)\n", len >> 10));
+        static NO_ARENA_SAID: [AtomicBool; dense::TABLES] = [const { AtomicBool::new(false) }; dense::TABLES];
+        let idx = k - dense::FIRST_TABLE;
+        if !NO_ARENA_SAID[idx].swap(true, Ordering::Relaxed) {
+            crate::warn_line(&format!("[gex] no arena for dispatch table {k}'s slot map ({} KiB)\n", len >> 10));
+        }
         return None;
     };
     crate::memmap::claim(crate::memmap::Kind::Heap, 0, base, base + len, "dense slot map");

@@ -291,14 +291,90 @@ pub fn skip_foreign(at: u64, len: u64) -> u64 {
 /// a span is never handed out over an island registered while it was
 /// being chosen.
 pub fn claim_island(start: u64, end: u64, cursor: &AtomicU64, what: &'static str) -> bool {
+    if end <= start {
+        return true;
+    }
     let _h = Held::take();
-    // A full table checks nothing, and an island it does not hold is one
-    // the arena would not step over.
-    if cursor.load(Ordering::Acquire) > start || T.len.load(Ordering::Relaxed) as usize >= N {
+    if cursor.load(Ordering::Acquire) > start {
+        return false;
+    }
+    let n = T.len.load(Ordering::Relaxed) as usize;
+    // Skip ranges already covered by an island (e.g. page runs inside a VMA)
+    // and coalesce touching/overlapping islands with the same label so large
+    // fork parents do not fill the table. Only merge when no non-guest entry
+    // overlaps `[start, end)`, preserving overlap detection.
+    let mut non_guest_overlap = false;
+    for i in 0..n {
+        if !Kind::from(T.tag[i].load(Ordering::Relaxed) >> 32).guests() {
+            let (s, e) = (T.start[i].load(Ordering::Relaxed), T.end[i].load(Ordering::Relaxed));
+            if s < end && start < e {
+                non_guest_overlap = true;
+                break;
+            }
+        }
+    }
+    if !non_guest_overlap {
+        for i in 0..n {
+            if Kind::from(T.tag[i].load(Ordering::Relaxed) >> 32) != Kind::Island {
+                continue;
+            }
+            let (s, e) = (T.start[i].load(Ordering::Relaxed), T.end[i].load(Ordering::Relaxed));
+            if s <= start && end <= e {
+                return true;
+            }
+            if what_of(i) == what && s <= end && start <= e {
+                T.start[i].store(s.min(start), Ordering::Relaxed);
+                T.end[i].store(e.max(end), Ordering::Relaxed);
+                return true;
+            }
+        }
+    }
+    // Keep half the table free for fixed/heap/stack/tls/foreign claims: if
+    // islands filled it, later claims would be dropped and `skip_foreign`
+    // would miss outside growth.
+    if n >= N / 2 {
         return false;
     }
     claim_locked(Kind::Island, 0, start, end, what);
     true
+}
+
+/// Collect all `Kind::Island` `(start, end)` ranges carrying `what`, allocating
+/// the output vector before taking the table lock so no heap refill can
+/// re-enter `Held::take`.
+pub fn islands(what: &'static str) -> Vec<(u64, u64)> {
+    let cap = T.len.load(Ordering::Acquire) as usize;
+    let mut out = Vec::with_capacity(cap);
+    let _h = Held::take();
+    let n = (T.len.load(Ordering::Relaxed) as usize).min(cap);
+    for r in 0..n {
+        if Kind::from(T.tag[r].load(Ordering::Relaxed) >> 32) == Kind::Island && what_of(r) == what {
+            out.push((T.start[r].load(Ordering::Relaxed), T.end[r].load(Ordering::Relaxed)));
+        }
+    }
+    out
+}
+
+/// Remove all `Kind::Island` entries carrying `what` (used on `exec` to release
+/// a forked child's inherited islands so the new program's arena can reuse them
+/// and reclaim their table slots). Performs no heap allocations.
+pub fn drop_islands(what: &'static str) {
+    let _h = Held::take();
+    let n = T.len.load(Ordering::Relaxed) as usize;
+    let mut w = 0;
+    for r in 0..n {
+        if Kind::from(T.tag[r].load(Ordering::Relaxed) >> 32) == Kind::Island && what_of(r) == what {
+            continue;
+        }
+        if w != r {
+            T.start[w].store(T.start[r].load(Ordering::Relaxed), Ordering::Relaxed);
+            T.end[w].store(T.end[r].load(Ordering::Relaxed), Ordering::Relaxed);
+            T.tag[w].store(T.tag[r].load(Ordering::Relaxed), Ordering::Relaxed);
+            T.what[w].store(T.what[r].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        w += 1;
+    }
+    T.len.store(w as u32, Ordering::Release);
 }
 
 /// Whether `[start, end)` lies inside one island: the guest's already, a

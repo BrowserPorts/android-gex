@@ -4970,9 +4970,15 @@ fn arena_back(start: u64, end: u64) -> Option<u64> {
     if !gex_kernel::mem::place_window() && memmap::within_island(start, end) {
         return Some(gex_kernel::mem::BACKED_ISLAND);
     }
+    if (winspace::wine32_compact() || INHERITED_ISLANDS.load(std::sync::atomic::Ordering::Acquire))
+        && memmap::within_island(start, end)
+    {
+        return Some(gex_kernel::mem::BACKED_ISLAND);
+    }
     if winspace::wine32_compact()
-        && (memmap::within_island(start, end)
-            || cur != 0 && start >= cur && memmap::claim_island(start, end, &ARENA_NEXT, "guest fixed mapping above the arena"))
+        && cur != 0
+        && start >= cur
+        && memmap::claim_island(start, end, &ARENA_NEXT, "guest fixed mapping above the arena")
     {
         // Backed, and never the kernel's arena: a pinned image's slot stays
         // free for it once it is unmapped.
@@ -6910,21 +6916,34 @@ pub extern "C" fn gex_note_inherited(end: u64) {
     }
 }
 
-/// [`gex_note_inherited`] with the region's start. In 32-bit Wine's compact space
-/// (`winspace::wine32_compact`, set by `gex_adopt_windows_space` just before) an
-/// inherited region in the arena is an island the child's cursor steps
-/// over, not a floor: the parent's fixed mappings reach 2 GiB
-/// (KUSER_SHARED_DATA), so a floor above them left the child's heap no room,
-/// and everything between them is the parent's heap, which the child never
-/// reads.
+/// Whether this forked child recorded its inherited regions in the arena as
+/// `Kind::Island` entries rather than flooring `ADOPTED_TOP` above them.
+static INHERITED_ISLANDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// [`gex_note_inherited`] with the region's start. An inherited region inside
+/// `[arena_bottom(), arena_ceiling()]` is recorded as an island the child's
+/// arena cursor steps over rather than a floor: parents with mappings high in
+/// the low 2 GiB (32-bit Wine's `KUSER_SHARED_DATA`, ART's `boot.art` / heap in
+/// `zygote64`) would otherwise leave a forked child (`system_server`, etc.)
+/// almost no arena headroom, even though everything between the inherited
+/// mappings was the parent's shim heap that the child never reads.
 #[no_mangle]
 pub extern "C" fn gex_note_inherited_range(start: u64, end: u64) {
     wine32_note_reach(end, "an inherited region", start, end);
-    if winspace::wine32_compact() && end > gex_kernel::mem::arena_bottom() && end <= winspace::arena_ceiling() {
-        let start = start.max(gex_kernel::mem::arena_bottom());
+    let bot = gex_kernel::mem::arena_bottom();
+    let ceil = winspace::arena_ceiling();
+    let end_c = end.min(ceil);
+    if end_c > bot && start < end_c {
+        let start_c = start.max(bot);
         if ARENA_NEXT.load(std::sync::atomic::Ordering::Acquire) == 0
-            && memmap::claim_island(start, end, &ARENA_NEXT, "inherited guest mapping")
+            && memmap::claim_island(start_c, end_c, &ARENA_NEXT, "inherited guest mapping")
         {
+            INHERITED_ISLANDS.store(true, std::sync::atomic::Ordering::Release);
+            // Keep `ADOPTED_TOP` non-zero so `arena_take_for` starts at
+            // `arena_bottom()` rather than falling back to `used_top()`
+            // (the parent's grown memory size).
+            ADOPTED_TOP.fetch_max(bot, std::sync::atomic::Ordering::Release);
             return;
         }
     }
@@ -7587,7 +7606,9 @@ pub extern "C" fn gex_adopt_vma_blob(ptr: u32, len: u32) -> i32 {
                 p += 8;
                 Some((id, off))
             };
-            ADOPTED_TOP.fetch_max(end, std::sync::atomic::Ordering::Release);
+            if end <= winspace::arena_ceiling() {
+                ADOPTED_TOP.fetch_max(end, std::sync::atomic::Ordering::Release);
+            }
             mm.lock().adopt(start, end, prot, &name, code);
         }
         if gex_abi::access_checks() {
@@ -14238,11 +14259,11 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // owns, by the memory map's own record.
     let mut dead: Vec<(u64, u64)> = h.kernel.mem.lock().arena_spans().to_vec();
     let mut inherited = ADOPTED_TOP.load(std::sync::atomic::Ordering::Acquire);
-    // 32-bit Wine's compact space: the shim's heap does allocate there, between the
-    // inherited regions, and above its cursor is what it will take next --
-    // not dead, whatever was inherited above it (KUSER_SHARED_DATA at 2 GiB).
-    // Below the cursor everything is claimed, so `guest_only` sorts it.
-    if winspace::wine32_compact() {
+    // When inherited regions were claimed as islands, the shim's heap allocates
+    // between them up to `ARENA_NEXT`; anything above `ARENA_NEXT` is unclaimed
+    // arena that future `arena_take` calls will hand out, so clamp `inherited`
+    // to `ARENA_NEXT` before donating guest-only spans on exec.
+    if winspace::wine32_compact() || INHERITED_ISLANDS.load(std::sync::atomic::Ordering::Acquire) {
         inherited = inherited.min(ARENA_NEXT.load(std::sync::atomic::Ordering::Acquire));
     }
     if inherited > gex_kernel::mem::arena_bottom() {
@@ -14253,16 +14274,47 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
         .map(|&(lo, hi)| memmap::guest_only(lo.max(gex_kernel::mem::arena_bottom()), hi.min(if gex_kernel::mem::place_window() { gex_abi::MMAP_TOP } else { winspace::arena_ceiling() })))
         .collect::<Option<Vec<_>>>()
         .map(|v| v.into_iter().flatten().collect());
+    // Collect inherited islands while they are still protected in `memmap`,
+    // zero any portion above `ARENA_NEXT` (not in `dead`) with no further
+    // allocations, then drop the islands so future `arena_take` calls can reuse
+    // them and retire old translations via `reused`.
+    let mut dropped_above: Vec<(u64, u64)> = Vec::new();
+    if INHERITED_ISLANDS.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let mut islands = memmap::islands("inherited guest mapping");
+        let cur = ARENA_NEXT.load(std::sync::atomic::Ordering::Acquire);
+        let mem_end = warch::memory_size(0) as u64 * 65536;
+        for range in &mut islands {
+            let a = range.0.max(cur);
+            let b = range.1.min(mem_end);
+            if a < b {
+                // SAFETY: `a..b` is inside linear memory, is still an inherited
+                // guest island above `ARENA_NEXT`, and this exec is single-threaded.
+                unsafe {
+                    std::ptr::write_bytes(
+                        std::ptr::with_exposed_provenance_mut::<u8>(a as usize),
+                        0,
+                        (b - a) as usize,
+                    );
+                }
+                *range = (a, b);
+            } else {
+                *range = (0, 0);
+            }
+        }
+        memmap::drop_islands("inherited guest mapping");
+        dropped_above = islands;
+    }
     h.kernel.mem.lock().renew(program.as_ref().map(|p| p.exe.brk).unwrap_or(0));
     // A fresh map for a fresh image, and it grows the same way.
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     // Old code the new program may put something else at: what lies in the
-    // donated arena. Code elsewhere (ld.so at its fixed base) can only come
-    // back as the same object at the same place, and keeps its translations
-    // as it did before exec reused anything -- retiring it made the next
-    // fresh process lift ld.so block by block (33k blocks, nofill 31k).
-    let reused: Vec<(u64, u64)> = match &dead {
+    // donated arena or in dropped inherited islands above `ARENA_NEXT`. Code
+    // elsewhere (ld.so at its fixed base) can only come back as the same
+    // object at the same place, and keeps its translations as it did before
+    // exec reused anything -- retiring it made the next fresh process lift
+    // ld.so block by block (33k blocks, nofill 31k).
+    let mut reused: Vec<(u64, u64)> = match &dead {
         Some(dead) => old_code
             .iter()
             .flat_map(|&(lo, hi)| {
@@ -14274,6 +14326,14 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
             .collect(),
         None => Vec::new(),
     };
+    for &(lo, hi) in &old_code {
+        for &(a, b) in &dropped_above {
+            let (s, e) = (lo.max(a), hi.min(b));
+            if s < e {
+                reused.push((s, e));
+            }
+        }
+    }
     if let Some(dead) = dead {
         h.kernel.mem.lock().donate_arena(&dead);
     }
