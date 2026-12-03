@@ -2291,7 +2291,11 @@ impl VfsView {
             drop(cache);
             let mut ns = Namespace::new();
             ns.mounts = mounts;
-            ns.mounts.extend(self.own().iter().map(|(at, fs)| (at.clone(), Arc::clone(fs))));
+            for (at, fs) in self.own().iter() {
+                if at == "/proc" || !ns.mounts.contains_key(at) {
+                    ns.mounts.insert(at.clone(), Arc::clone(fs));
+                }
+            }
             ns.list_others();
             if cur.root != "/" && ns.chroot(&cur.root).is_err() {
                 self.seen.store(now, Release);
@@ -2503,14 +2507,22 @@ impl VfsView {
             return Err(Errno::EINVAL);
         }
         let at = self.outer(path);
-        if self.own().contains_key(&at) {
-            return if self.unmount(path) { Ok(()) } else { Err(Errno::EINVAL) };
-        }
         if let Some(r) = REMOTE_MOUNTS.get() {
             let rc = (r.unmount)((r.pid)(), at.as_ptr() as crate::PAddr, at.len() as u32, detach as i32);
-            self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
-            self.sync();
-            return if rc < 0 { Err(Errno(-rc)) } else { Ok(()) };
+            if rc == 0 {
+                self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+                self.sync();
+                return Ok(());
+            }
+            if rc != -Errno::EINVAL.0 || !self.own().contains_key(&at) {
+                self.seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+                self.sync();
+                return Err(Errno(-rc));
+            }
+            return if self.unmount(path) { Ok(()) } else { Err(Errno::EINVAL) };
+        }
+        if self.own().contains_key(&at) {
+            return if self.unmount(path) { Ok(()) } else { Err(Errno::EINVAL) };
         }
         let ns = self.mount_ns();
         if !ns.lock().contains_key(&at) {
