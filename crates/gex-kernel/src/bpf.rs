@@ -574,7 +574,8 @@ pub fn unsnap_map(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore)
     let mut name = [0u8; 16];
     let got = r.bytes()?;
     name[..got.len().min(16)].copy_from_slice(&got[..got.len().min(16)]);
-    let mut m = Map::create(ty, key_size, value_size, max_entries, flags, name).map_err(|e| Refused::new(format!("BPF map {name:?}: {e:?}")))?;
+    let create_flags = if ty == map_type::DEVMAP_HASH { flags & !map_flag::RDONLY_PROG } else { flags };
+    let mut m = Map::create(ty, key_size, value_size, max_entries, create_flags, name).map_err(|e| Refused::new(format!("BPF map {name:?}: {e:?}")))?;
     m.id = num;
     m.hashrnd = hashrnd;
     let mut sk_pending = Vec::new();
