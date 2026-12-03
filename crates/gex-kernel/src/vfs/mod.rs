@@ -115,11 +115,22 @@ pub enum DevKey {
 /// already when a loaded one has both, and the libraries of two APEXes,
 /// each an ext4 of its own with inodes counted from 11, would be one
 /// another's if every filesystem said 0.
+static ANON_DEV_BASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Set the starting minor number for [`anon_dev`] allocations.
+///
+/// The global kernel uses a distinct range from Worker-local filesystems
+/// (`/proc`, pipes, sockets, anonymous inodes, memfds) so their `st_dev`
+/// numbers never collide.
+pub fn set_anon_dev_base(base: u32) {
+    ANON_DEV_BASE.store(base.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn anon_dev(key: DevKey) -> u64 {
     static TABLE: std::sync::Mutex<Option<std::collections::HashMap<DevKey, u32>>> = std::sync::Mutex::new(None);
     let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let t = t.get_or_insert_with(Default::default);
-    let next = t.len() as u32 + 1;
+    let next = ANON_DEV_BASE.load(std::sync::atomic::Ordering::Relaxed) + t.len() as u32;
     devices::makedev(0, *t.entry(key).or_insert(next))
 }
 

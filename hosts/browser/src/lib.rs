@@ -2503,10 +2503,17 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
     gex_kernel::locks::share_locks(gex_kernel::locks::LockRemote { call: gl_call, queue: gl_queue, seq: gl_seq });
     // And internet sockets that more than one process holds live there too.
     net::share_inet(net::InetRemote { adopt: gi_adopt, op: gi_op, write: gi_write, dup: gi_dup, close: gi_close });
-    // The page's benchmark clocks (`?timescale=`, `?fixedtime=`), if set.
+    // The page's benchmark clocks (`?timescale=`, `?fixedtime=`), or Android
+    // clock slowdown (`GEX_TIME_SCALE=N` on AArch64), if set.
     let gc = unsafe { k_guest_clock(0, 0) };
     if gc != 0 {
-        gex_kernel::set_guest_clock((gc >> 32) as f64 / 1000.0, gc as u32 as i32 as i64);
+        let scale = (gc >> 32) as f64 / 1000.0;
+        let shift = gc as u32 as i32 as i64;
+        if !gex_abi::X86 && scale >= 1.0 && shift == 0 {
+            gex_kernel::syscalls::set_time_scale(scale.round() as u32);
+        } else {
+            gex_kernel::set_guest_clock(scale, shift);
+        }
     }
     gex_kernel::unix::set_dgram_remote(gex_kernel::unix::DgramRemote {
         new_sock: rd_new,
@@ -2863,8 +2870,63 @@ fn remote_fs_ops() -> gex_kernel::vfs::remote::Remote {
     }
 }
 
+/// Local `SysFs` backed by a shared remote mount's metadata (`st_dev`,
+/// `mount_record`, `remount`) so `uevent` writes broadcast on this Worker's
+/// `NETLINK_KOBJECT_UEVENT` table and reflect this Worker's devices/netdevs.
+#[derive(Debug)]
+struct LocalSysFs(gex_kernel::vfs::RemoteFs);
+
+impl gex_kernel::vfs::FileSystem for LocalSysFs {
+    fn fs_type(&self) -> &'static str {
+        self.0.fs_type()
+    }
+    fn dev(&self) -> u64 {
+        self.0.dev()
+    }
+    fn magic(&self) -> u64 {
+        gex_kernel::vfs::SysFs.magic()
+    }
+    fn mount_record(&self) -> Option<gex_kernel::vfs::mounted::Record> {
+        self.0.mount_record()
+    }
+    fn show_options(&self) -> String {
+        self.0.show_options()
+    }
+    fn remount(&self, flags: u64) -> bool {
+        self.0.remount(flags)
+    }
+    fn open(&self, path: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        gex_kernel::vfs::SysFs.open(path, flags, mode)
+    }
+    fn metadata(&self, path: &str) -> Result<Metadata, Errno> {
+        gex_kernel::vfs::SysFs.metadata(path)
+    }
+    fn metadata_nofollow(&self, path: &str) -> Result<Metadata, Errno> {
+        gex_kernel::vfs::SysFs.metadata_nofollow(path)
+    }
+    fn read_link(&self, path: &str) -> Result<String, Errno> {
+        gex_kernel::vfs::SysFs.read_link(path)
+    }
+    fn unlink(&self, path: &str) -> Result<(), Errno> {
+        gex_kernel::vfs::SysFs.unlink(path)
+    }
+    fn mkdir(&self, path: &str, mode: u32) -> Result<(), Errno> {
+        gex_kernel::vfs::SysFs.mkdir(path, mode)
+    }
+    fn rmdir(&self, path: &str) -> Result<(), Errno> {
+        gex_kernel::vfs::SysFs.rmdir(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), Errno> {
+        gex_kernel::vfs::SysFs.rename(from, to)
+    }
+}
+
 fn make_remote_fs(fs_id: u32) -> Arc<dyn gex_kernel::vfs::FileSystem> {
-    Arc::new(gex_kernel::vfs::RemoteFs::for_id(fs_id, remote_fs_ops()))
+    let rfs = gex_kernel::vfs::RemoteFs::for_id(fs_id, remote_fs_ops());
+    if gex_kernel::vfs::FileSystem::fs_type(&rfs) == "sysfs" {
+        return Arc::new(LocalSysFs(rfs));
+    }
+    Arc::new(rfs)
 }
 
 extern "C" fn rcg_proc_file(pid: i32, out: gex_kernel::PAddr, cap: u32) -> i32 {
@@ -3085,9 +3147,20 @@ fn install_bundle_remote() {
 /// host's interval.
 const SAFEPOINT_INTERVAL: u32 = 1024;
 
-/// The host's clock, in the shape `gex-kernel` wants.
+/// The host's clock, in the shape `gex-kernel` wants (slowed by
+/// `time_scale()` when `GEX_TIME_SCALE` is active).
 pub(crate) fn browser_clock() -> (u64, u32) {
-    let ns = host_now_ns();
+    let mut ns = host_now_ns();
+    let scale = gex_kernel::syscalls::time_scale() as u64;
+    if scale > 1 {
+        let base = if unsafe { k_present() } != 0 {
+            (unsafe { k_boot_secs((ns / 1_000_000_000) as u32) } as u64).saturating_mul(1_000_000_000)
+        } else {
+            static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *START.get_or_init(|| ns)
+        };
+        ns = base + ns.saturating_sub(base) / scale;
+    }
     (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
 }
 
@@ -10567,7 +10640,8 @@ fn syscall_entry(ctx: i32, pc: i64) {
                 set_resume_ctx_none();
                 3
             }
-            SyscallOutcome::Blocking(mut op) => {
+            SyscallOutcome::Blocking(op) => {
+                let mut op = op.slowed();
                 let waiting = match &mut op {
                     gex_kernel::BlockOp::FutexWait {
                         table,
@@ -16537,7 +16611,8 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
 /// the wait goes into the thread's own run state, and the scheduler's first
 /// turn is made here (`FIRST_PICK`), as the locked `Blocking` arm makes it
 /// under its take. `gex_syscall`'s stop value.
-fn park_free(mut op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> i32 {
+fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> i32 {
+    let mut op = op.slowed();
     let waiting = match &mut op {
         gex_kernel::BlockOp::ReadStream { handle, .. } => {
             if tracing() {

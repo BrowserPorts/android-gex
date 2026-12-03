@@ -283,6 +283,11 @@ pub const WALK_AT_MOUNT: i32 = 1 << 30;
 /// `walk_meta`'s answer when the walk stopped at another mount.
 pub const WALK_META_AT_MOUNT: i32 = 1;
 
+/// `MultiRemote::open`'s sentinel when the path is a char or block device node
+/// that must be opened against the calling process's local device drivers
+/// (loop, dm, tun, goldfish, etc.) rather than inside the global kernel.
+pub const OPEN_LOCAL_DEV: i32 = -4096;
+
 /// A time for `Remote::set_times`.
 pub fn time_arg(t: Option<(i64, u32)>) -> (i64, u32) {
     t.unwrap_or((0, OMIT))
@@ -564,12 +569,40 @@ impl RemoteFs {
     fn open_impl(&self, path: &str, flags: u64, mode: u32, exact_mode: bool) -> Result<Arc<dyn FileHandle>, Errno> {
         let p = path.as_bytes();
         let (a, n) = at(p);
-        let h = if let Some(m) = MULTI.get() {
+        let raw = if let Some(m) = MULTI.get() {
             let (hm, uid, gid) = maker_args();
-            ok((m.open)(self.fs_id, a, n, flags, mode, super::tmpfs::now(), hm, uid, gid, exact_mode as i32))?
+            (m.open)(self.fs_id, a, n, flags, mode, super::tmpfs::now(), hm, uid, gid, exact_mode as i32)
         } else {
-            ok((self.remote.open)(a, n, flags, mode, super::tmpfs::now()))?
+            (self.remote.open)(a, n, flags, mode, super::tmpfs::now())
         };
+        if raw == OPEN_LOCAL_DEV {
+            let at_open = self.metadata(path)?;
+            let rdev = at_open.rdev;
+            let block = at_open.file_type == FileType::BlockDevice;
+            let ino = at_open.ino;
+            let fs_id = self.fs_id;
+            let owned_path = path.to_string();
+            let fallback = at_open.clone();
+            let node: super::devices::NodeMeta = Arc::new(move || {
+                if let Some(m) = MULTI.get() {
+                    let (pa, pn) = at(owned_path.as_bytes());
+                    let mut buf = [0u8; META_EX_BYTES];
+                    if (m.path_meta)(fs_id, pa, pn, 0, buf.as_mut_ptr() as crate::PAddr) == 0 {
+                        let md = decode_meta_ex(&buf);
+                        if matches!(md.file_type, FileType::CharDevice | FileType::BlockDevice) && md.ino == ino {
+                            return md;
+                        }
+                    }
+                }
+                fallback.clone()
+            });
+            return if block {
+                super::devices::open_block(rdev, node)
+            } else {
+                super::devices::open_char(rdev, node, flags)
+            };
+        }
+        let h = ok(raw)?;
         Ok(Arc::new(RemoteHandle { id: h, remote: self.remote }))
     }
 }
@@ -1060,6 +1093,10 @@ impl FileHandle for RemoteHandle {
 
     fn refuses_positioned_io(&self) -> bool {
         MULTI.get().is_some_and(|m| (m.handle_info)(self.id, 1, 0) != 0)
+    }
+
+    fn is_stream(&self) -> bool {
+        MULTI.get().is_some_and(|m| (m.handle_info)(self.id, 8, 0) != 0)
     }
 
     fn poll_readable(&self) -> bool {

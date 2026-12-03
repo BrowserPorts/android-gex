@@ -3500,6 +3500,7 @@ pub(crate) fn rootfs() -> &'static std::sync::Arc<gex_kernel::vfs::TmpFs> {
     note_panics();
     static ROOT: OnceLock<std::sync::Arc<gex_kernel::vfs::TmpFs>> = OnceLock::new();
     ROOT.get_or_init(|| {
+        gex_kernel::vfs::set_anon_dev_base(100);
         gex_kernel::vfs::tmpfs::set_lazy_fetch(fetch_lazy);
         gex_kernel::vfs::tmpfs::set_pending_hooks(gex_kernel::vfs::tmpfs::PendingHooks { wait: pending_wait, wake: pending_wake });
         // A process that ended holding directory renames off holds nothing.

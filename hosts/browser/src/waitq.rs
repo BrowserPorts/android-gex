@@ -120,7 +120,8 @@ pub(crate) fn begin_turn() {
 /// (`sigs::timer_in_ns`): no kernel lock.
 pub(crate) fn publish_timer() {
     // No timer armed (almost always): no clock to read.
-    let at = crate::sigs::timer_in_ns().map_or(u64::MAX, |d| turn_now().saturating_add(d));
+    let scale = gex_kernel::syscalls::time_scale() as u64;
+    let at = crate::sigs::timer_in_ns().map_or(u64::MAX, |d| turn_now().saturating_add(d.saturating_mul(scale)));
     let was = TIMER_AT.swap(at, std::sync::atomic::Ordering::Relaxed);
     // Sooner than the threads parked in other Workers sleep to: they look
     // again (`park_ns` reads it when they park).
@@ -184,9 +185,10 @@ fn soonest_of(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
         Waiting::Futex { deadline, .. } | Waiting::Net(deadline) | Waiting::Pi { deadline, .. } | Waiting::SigWait(deadline) => *deadline,
         _ => None,
     };
+    let scale = gex_kernel::syscalls::time_scale() as u64;
     let mut clock = |h: &Arc<dyn gex_kernel::vfs::FileHandle>| {
         if let Some(d) = h.ready_in_ns() {
-            let at = now.saturating_add(d);
+            let at = now.saturating_add(d.saturating_mul(scale));
             soonest = Some(soonest.map_or(at, |s| s.min(at)));
         }
     };

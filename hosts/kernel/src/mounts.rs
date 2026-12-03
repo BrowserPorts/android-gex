@@ -369,9 +369,30 @@ pub extern "C" fn k_mfs_open(
     gid: u32,
     exact_mode: i32,
 ) -> i32 {
-    use gex_kernel::fs::oflags::{O_CREAT, O_TRUNC};
+    use gex_kernel::fs::oflags::{O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC};
+    use gex_kernel::vfs::FileType;
     let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
     let p = crate::path_of(path, path_len);
+    let dev_meta = if fs_id == 0 {
+        if let Some((m, rel)) = crate::pagefs::find(&p) {
+            m.metadata(&rel)
+        } else {
+            fs.metadata(&p)
+        }
+    } else {
+        fs.metadata(&p)
+    };
+    if let Ok(md) = dev_meta {
+        if matches!(md.file_type, FileType::CharDevice | FileType::BlockDevice) {
+            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                return -Errno::EEXIST.0;
+            }
+            if flags & O_DIRECTORY != 0 {
+                return -Errno::ENOTDIR.0;
+            }
+            return remote::OPEN_LOCAL_DEV;
+        }
+    }
     let opened = gex_kernel::vfs::tmpfs::at_time(now, || {
         with_maker(has_maker, uid, gid, || {
             if fs_id == 0 {
@@ -988,6 +1009,7 @@ pub extern "C" fn k_mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64 {
         5 => h.wait_queue() as i64,
         6 => h.cgroup().map_or(-1, |g| g as i64),
         7 => h.device_size().map_or(-1, |s| s as i64),
+        8 => h.is_stream() as i64,
         _ => 0,
     }
 }
