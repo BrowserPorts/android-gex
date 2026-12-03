@@ -712,17 +712,31 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
       open(p, opts) {
         const ov = overlayOf(p);
         if (ov) {
-          if (opts?.write || opts?.create || opts?.truncate) {
+          if (opts?.write || opts?.truncate || opts?.append) {
             throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+          }
+          if (opts?.create && opts?.exclusive) {
+            throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
           }
           return { bytes: ov.bytes };
         }
-        const wantWrite = !!(opts?.write || opts?.create || opts?.truncate || opts?.append);
+        const wantWrite = !!(opts?.write || opts?.truncate || opts?.append);
         if (!writable && wantWrite) {
           throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
         }
         if (!writable) {
-          const { path: real } = resolveInside(p);
+          let real;
+          try {
+            real = resolveInside(p).path;
+          } catch (e) {
+            if (opts?.create && e?.code === 'ENOENT') {
+              throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+            }
+            throw e;
+          }
+          if (opts?.create && opts?.exclusive) {
+            throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+          }
           return { fd: openSync(real, 'r') };
         }
         let f = opts?.write ? (opts?.read ? fsc.O_RDWR : fsc.O_WRONLY) : fsc.O_RDONLY;
