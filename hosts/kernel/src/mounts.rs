@@ -384,6 +384,9 @@ pub extern "C" fn k_mfs_open(
     };
     if let Ok(md) = dev_meta {
         if matches!(md.file_type, FileType::CharDevice | FileType::BlockDevice) {
+            if fs.mount_record().is_some_and(|r| r.flags & gex_kernel::vfs::mounted::flag::NODEV != 0) {
+                return -Errno::EACCES.0;
+            }
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return -Errno::EEXIST.0;
             }
