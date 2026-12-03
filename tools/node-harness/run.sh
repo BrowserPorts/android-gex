@@ -56,11 +56,29 @@ else
     fi
 fi
 
-NODE_FLAGS=""
+WASM_MAX_CODE_FLAG=""
+if [ -n "${GEX_WASM_MAX_CODE_MB:-}" ]; then
+    # V8 computes `v8_flags.wasm_max_committed_code_mb * MB` in 32-bit unsigned
+    # arithmetic (`wasm-code-manager.cc`), so values > 4095 wrap around.
+    # Reject empty, non-digits, leading zeros, and 5+ digits before `-gt`.
+    case "$GEX_WASM_MAX_CODE_MB" in
+        ''|*[!0-9]*|0*|?????*)
+            echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..4095: '$GEX_WASM_MAX_CODE_MB'" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$GEX_WASM_MAX_CODE_MB" -gt 4095 ]; then
+        echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..4095: '$GEX_WASM_MAX_CODE_MB'" >&2
+        exit 2
+    fi
+    WASM_MAX_CODE_FLAG="--wasm-max-committed-code-mb=$GEX_WASM_MAX_CODE_MB"
+fi
+
+USE_WASM_CACHE=0
 if [ -n "${NODE_COMPILE_CACHE:-${GEX_WASM_CACHE_DIR:-}}" ]; then
     export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$GEX_WASM_CACHE_DIR}"
     mkdir -p "$NODE_COMPILE_CACHE"
-    NODE_FLAGS="--import $HERE/wasm-cache-preload.mjs --no-liftoff --no-wasm-lazy-compilation"
+    USE_WASM_CACHE=1
 fi
 
 SEED_WASM="$ROOT/runtime/files/out/gex/seed"
@@ -111,5 +129,10 @@ if [ "$INSERT_SEED" = "1" ]; then
     done
 fi
 
-# shellcheck disable=SC2086
-exec "$NODE_BIN" $NODE_FLAGS "$ROOT/hosts/browser/js/run-node.mjs" "$@"
+if [ "$USE_WASM_CACHE" = "1" ]; then
+    exec "$NODE_BIN" ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
+        --import "$HERE/wasm-cache-preload.mjs" --no-liftoff --no-wasm-lazy-compilation \
+        "$ROOT/hosts/browser/js/run-node.mjs" "$@"
+fi
+exec "$NODE_BIN" ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
+    "$ROOT/hosts/browser/js/run-node.mjs" "$@"

@@ -239,11 +239,11 @@ function imageExtent(child) {
 }
 /** How many content-keyed modules (`wasm:`) the page keeps for every
  *  process, and how many bytes of wasm they may add up to (their compiled
- *  code is larger still; python3.13 alone is 24 MiB of wasm). A program's
- *  shared libraries are keyed so too: Konsole alone maps 152 of them, about
- *  210 MiB, and a process exec'd again recompiles every one the page let go. */
-const PAGE_MODULES = 1024;
-const PAGE_MODULE_BYTES = 1024 << 20;
+ *  code is ~3-4x larger still; V8's committed wasm code cap is 4095 MiB).
+ *  384 MiB of wasm stays above desktop apps (~210 MiB for Konsole) while
+ *  leaving headroom for 60+ live processes on multi-process boots. */
+const PAGE_MODULES = 512;
+const PAGE_MODULE_BYTES = 384 << 20;
 /** The most late-call modules (`late:`, gex.mjs `lateCalls`) the page keeps
  *  compiled for its Workers (`#lateModules`): each is a few hundred bytes. */
 const LATE_PAGE_MODULES = 4096;
@@ -256,7 +256,7 @@ const UNIT_PAGE_MODULES = 4096;
 /** The most unit-cache files the page keeps for its Workers (`#unitFiles`). */
 const UNIT_FILES = 16384;
 /** The most wasm the page-wide unit cache (`#unitModules`) keeps compiled. */
-const UNIT_MODULE_BYTES = 256 << 20;
+const UNIT_MODULE_BYTES = 128 << 20;
 /** The most wasm one process's relay cache (`#moduleCache`) keeps: a pc
  *  translated again and again (a dispatch that does not
  *  converge) made a fresh key each time, and an
@@ -662,8 +662,26 @@ export class ProcessHost {
     }
     this.#evictPageKeys(evicted);
   }
-  /** Drop evicted page-wide module keys from pooled Workers so V8 can collect
-   *  unused NativeModules and reclaim WasmCodePointerTable slots. */
+  #pendingEvict = new Set();
+  #evictTimer = null;
+  #flushEvict() {
+    clearTimeout(this.#evictTimer);
+    this.#evictTimer = null;
+    if (!this.#pendingEvict.size) return;
+    const batch = [];
+    for (const k of this.#pendingEvict) {
+      if (this.#pageModules.has(k) || this.#unitModules.has(k) || this.#cgenModules.has(k)
+          || this.#lateModules.has(k) || this.#planModules.has(k)) continue;
+      batch.push(k);
+    }
+    this.#pendingEvict.clear();
+    if (!batch.length) return;
+    for (const w of this.#workers.values()) {
+      w.postMessage({ kind: 'droppedModules', keys: batch });
+    }
+  }
+  /** Drop evicted page-wide module keys from pooled and live Workers so V8 can
+   *  collect unused NativeModules and stay within its 4 GiB wasm code cap. */
   #evictPageKeys(keys) {
     if (!keys.length) return;
     for (const p of this.#warm) {
@@ -671,6 +689,13 @@ export class ProcessHost {
       let any = false;
       for (const k of keys) if (p[POOLED].delete(k)) any = true;
       if (any) p.postMessage({ kind: 'droppedModules', keys });
+    }
+    for (const k of keys) this.#pendingEvict.add(k);
+    if (this.#pendingEvict.size >= 16) {
+      this.#flushEvict();
+    } else if (!this.#evictTimer) {
+      this.#evictTimer = setTimeout(() => this.#flushEvict(), 250);
+      this.#evictTimer.unref?.();
     }
   }
   /** Unit module `key` to process `proc`'s live Workers but `from`. */
@@ -1211,6 +1236,9 @@ export class ProcessHost {
   #end() {
     clearTimeout(this.#recycleTimer);
     this.#recycled.length = 0;
+    clearTimeout(this.#evictTimer);
+    this.#evictTimer = null;
+    this.#pendingEvict.clear();
     for (const w of this.#workers.values()) w.terminate();
     this.#workers.clear();
     // Including the warm ones nobody claimed.
@@ -2043,18 +2071,25 @@ export class ProcessHost {
           }
           break;
         }
-        if (typeof m.key === 'string' && m.key.startsWith('late:') && !this.#lateModules.has(m.key)) {
-          this.#lateModules.set(m.key, m.mod);
-          this.#poolModule(m.key, m.mod);
-          const evicted = [];
-          while (this.#lateModules.size > LATE_PAGE_MODULES) {
-            const oldest = this.#lateModules.keys().next().value;
-            this.#lateModules.delete(oldest);
-            evicted.push(oldest);
+        if (typeof m.key === 'string' && m.key.startsWith('late:')) {
+          if (!this.#lateModules.has(m.key)) {
+            this.#lateModules.set(m.key, m.mod);
+            this.#poolModule(m.key, m.mod);
+            const evicted = [];
+            while (this.#lateModules.size > LATE_PAGE_MODULES) {
+              const oldest = this.#lateModules.keys().next().value;
+              this.#lateModules.delete(oldest);
+              evicted.push(oldest);
+            }
+            this.#evictPageKeys(evicted);
+            for (const [key, other] of this.#workers) {
+              if (other !== w && String(key).split(':')[0] === proc) other.postMessage({ kind: 'sharedModule', key: m.key, mod: m.mod });
+            }
           }
-          this.#evictPageKeys(evicted);
+          break;
         }
         if (typeof m.key === 'string' && m.key.startsWith('wasm:')) {
+          const isNew = !this.#pageModules.has(m.key);
           this.#pageModules.delete(m.key);
           this.#pageModules.set(m.key, m.mod);
           this.#poolModule(m.key, m.mod);
@@ -2068,6 +2103,12 @@ export class ProcessHost {
             evicted.push(oldest);
           }
           this.#evictPageKeys(evicted);
+          if (isNew) {
+            for (const [key, other] of this.#workers) {
+              if (other !== w && String(key).split(':')[0] === proc) other.postMessage({ kind: 'sharedModule', key: m.key, mod: m.mod });
+            }
+          }
+          break;
         }
         // A translation unit for the page's cache (`Gex#unitKey`): kept
         // for processes to come, not relayed -- the process's own Workers
