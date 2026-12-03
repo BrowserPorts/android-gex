@@ -1268,7 +1268,7 @@ fn shared_page_table(
         // be watched approaching the end. A range given again is below the
         // mark, and says nothing.
         {
-            let start = (gex_abi::DISPATCH_TABLES as u64 / 2)
+            let start = 4u64
                 * ((gex_abi::DISPATCH_TABLE_MAX_SLOTS / gex_abi::SLOTS_PER_PAGE) * gex_abi::SLOTS_PER_PAGE);
             let runtime = slot_space_top().saturating_sub(start).max(1);
             let tenth = |s: u64| s.saturating_sub(start) * 10 / runtime;

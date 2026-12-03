@@ -705,7 +705,7 @@ pub const DISPATCH_TABLE_MAX_SLOTS: u64 = 10_000_000;
 /// The cost is a `br_table` on the indirect-branch path only; direct branches
 /// use `return_call`. Set this to 1 and the emitter goes back to a single
 /// `return_call_indirect` with no selection at all.
-pub const DISPATCH_TABLES: usize = 8;
+pub const DISPATCH_TABLES: usize = 16;
 
 /// Bits of a directory entry that hold the slot; the top 8 hold the table
 /// index. Ten million needs 24 bits, so the table index is free in the `u32`.
@@ -844,7 +844,7 @@ pub const NEST_EXITS: u64 = RESERVED_END - 256;
 /// word the smallest over the process's stores): a unit's indirect call
 /// leaves for a slot at or above it rather than index past a table a lagging
 /// store has not grown yet.
-pub const BODY_LIMITS: u64 = RESERVED_END - 320;
+pub const BODY_LIMITS: u64 = RESERVED_END - 384;
 
 /// Body table 0's limit (`BODY_LIMITS[0]`), the name the browser shim used
 /// first.
@@ -1257,7 +1257,7 @@ pub mod exports {
     /// entries; see [`super::DISPATCH_TABLES`]. Table 0 keeps the bare name
     /// `dispatch` for compatibility and holds the miss span an unwritten
     /// directory entry of zero points at.
-    pub const DISPATCH_TABLE_N: [&str; 8] = [
+    pub const DISPATCH_TABLE_N: [&str; 16] = [
         "dispatch",
         "dispatch1",
         "dispatch2",
@@ -1266,6 +1266,14 @@ pub mod exports {
         "dispatch5",
         "dispatch6",
         "dispatch7",
+        "dispatch8",
+        "dispatch9",
+        "dispatch10",
+        "dispatch11",
+        "dispatch12",
+        "dispatch13",
+        "dispatch14",
+        "dispatch15",
     ];
 
     /// The name of dispatch table `i`.

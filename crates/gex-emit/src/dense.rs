@@ -54,8 +54,8 @@ pub const TABLES: usize = gex_abi::DISPATCH_TABLES - FIRST_TABLE;
 
 /// `[u32; TABLES]` in the reserved low region: the address of each dense
 /// table's slot map, or 0 for a classic table. Between `BODY_LIMITS`
-/// (RESERVED_END - 320, 32 bytes) and `NEST_EXITS` (RESERVED_END - 256).
-pub const MAPS: u64 = gex_abi::RESERVED_END - 288;
+/// (RESERVED_END - 384, 64 bytes) and `NEST_EXITS` (RESERVED_END - 256).
+pub const MAPS: u64 = gex_abi::RESERVED_END - 320;
 
 const _: () = {
     assert!(MAPS >= gex_abi::BODY_LIMITS + 4 * gex_abi::DISPATCH_TABLES as u64);

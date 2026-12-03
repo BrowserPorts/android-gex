@@ -1527,6 +1527,14 @@ const TABLE_NAMES = [
   'dispatch5',
   'dispatch6',
   'dispatch7',
+  'dispatch8',
+  'dispatch9',
+  'dispatch10',
+  'dispatch11',
+  'dispatch12',
+  'dispatch13',
+  'dispatch14',
+  'dispatch15',
 ];
 
 /** The tag on a bridge's table (cgen.rs `ALT_BRIDGE`): the other mode's. */
