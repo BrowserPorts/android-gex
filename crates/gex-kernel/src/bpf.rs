@@ -414,6 +414,19 @@ pub fn deserialize_prog(bytes: &[u8]) -> Result<Arc<crate::bpfprog::Prog>, Errno
     unsnap_prog(&mut r, &mut cx).map_err(|_| Errno::EINVAL)
 }
 
+pub fn serialize_object(o: &Object) -> Result<Vec<u8>, Errno> {
+    let mut w = crate::snap::W::new();
+    let mut ids = crate::snap::Ids::default();
+    snap_object(o, &mut w, &mut ids).map_err(|_| Errno::EINVAL)?;
+    Ok(w.into_bytes())
+}
+
+pub fn deserialize_object(bytes: &[u8]) -> Result<Object, Errno> {
+    let mut r = crate::snap::R::new(bytes);
+    let mut cx = LocalRestore { shared: BTreeMap::new() };
+    unsnap_object(&mut r, &mut cx).map_err(|_| Errno::EINVAL)
+}
+
 pub fn serialize_map(m: &Arc<Map>) -> Result<Vec<u8>, Errno> {
     let mut w = crate::snap::W::new();
     let mut ids = crate::snap::Ids::default();

@@ -5528,14 +5528,6 @@ impl PathIo<'_> {
                     self.view.mount_own(&target, mounted(Arc::new(crate::vfs::SelinuxFs::of_kernel())));
                     return Ok(0);
                 }
-                "bpf" => {
-                    if a[4] != 0 && !m.read_cstr(a[4], 4096)?.is_empty() {
-                        crate::bpf::say_once("bpffs mount options");
-                        return Err(Errno::EINVAL);
-                    }
-                    self.view.mount_own(&target, mounted(Arc::new(crate::vfs::BpfFs::new())));
-                    return Ok(0);
-                }
                 "binder" => {
                     let data = if a[4] == 0 { Vec::new() } else { m.read_cstr(a[4], 4096)? };
                     let max = crate::vfs::BinderFs::options(&String::from_utf8_lossy(&data))?;

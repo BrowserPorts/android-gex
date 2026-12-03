@@ -96,6 +96,12 @@ impl FileSystem for Subtree {
     fn fs_type(&self) -> &'static str {
         self.inner.fs_type()
     }
+    fn bpf_pin(&self, rel: &str, obj: crate::bpf::Object, mode: u32, uid: u32, gid: u32) -> Result<(), Errno> {
+        self.inner.bpf_pin(&self.at(rel), obj, mode, uid, gid)
+    }
+    fn bpf_get(&self, rel: &str) -> Result<crate::bpf::Object, Errno> {
+        self.inner.bpf_get(&self.at(rel))
+    }
     fn open(&self, path: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         self.inner.open(&self.at(path), flags, mode)
     }

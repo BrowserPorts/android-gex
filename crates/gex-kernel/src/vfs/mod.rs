@@ -1324,6 +1324,22 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// `BPF_OBJ_PIN` at `rel` within this filesystem.
+    fn bpf_pin(&self, rel: &str, obj: crate::bpf::Object, mode: u32, uid: u32, gid: u32) -> Result<(), Errno> {
+        self.bpf().ok_or(Errno::EPERM)?.pin(rel.trim_matches('/'), obj, mode, uid, gid)
+    }
+
+    /// `BPF_OBJ_GET` of `rel` within this filesystem.
+    fn bpf_get(&self, rel: &str) -> Result<crate::bpf::Object, Errno> {
+        match self.bpf() {
+            Some(bpf) => bpf.get(rel.trim_matches('/')),
+            None => {
+                self.metadata(rel)?;
+                Err(Errno::EACCES)
+            }
+        }
+    }
+
     /// Its type as `/proc/self/mountinfo` names it. tmpfs unless it says
     /// otherwise, as `statfs` answers for every one.
     fn fs_type(&self) -> &'static str {
@@ -3495,8 +3511,7 @@ impl Namespace {
     /// where that is not in a bpffs (`bpf_obj_do_pin`).
     pub fn bpf_pin(&self, path: &str, obj: crate::bpf::Object, mode: u32, uid: u32, gid: u32) -> Result<(), Errno> {
         let (fs, rel) = self.resolve(path)?;
-        let bpf = fs.bpf().ok_or(Errno::EPERM)?;
-        bpf.pin(rel.trim_matches('/'), obj, mode, uid, gid)
+        fs.bpf_pin(&rel, obj, mode, uid, gid)
     }
 
     /// `BPF_OBJ_GET` of `path` (its last name followed): the object pinned
@@ -3507,13 +3522,7 @@ impl Namespace {
             Some(found) => found,
             None => self.resolve(&abs)?,
         };
-        match fs.bpf() {
-            Some(bpf) => bpf.get(rel.trim_matches('/')),
-            None => {
-                fs.metadata(&rel)?;
-                Err(Errno::EACCES)
-            }
-        }
+        fs.bpf_get(&rel)
     }
 
     pub fn rmdir(&self, path: &str) -> Result<(), Errno> {

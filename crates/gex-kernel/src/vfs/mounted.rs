@@ -194,6 +194,12 @@ impl FileSystem for Mount {
     fn bpf(&self) -> Option<&super::bpffs::BpfFs> {
         self.fs.bpf()
     }
+    fn bpf_pin(&self, rel: &str, obj: crate::bpf::Object, mode: u32, uid: u32, gid: u32) -> Result<(), Errno> {
+        self.fs.bpf_pin(rel, obj, mode, uid, gid)
+    }
+    fn bpf_get(&self, rel: &str) -> Result<crate::bpf::Object, Errno> {
+        self.fs.bpf_get(rel)
+    }
     fn fs_type(&self) -> &'static str {
         self.fs.fs_type()
     }

@@ -143,6 +143,17 @@ pub struct MultiRemote {
         sid: u32,
     ) -> i32,
     pub handle_info: extern "C" fn(handle: i32, op: u32, arg: u32) -> i64,
+    pub bpf_pin: extern "C" fn(
+        fs_id: u32,
+        path: crate::PAddr,
+        path_len: u32,
+        blob: crate::PAddr,
+        blob_len: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> i32,
+    pub bpf_get: extern "C" fn(fs_id: u32, path: crate::PAddr, path_len: u32, out: crate::PAddr, cap: u32) -> i32,
 }
 
 static MULTI: OnceLock<MultiRemote> = OnceLock::new();
@@ -800,6 +811,38 @@ impl FileSystem for RemoteFs {
             return xattr_call_multi(m, self.fs_id, -1, path, op);
         }
         xattr_call(&self.remote, -1, path, op)
+    }
+
+    fn bpf_pin(&self, rel: &str, obj: crate::bpf::Object, mode: u32, uid: u32, gid: u32) -> Result<(), Errno> {
+        let Some(m) = MULTI.get() else {
+            return Err(Errno::EPERM);
+        };
+        let bytes = crate::bpf::serialize_object(&obj)?;
+        let (pa, pn) = at(rel.as_bytes());
+        let (ba, bn) = at(&bytes);
+        ok((m.bpf_pin)(self.fs_id, pa, pn, ba, bn, mode, uid, gid)).map(|_| ())
+    }
+
+    fn bpf_get(&self, rel: &str) -> Result<crate::bpf::Object, Errno> {
+        let Some(m) = MULTI.get() else {
+            self.metadata(rel)?;
+            return Err(Errno::EACCES);
+        };
+        let (pa, pn) = at(rel.as_bytes());
+        let mut cap = 65536usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let r = (m.bpf_get)(self.fs_id, pa, pn, buf.as_mut_ptr() as crate::PAddr, cap as u32);
+            if r < 0 {
+                return Err(Errno(-r));
+            }
+            let n = r as usize;
+            if n <= cap {
+                buf.truncate(n);
+                return crate::bpf::deserialize_object(&buf);
+            }
+            cap = n;
+        }
     }
 
     fn fileattr_get(&self, path: &str) -> Option<Result<(u32, u32), Errno>> {

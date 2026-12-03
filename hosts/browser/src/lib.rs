@@ -982,6 +982,17 @@ extern "C" {
         sid: u32,
     ) -> i32;
     fn k_mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64;
+    fn k_mfs_bpf_pin(
+        fs_id: u32,
+        path: gex_kernel::PAddr,
+        path_len: u32,
+        blob: gex_kernel::PAddr,
+        blob_len: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> i32;
+    fn k_mfs_bpf_get(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_cgroup_proc_file(pid: i32, out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_cgroup_proc_cgroups(out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_cgroup_group_of(pid: i32) -> u64;
@@ -2870,6 +2881,21 @@ extern "C" fn mfs_write_as(
 extern "C" fn mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64 {
     unsafe { k_mfs_handle_info(handle, op, arg) }
 }
+extern "C" fn mfs_bpf_pin(
+    fs_id: u32,
+    path: gex_kernel::PAddr,
+    path_len: u32,
+    blob: gex_kernel::PAddr,
+    blob_len: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> i32 {
+    unsafe { k_mfs_bpf_pin(fs_id, path, path_len, blob, blob_len, mode, uid, gid) }
+}
+extern "C" fn mfs_bpf_get(fs_id: u32, path: gex_kernel::PAddr, path_len: u32, out: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_mfs_bpf_get(fs_id, path, path_len, out, cap) }
+}
 
 fn remote_fs_ops() -> gex_kernel::vfs::remote::Remote {
     gex_kernel::vfs::remote::Remote {
@@ -3115,6 +3141,8 @@ fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
         meta_ex: mfs_meta_ex,
         write_as: mfs_write_as,
         handle_info: mfs_handle_info,
+        bpf_pin: mfs_bpf_pin,
+        bpf_get: mfs_bpf_get,
     });
     gex_kernel::vfs::set_remote_mounts(gex_kernel::vfs::RemoteMounts {
         pid: my_pid,

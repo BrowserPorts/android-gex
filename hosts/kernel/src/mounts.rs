@@ -238,6 +238,12 @@ pub extern "C" fn k_mnt_mount(
             gex_kernel::vfs::tracefs::instance()
         }
         "debugfs" => Arc::new(TmpFs::new()),
+        "bpf" => {
+            if !opts.is_empty() {
+                return -Errno::EINVAL.0;
+            }
+            Arc::new(gex_kernel::vfs::BpfFs::new())
+        }
         _ => return -Errno::ENODEV.0,
     };
     let wrapped = Mount::new(fs, &source, flags);
@@ -1124,6 +1130,63 @@ pub extern "C" fn k_mfs_handle_info(handle: i32, op: u32, arg: u32) -> i64 {
         8 => h.is_stream() as i64,
         _ => 0,
     }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn k_mfs_bpf_pin(
+    fs_id: u32,
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    blob: gex_kmem::PAddr,
+    blob_len: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> i32 {
+    let Some(fs) = fs_at(fs_id) else {
+        return -Errno::ENODEV.0;
+    };
+    let p = crate::path_of_raw(path, path_len);
+    let mut buf = vec![0u8; (blob_len as usize).min(16 * 1024 * 1024)];
+    if !buf.is_empty() {
+        unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), blob, buf.len() as u32) };
+    }
+    let obj = match gex_kernel::bpf::deserialize_object(&buf) {
+        Ok(o) => o,
+        Err(e) => return -e.0,
+    };
+    match fs.bpf_pin(&p, obj, mode, uid, gid) {
+        Ok(()) => 0,
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_mfs_bpf_get(
+    fs_id: u32,
+    path: gex_kmem::PAddr,
+    path_len: u32,
+    out: gex_kmem::PAddr,
+    cap: u32,
+) -> i32 {
+    let Some(fs) = fs_at(fs_id) else {
+        return -Errno::ENODEV.0;
+    };
+    let p = crate::path_of_raw(path, path_len);
+    let obj = match fs.bpf_get(&p) {
+        Ok(o) => o,
+        Err(e) => return -e.0,
+    };
+    let bytes = match gex_kernel::bpf::serialize_object(&obj) {
+        Ok(b) => b,
+        Err(e) => return -e.0,
+    };
+    let n = bytes.len().min(cap as usize);
+    if n > 0 {
+        unsafe { gex_kmem::push_checked(out, bytes.as_ptr(), n as u32) };
+    }
+    bytes.len() as i32
 }
 
 // -- cross-worker BPF store & cgroup BPF hooks -------------------------------
