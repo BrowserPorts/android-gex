@@ -5513,7 +5513,7 @@ impl PathIo<'_> {
         let mounted = |fs: Arc<dyn crate::vfs::FileSystem>| crate::vfs::mounted::Mount::new(fs, &source, a[3]);
         if crate::vfs::has_remote_mounts() {
             match fstype.as_str() {
-                "tmpfs" | "ramfs" | "devtmpfs" | "devfs" | "cgroup" | "tracefs" => {
+                "tmpfs" | "ramfs" | "devtmpfs" | "devfs" | "cgroup" | "tracefs" | "bpf" => {
                     let options = if a[4] == 0 { String::new() } else { String::from_utf8_lossy(&m.read_cstr(a[4], 4096)?).into_owned() };
                     return self.view.mount_remote(&target, &fstype, &source, a[3], &options, false).map(|()| 0);
                 }
