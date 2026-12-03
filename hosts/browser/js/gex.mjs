@@ -5107,7 +5107,9 @@ export class Gex {
     for (const k of keys ?? []) {
       if (typeof k !== 'string') continue;
       this.#sharedModules.delete(k);
-      this.#deadKeys.add(k);
+      if (!/^(?:u|wasm|cgen|cold|late|plan):/.test(k)) {
+        this.#deadKeys.add(k);
+      }
     }
   }
 

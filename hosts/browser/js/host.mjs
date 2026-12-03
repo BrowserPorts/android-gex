@@ -654,7 +654,27 @@ export class ProcessHost {
     this.#cgenModules.set(key, mod);
     this.#cgenToProc(key, mod, proc, from);
     this.#poolModule(key, mod);
-    while (this.#cgenModules.size > UNIT_PAGE_MODULES) this.#cgenModules.delete(this.#cgenModules.keys().next().value);
+    const evicted = [];
+    while (this.#cgenModules.size > UNIT_PAGE_MODULES) {
+      const oldest = this.#cgenModules.keys().next().value;
+      this.#cgenModules.delete(oldest);
+      evicted.push(oldest);
+    }
+    this.#evictPageKeys(evicted);
+  }
+  /** Drop evicted page-wide module keys from pooled and active Workers so V8
+   *  can collect unused NativeModules and reclaim WasmCodePointerTable slots. */
+  #evictPageKeys(keys) {
+    if (!keys.length) return;
+    for (const p of this.#warm) {
+      if (!p[POOLED]) continue;
+      let any = false;
+      for (const k of keys) if (p[POOLED].delete(k)) any = true;
+      if (any) p.postMessage({ kind: 'droppedModules', keys });
+    }
+    for (const other of this.#workers.values()) {
+      other.postMessage({ kind: 'droppedModules', keys });
+    }
   }
   /** Unit module `key` to process `proc`'s live Workers but `from`. */
   #cgenToProc(key, mod, proc, from = null) {
@@ -1951,11 +1971,7 @@ export class ProcessHost {
           if (other !== w && String(key).split(':')[0] === proc) other.postMessage({ kind: 'droppedModules', keys });
         }
         if (units.length) {
-          for (const p of this.#warm) {
-            if (!p[POOLED]) continue;
-            for (const k of units) p[POOLED].delete(k);
-            p.postMessage({ kind: 'droppedModules', keys: units });
-          }
+          this.#evictPageKeys(units);
         }
         break;
       }
@@ -2015,7 +2031,13 @@ export class ProcessHost {
           if (!this.#planModules.has(m.key)) {
             this.#planModules.set(m.key, m.mod);
             this.#poolModule(m.key, m.mod);
-            while (this.#planModules.size > PLAN_PAGE_MODULES) this.#planModules.delete(this.#planModules.keys().next().value);
+            const evicted = [];
+            while (this.#planModules.size > PLAN_PAGE_MODULES) {
+              const oldest = this.#planModules.keys().next().value;
+              this.#planModules.delete(oldest);
+              evicted.push(oldest);
+            }
+            this.#evictPageKeys(evicted);
             // and to the process's live Workers, which install the same
             // modules (not into its module cache, whose count it would take)
             for (const [key, other] of this.#workers) {
@@ -2027,7 +2049,13 @@ export class ProcessHost {
         if (typeof m.key === 'string' && m.key.startsWith('late:') && !this.#lateModules.has(m.key)) {
           this.#lateModules.set(m.key, m.mod);
           this.#poolModule(m.key, m.mod);
-          while (this.#lateModules.size > LATE_PAGE_MODULES) this.#lateModules.delete(this.#lateModules.keys().next().value);
+          const evicted = [];
+          while (this.#lateModules.size > LATE_PAGE_MODULES) {
+            const oldest = this.#lateModules.keys().next().value;
+            this.#lateModules.delete(oldest);
+            evicted.push(oldest);
+          }
+          this.#evictPageKeys(evicted);
         }
         if (typeof m.key === 'string' && m.key.startsWith('wasm:')) {
           this.#pageModules.delete(m.key);
@@ -2035,24 +2063,36 @@ export class ProcessHost {
           this.#poolModule(m.key, m.mod);
           let bytes = 0;
           for (const k of this.#pageModules.keys()) bytes += keyBytes(k);
+          const evicted = [];
           while (this.#pageModules.size > 1 && (this.#pageModules.size > PAGE_MODULES || bytes > PAGE_MODULE_BYTES)) {
             const oldest = this.#pageModules.keys().next().value;
             bytes -= keyBytes(oldest);
             this.#pageModules.delete(oldest);
+            evicted.push(oldest);
           }
+          this.#evictPageKeys(evicted);
         }
         // A translation unit for the page's cache (`Gex#unitKey`): kept
         // for processes to come, not relayed -- the process's own Workers
         // share it by its content key.
         if (typeof m.key === 'string' && m.key.startsWith('u:')) {
-          if (this.#extra?.unitCache && !this.#unitModules.has(m.key)) {
-            this.#unitModules.set(m.key, m.mod);
-            this.#poolModule(m.key, m.mod);
-            this.#unitBytes += Number(m.key.split(':')[1]);
-            while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > RELAY_MODULES) && this.#unitModules.size > 1) {
-              const oldest = this.#unitModules.keys().next().value;
-              this.#unitBytes -= Number(oldest.split(':')[1]);
-              this.#unitModules.delete(oldest);
+          if (this.#extra?.unitCache) {
+            if (this.#unitModules.has(m.key)) {
+              const prev = this.#unitModules.get(m.key);
+              this.#unitModules.delete(m.key);
+              this.#unitModules.set(m.key, prev);
+            } else {
+              this.#unitModules.set(m.key, m.mod);
+              this.#poolModule(m.key, m.mod);
+              this.#unitBytes += Number(m.key.split(':')[1]);
+              const evicted = [];
+              while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > UNIT_PAGE_MODULES) && this.#unitModules.size > 1) {
+                const oldest = this.#unitModules.keys().next().value;
+                this.#unitBytes -= Number(oldest.split(':')[1]);
+                this.#unitModules.delete(oldest);
+                evicted.push(oldest);
+              }
+              this.#evictPageKeys(evicted);
             }
           }
           break;
