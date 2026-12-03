@@ -158,9 +158,9 @@ if [ "$INSERT_SEED" = "1" ]; then
 fi
 
 if [ "$USE_WASM_CACHE" = "1" ]; then
-    exec "$NODE_BIN" ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
+    exec "$NODE_BIN" --expose-gc ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
         --import "$HERE/wasm-cache-preload.mjs" --no-liftoff --no-wasm-lazy-compilation \
         "$ROOT/hosts/browser/js/run-node.mjs" "$@"
 fi
-exec "$NODE_BIN" ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
+exec "$NODE_BIN" --expose-gc ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
     "$ROOT/hosts/browser/js/run-node.mjs" "$@"

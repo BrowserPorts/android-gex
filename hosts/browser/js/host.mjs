@@ -1755,9 +1755,14 @@ export class ProcessHost {
       this.#stacksFree.push(slice);
     }
     // Not the other flavour's: the pool is the page flavour's (`#other`).
-    if (reuse && !this.#foreign(key) && this.#giveBack(w)) return;
-    w.terminate();
+    const reused = reuse && !this.#foreign(key) && this.#giveBack(w);
+    if (!reused) w.terminate();
+    // Periodically collect on the main thread so dead NativeModules dropped
+    // from #moduleCache are reclaimed before V8's small JS heap triggers GC.
+    if (!left.length && (++this.#endedCount & 15) === 0) globalThis.gc?.();
   }
+
+  #endedCount = 0;
 
   /** Keep an exited process's zeroed memory for a fork child, dropping the
    *  oldest past RECYCLE_COUNT or RECYCLE_BYTES, and all of them once

@@ -1823,6 +1823,8 @@ async function handle(msg) {
     });
     // The trap abandoned this instance's stack; its slot is free for the next.
     gex?.releaseWorker?.(true);
+  } finally {
+    workerGex = null;
   }
 }
 
@@ -1843,6 +1845,10 @@ const handed = await (async () => {
 })();
 
 port.post({ kind: 'ready' });
+// After a reset, the previous workerMain closure (and its Gex + 64 GiB
+// WebAssembly.Memory) is now unreachable; collect on the next turn while
+// this Worker waits in the pool so idle Workers don't pin dead RSS.
+if (carry && typeof globalThis.gc === 'function') setTimeout(() => globalThis.gc(), 0);
 
 // The bridges every process of a page sets up before it runs (GL, Wayland,
 // network), loaded now, while this Worker waits in the host's pool: imported
