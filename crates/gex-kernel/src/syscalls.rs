@@ -1995,6 +1995,14 @@ impl FdIo<'_> {
         }
         let raw = m.read_cstr(name, 249)?;
         let name = String::from_utf8_lossy(&raw).into_owned();
+        // WebAssembly linear memory has no MMU page aliasing, so ART's dual-view
+        // JIT memfd (two MAP_SHARED views of one memfd written in RW and read in
+        // RO/RX without syscalls) cannot stay coherent. Returning ENOSYS here
+        // makes ART cleanly fall back to its single-view JIT memory region.
+        #[cfg(target_arch = "wasm32")]
+        if matches!(name.as_str(), "jit-cache" | "jit-zygote-cache") {
+            return Err(Errno::ENOSYS);
+        }
         let memfd = Arc::new(unix::MemFd::new(&name));
         let handle: Arc<dyn crate::vfs::FileHandle> = memfd;
         // read-write, as F_GETFL says (and as a fork's child rebuilds it)
