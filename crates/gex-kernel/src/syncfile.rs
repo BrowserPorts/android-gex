@@ -81,6 +81,52 @@ impl SyncFile {
     pub fn open(self) -> Arc<crate::file::OpenFile> {
         crate::file::OpenFile::new(Arc::new(self), "anon_inode:sync_file".into(), crate::fs::oflags::O_RDONLY, true, false)
     }
+
+    /// Encode this sync file without whitespace for cross-process fd transfer.
+    pub fn describe(&self) -> String {
+        let hex = |s: &str| {
+            let mut out = String::with_capacity(s.len() * 2);
+            for b in s.as_bytes() {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        };
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.fence.context,
+            self.fence.seqno,
+            self.fence.timestamp_ns,
+            hex(&self.fence.driver),
+            hex(&self.fence.timeline),
+            hex(&self.user_name),
+        )
+    }
+
+    /// Decode what [`Self::describe`] produced.
+    pub fn from_desc(s: &str) -> Option<SyncFile> {
+        let mut parts = s.split(':');
+        let context = parts.next()?.parse::<u64>().ok()?;
+        let seqno = parts.next()?.parse::<u64>().ok()?;
+        let timestamp_ns = parts.next()?.parse::<u64>().ok()?;
+        let unhex = |h: &str| -> Option<String> {
+            if h.len() % 2 != 0 {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(h.len() / 2);
+            for i in (0..h.len()).step_by(2) {
+                bytes.push(u8::from_str_radix(&h[i..i + 2], 16).ok()?);
+            }
+            String::from_utf8(bytes).ok()
+        };
+        let driver = unhex(parts.next()?)?;
+        let timeline = unhex(parts.next()?)?;
+        let user_name = unhex(parts.next()?)?;
+        Some(SyncFile {
+            fence: Fence { driver, timeline, context, seqno, timestamp_ns },
+            user_name,
+        })
+    }
 }
 
 fn truncate(s: &str, n: usize) -> String {

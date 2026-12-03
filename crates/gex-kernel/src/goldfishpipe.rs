@@ -66,6 +66,10 @@ pub trait Service: Send {
     fn hung_up(&self) -> bool {
         false
     }
+    /// Opaque host pipe handle (for cross-process fd transfer on wasm hosts).
+    fn host_handle(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The services the host gives by name (the emulator's
@@ -107,6 +111,12 @@ pub fn open(node: crate::vfs::devices::NodeMeta) -> Result<Arc<dyn FileHandle>, 
         return Err(Errno::ENXIO);
     }
     Ok(Arc::new(Pipe { state: Mutex::new(State::Connecting(Vec::new())), queue: crate::wait::Queue::new(), node }))
+}
+
+/// Adopt an already-connected host service into a `Pipe` handle (e.g. received
+/// over Binder or inherited across fork).
+pub fn from_service(svc: Box<dyn Service>, node: crate::vfs::devices::NodeMeta) -> Arc<dyn FileHandle> {
+    Arc::new(Pipe { state: Mutex::new(State::Host(svc)), queue: crate::wait::Queue::new(), node })
 }
 
 fn say_once(what: &str) {
@@ -162,9 +172,20 @@ impl Pipe {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    pub fn host_handle(&self) -> Option<u32> {
+        match &*self.lock() {
+            State::Host(svc) => svc.host_handle(),
+            _ => None,
+        }
+    }
 }
 
 impl FileHandle for Pipe {
+    fn as_goldfish_pipe(self: Arc<Self>) -> Option<Arc<Self>> {
+        Some(self)
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> SysResult {
         if buf.is_empty() {
             return Ok(0);

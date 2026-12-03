@@ -2740,6 +2740,193 @@ pub extern "C" fn k_sysctl_set(id: u32, value: i64) -> i32 {
     }
 }
 
+/// Shared `/dev/goldfish_address_space` open state across Workers so buffer fds
+/// passed over Binder keep their own/claimed blocks and host allocator state.
+struct GasOpen {
+    refs: u32,
+    own: Vec<(u64, u64)>,
+    shared: Vec<(u64, u64)>,
+    context: u32,
+}
+
+#[derive(Default)]
+struct GasTable {
+    next_id: u32,
+    opens: std::collections::HashMap<u32, GasOpen>,
+    /// Blocks by offset: `(size, host_allocated)` for `HostMemoryAllocator`.
+    host_blocks: std::collections::HashMap<u64, (u64, bool)>,
+}
+
+fn gas_table() -> &'static Mutex<GasTable> {
+    static T: std::sync::OnceLock<Mutex<GasTable>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_open() -> u32 {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    t.next_id = t.next_id.wrapping_add(1).max(1);
+    let id = t.next_id;
+    t.opens.insert(id, GasOpen { refs: 1, own: Vec::new(), shared: Vec::new(), context: 0 });
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_dup(id: u32) -> i32 {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(o) = t.opens.get_mut(&id) {
+        o.refs = o.refs.saturating_add(1);
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_close(id: u32, out_offs: gex_kmem::PAddr, cap: u32) -> i32 {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(o) = t.opens.get_mut(&id) else {
+        return 0;
+    };
+    o.refs = o.refs.saturating_sub(1);
+    if o.refs > 0 {
+        return 0;
+    }
+    let Some(o) = t.opens.remove(&id) else {
+        return 0;
+    };
+    let mut offs = Vec::with_capacity(o.own.len());
+    for (off, _) in o.own {
+        t.host_blocks.remove(&off);
+        offs.push(off);
+    }
+    let n = offs.len().min(cap as usize);
+    if n > 0 {
+        let mut bytes = Vec::with_capacity(n * 8);
+        for &off in &offs[..n] {
+            bytes.extend_from_slice(&off.to_le_bytes());
+        }
+        unsafe { gex_kmem::push_checked(out_offs, bytes.as_ptr(), bytes.len() as u32) };
+    }
+    n as i32
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_add_own(id: u32, off: u64, size: u64) {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(o) = t.opens.get_mut(&id) {
+        o.own.push((off, size));
+    }
+    t.host_blocks.insert(off, (size, false));
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_del_own(id: u32, off: u64) -> i32 {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(o) = t.opens.get_mut(&id) else {
+        return -6;
+    };
+    let Some(pos) = o.own.iter().position(|&(b, _)| b == off) else {
+        return -6;
+    };
+    o.own.swap_remove(pos);
+    t.host_blocks.remove(&off);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_claim(id: u32, off: u64, size: u64, unclaim: u32) -> i32 {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(o) = t.opens.get_mut(&id) else {
+        return -6;
+    };
+    if unclaim != 0 {
+        let Some(pos) = o.shared.iter().position(|&(b, _)| b == off) else {
+            return -6;
+        };
+        o.shared.swap_remove(pos);
+    } else {
+        o.shared.push((off, size));
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_may_map(id: u32, off: u64, end: u64) -> i32 {
+    let t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(o) = t.opens.get(&id) else {
+        return 0;
+    };
+    let inside = |l: &[(u64, u64)]| l.iter().any(|&(b, s)| off >= b && end <= b + s);
+    if inside(&o.own) || inside(&o.shared) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn k_gas_ping(id: u32, off: u64, size: u64, meta: u64) -> u64 {
+    const HOST_MEMORY_ALLOCATOR: u32 = 5;
+    const ALLOCATE: u64 = 1;
+    const UNALLOCATE: u64 = 2;
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ctx) = t.opens.get(&id).map(|o| o.context) else {
+        return u64::MAX;
+    };
+    if ctx == 0 {
+        if meta == HOST_MEMORY_ALLOCATOR as u64 {
+            if let Some(o) = t.opens.get_mut(&id) {
+                o.context = HOST_MEMORY_ALLOCATOR;
+            }
+            0
+        } else {
+            u64::MAX
+        }
+    } else if ctx == HOST_MEMORY_ALLOCATOR {
+        let Some((blk_size, host)) = t.host_blocks.get_mut(&off) else {
+            return u64::MAX;
+        };
+        match meta {
+            ALLOCATE if size <= *blk_size && !*host => {
+                *host = true;
+                0
+            }
+            UNALLOCATE if *host => {
+                *host = false;
+                0
+            }
+            _ => u64::MAX,
+        }
+    } else {
+        u64::MAX
+    }
+}
+
+/// Cross-worker reference counts for host `gex_node_gl` gfxstream pipes (such
+/// as `refcount` pipes passed over Binder alongside graphics buffers).
+fn gfxpipe_refs() -> &'static Mutex<std::collections::HashMap<u32, u32>> {
+    static R: std::sync::OnceLock<Mutex<std::collections::HashMap<u32, u32>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+#[no_mangle]
+pub extern "C" fn k_gfxpipe_ref(handle: u32) {
+    let mut map = gfxpipe_refs().lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(handle).or_insert(0) += 1;
+}
+
+#[no_mangle]
+pub extern "C" fn k_gfxpipe_unref(handle: u32) -> u32 {
+    let mut map = gfxpipe_refs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = map.get_mut(&handle) {
+        *n = n.saturating_sub(1);
+        let rem = *n;
+        if rem == 0 {
+            map.remove(&handle);
+        }
+        rem
+    } else {
+        0
+    }
+}
+
 /// What a process has used, said by the process itself
 /// (`ProcTable::set_usage`).
 #[no_mangle]

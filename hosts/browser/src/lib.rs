@@ -527,6 +527,16 @@ extern "C" {
     fn k_selinux_lookup(sid: u32, force: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_sysctl_get(id: u32) -> i64;
     fn k_sysctl_set(id: u32, value: i64) -> i32;
+    fn k_gas_open() -> u32;
+    fn k_gas_dup(id: u32) -> i32;
+    fn k_gas_close(id: u32, out_offs: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_gas_add_own(id: u32, off: u64, size: u64);
+    fn k_gas_del_own(id: u32, off: u64) -> i32;
+    fn k_gas_claim(id: u32, off: u64, size: u64, unclaim: u32) -> i32;
+    fn k_gas_may_map(id: u32, off: u64, end: u64) -> i32;
+    fn k_gas_ping(id: u32, off: u64, size: u64, meta: u64) -> u64;
+    fn k_gfxpipe_ref(handle: u32);
+    fn k_gfxpipe_unref(handle: u32) -> u32;
     fn k_proc_set_usage(pid: i32, cpu_ns: u64, rss: u64, vsize: u64, start_ns: u64);
     fn k_proc_add_task_cpu(tid: i32, ns: u64);
     fn k_proc_set_task_name(tid: i32, at: gex_kernel::PAddr, len: u32);
@@ -1499,6 +1509,16 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
         get: r_sysctl_get,
         set: r_sysctl_set,
     });
+    gex_kernel::goldfishas::set_remote(gex_kernel::goldfishas::Remote {
+        open: r_gas_open,
+        dup: r_gas_dup,
+        close: r_gas_close,
+        add_own: r_gas_add_own,
+        del_own: r_gas_del_own,
+        claim: r_gas_claim,
+        may_map: r_gas_may_map,
+        ping: r_gas_ping,
+    });
     Some(Arc::new(gex_kernel::proc::ProcTable::shared(
         gex_kernel::proc::Remote {
             queue: r_queue,
@@ -1583,6 +1603,42 @@ extern "C" fn r_sysctl_get(id: u32) -> i64 {
 }
 extern "C" fn r_sysctl_set(id: u32, value: i64) -> i32 {
     unsafe { k_sysctl_set(id, value) }
+}
+extern "C" fn r_gas_open() -> u32 {
+    unsafe { k_gas_open() }
+}
+extern "C" fn r_gas_dup(id: u32) -> i32 {
+    unsafe { k_gas_dup(id) }
+}
+extern "C" fn r_gas_close(id: u32, out_offs: gex_kernel::PAddr, cap: u32) -> i32 {
+    unsafe { k_gas_close(id, out_offs, cap) }
+}
+extern "C" fn r_gas_add_own(id: u32, off: u64, size: u64) {
+    unsafe { k_gas_add_own(id, off, size) }
+}
+extern "C" fn r_gas_del_own(id: u32, off: u64) -> i32 {
+    unsafe { k_gas_del_own(id, off) }
+}
+extern "C" fn r_gas_claim(id: u32, off: u64, size: u64, unclaim: u32) -> i32 {
+    unsafe { k_gas_claim(id, off, size, unclaim) }
+}
+extern "C" fn r_gas_may_map(id: u32, off: u64, end: u64) -> i32 {
+    unsafe { k_gas_may_map(id, off, end) }
+}
+extern "C" fn r_gas_ping(id: u32, off: u64, size: u64, meta: u64) -> u64 {
+    unsafe { k_gas_ping(id, off, size, meta) }
+}
+pub(crate) fn gfxpipe_ref(handle: u32) {
+    if unsafe { k_present() } != 0 {
+        unsafe { k_gfxpipe_ref(handle) };
+    }
+}
+pub(crate) fn gfxpipe_unref(handle: u32) -> u32 {
+    if unsafe { k_present() } != 0 {
+        unsafe { k_gfxpipe_unref(handle) }
+    } else {
+        0
+    }
 }
 
 extern "C" fn r_queue(pid: i32) -> u32 {
@@ -12042,6 +12098,22 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
     if let Some(bf) = Arc::clone(&file.handle).as_binder() {
         return bf.dup_id().map(|id| format!("binder:{id}"));
     }
+    if let Some(gas) = Arc::clone(&file.handle).as_goldfish_as() {
+        if let Some(id) = gas.remote_id() {
+            if unsafe { k_gas_dup(id) } == 0 {
+                return Some(format!("gas:{id}"));
+            }
+        }
+    }
+    if let Some(gp) = Arc::clone(&file.handle).as_goldfish_pipe() {
+        if let Some(h) = gp.host_handle() {
+            gfxpipe_ref(h);
+            return Some(format!("gpipe:{h}"));
+        }
+    }
+    if let Some(sf) = Arc::clone(&file.handle).as_syncfile() {
+        return Some(format!("syncfile:{}", sf.describe()));
+    }
     if let Some(set) = Arc::clone(&file.handle).as_epoll() {
         let key = Arc::as_ptr(&file.handle) as *const () as usize;
         return Some(format!("epoll:{key}:{}", set.describe()));
@@ -12284,6 +12356,53 @@ fn rebuild_carried(
             true,
             true,
         )
+    } else if let Some(id) = path.strip_prefix("gas:").and_then(|v| v.parse::<u32>().ok()) {
+        OpenFile::new(
+            gex_kernel::goldfishas::from_remote(
+                id,
+                Arc::new(|| gex_kernel::vfs::Metadata {
+                    file_type: gex_kernel::vfs::FileType::CharDevice,
+                    size: 0,
+                    mode: 0o666,
+                    ino: 1,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: (10 << 8) | gex_kernel::goldfishas::MISC_MINOR as u64,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                }),
+            ),
+            "/dev/goldfish_address_space".to_string(),
+            flags,
+            true,
+            true,
+        )
+    } else if let Some(h) = path.strip_prefix("gpipe:").and_then(|v| v.parse::<u32>().ok()) {
+        OpenFile::new(
+            gex_kernel::goldfishpipe::from_service(
+                gfxstream::adopt_pipe(h),
+                Arc::new(|| gex_kernel::vfs::Metadata {
+                    file_type: gex_kernel::vfs::FileType::CharDevice,
+                    size: 0,
+                    mode: 0o666,
+                    ino: 1,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: (10 << 8) | gex_kernel::goldfishpipe::MISC_MINOR as u64,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                }),
+            ),
+            "/dev/goldfish_pipe_dprctd".to_string(),
+            flags,
+            true,
+            true,
+        )
+    } else if let Some(rest) = path.strip_prefix("syncfile:") {
+        let sf = gex_kernel::syncfile::SyncFile::from_desc(rest).ok_or("bad syncfile")?;
+        sf.open()
     } else if let Some((id, name)) = path.strip_prefix('#').and_then(|v| {
         let (id, name) = v.split_once(':').unwrap_or((v, ""));
         Some((id.parse::<i32>().ok()?, name))

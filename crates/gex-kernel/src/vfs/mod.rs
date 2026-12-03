@@ -871,6 +871,14 @@ pub trait FileHandle: Send + Sync + std::fmt::Debug {
     fn as_goldfish_sync(self: Arc<Self>) -> Option<Arc<crate::goldfishsync::Timeline>> {
         None
     }
+    /// A goldfish address space open ([`crate::goldfishas`]).
+    fn as_goldfish_as(self: Arc<Self>) -> Option<Arc<crate::goldfishas::AddressSpace>> {
+        None
+    }
+    /// A goldfish pipe ([`crate::goldfishpipe`]).
+    fn as_goldfish_pipe(self: Arc<Self>) -> Option<Arc<crate::goldfishpipe::Pipe>> {
+        None
+    }
     /// A sync file ([`crate::syncfile`]).
     fn as_syncfile(self: Arc<Self>) -> Option<Arc<crate::syncfile::SyncFile>> {
         None

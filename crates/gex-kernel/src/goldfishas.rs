@@ -88,6 +88,27 @@ pub fn set_host(h: Box<dyn Host>) -> bool {
     HOST.set(h).is_ok()
 }
 
+/// Optional remote state hooks so multi-worker hosts share an open
+/// `/dev/goldfish_address_space` descriptor (its own/claimed blocks and
+/// host memory allocator state) across processes (e.g. over Binder).
+#[derive(Clone, Copy)]
+pub struct Remote {
+    pub open: extern "C" fn() -> u32,
+    pub dup: extern "C" fn(id: u32) -> i32,
+    pub close: extern "C" fn(id: u32, out_offs: crate::PAddr, cap: u32) -> i32,
+    pub add_own: extern "C" fn(id: u32, off: u64, size: u64),
+    pub del_own: extern "C" fn(id: u32, off: u64) -> i32,
+    pub claim: extern "C" fn(id: u32, off: u64, size: u64, unclaim: u32) -> i32,
+    pub may_map: extern "C" fn(id: u32, off: u64, end: u64) -> i32,
+    pub ping: extern "C" fn(id: u32, off: u64, size: u64, meta: u64) -> u64,
+}
+
+static REMOTE: OnceLock<Remote> = OnceLock::new();
+
+pub fn set_remote(r: Remote) {
+    let _ = REMOTE.set(r);
+}
+
 /// Whether the kernel has the device.
 pub fn present() -> bool {
     crate::vsock::enabled()
@@ -182,6 +203,7 @@ struct Open {
 
 pub struct AddressSpace {
     handle: u32,
+    remote: bool,
     open: Mutex<Open>,
     node: crate::vfs::devices::NodeMeta,
 }
@@ -197,7 +219,22 @@ pub fn open(node: crate::vfs::devices::NodeMeta) -> Result<Arc<dyn FileHandle>, 
     if !present() {
         return Err(Errno::ENXIO);
     }
-    Ok(Arc::new(AddressSpace { handle: gen_handle(), open: Mutex::new(Open::default()), node }))
+    if let Some(r) = REMOTE.get() {
+        let handle = (r.open)();
+        return Ok(Arc::new(AddressSpace { handle, remote: true, open: Mutex::new(Open::default()), node }));
+    }
+    Ok(Arc::new(AddressSpace { handle: gen_handle(), remote: false, open: Mutex::new(Open::default()), node }))
+}
+
+/// Wrap an already-referenced remote open id (received via Binder / fork).
+pub fn from_remote(handle: u32, node: crate::vfs::devices::NodeMeta) -> Arc<dyn FileHandle> {
+    Arc::new(AddressSpace { handle, remote: true, open: Mutex::new(Open::default()), node })
+}
+
+impl AddressSpace {
+    pub fn remote_id(&self) -> Option<u32> {
+        self.remote.then_some(self.handle)
+    }
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -232,7 +269,11 @@ impl AddressSpace {
                     a.blocks.insert(off, Arc::new(Block { size, data: Mutex::new(vec![0; size as usize]), host: Mutex::new(false) }));
                     off
                 };
-                lock(&self.open).own.push((off, size));
+                if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+                    (r.add_own)(self.handle, off, size);
+                } else {
+                    lock(&self.open).own.push((off, size));
+                }
                 k[0..8].copy_from_slice(&size.to_le_bytes());
                 k[8..16].copy_from_slice(&off.to_le_bytes());
                 k[16..24].copy_from_slice(&(AREA_BASE + off).to_le_bytes());
@@ -240,10 +281,15 @@ impl AddressSpace {
             }
             DEALLOCATE_BLOCK => {
                 let off = u64_at(k, 0);
-                let mut o = lock(&self.open);
-                let i = o.own.iter().position(|&(b, _)| b == off).ok_or(Errno::ENXIO)?;
-                o.own.swap_remove(i);
-                drop(o);
+                if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+                    if (r.del_own)(self.handle, off) < 0 {
+                        return Err(Errno::ENXIO);
+                    }
+                } else {
+                    let mut o = lock(&self.open);
+                    let i = o.own.iter().position(|&(b, _)| b == off).ok_or(Errno::ENXIO)?;
+                    o.own.swap_remove(i);
+                }
                 lock(area()).blocks.remove(&off);
                 if let Some(h) = HOST.get() {
                     h.free_block(off);
@@ -251,14 +297,25 @@ impl AddressSpace {
                 Ok(())
             }
             CLAIM_SHARED => {
-                lock(&self.open).shared.push((u64_at(k, 0), u64_at(k, 8)));
+                let (off, size) = (u64_at(k, 0), u64_at(k, 8));
+                if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+                    let _ = (r.claim)(self.handle, off, size, 0);
+                } else {
+                    lock(&self.open).shared.push((off, size));
+                }
                 Ok(())
             }
             UNCLAIM_SHARED => {
                 let off = u64_at(k, 0);
-                let mut o = lock(&self.open);
-                let i = o.shared.iter().position(|&(b, _)| b == off).ok_or(Errno::ENXIO)?;
-                o.shared.swap_remove(i);
+                if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+                    if (r.claim)(self.handle, off, 0, 1) < 0 {
+                        return Err(Errno::ENXIO);
+                    }
+                } else {
+                    let mut o = lock(&self.open);
+                    let i = o.shared.iter().position(|&(b, _)| b == off).ok_or(Errno::ENXIO)?;
+                    o.shared.swap_remove(i);
+                }
                 Ok(())
             }
             PING | PING_WITH_DATA => {
@@ -277,6 +334,10 @@ impl AddressSpace {
 
     /// `AddressSpaceDeviceState::ping`: the answer in `metadata`.
     fn ping(&self, phys: u64, size: u64, metadata: u64) -> u64 {
+        if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+            let off = phys.checked_sub(AREA_BASE).unwrap_or(u64::MAX);
+            return (r.ping)(self.handle, off, size, metadata);
+        }
         let mut o = lock(&self.open);
         match o.context {
             None => {
@@ -351,6 +412,24 @@ impl AddressSpace {
 impl Drop for AddressSpace {
     /// `as_release`: the host handle and the open's own blocks go.
     fn drop(&mut self) {
+        if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+            let mut offs = [0u64; 1024];
+            let n = (r.close)(self.handle, offs.as_mut_ptr() as crate::PAddr, offs.len() as u32);
+            if n > 0 {
+                let count = (n as usize).min(offs.len());
+                let mut a = lock(area());
+                for &off in &offs[..count] {
+                    a.blocks.remove(&off);
+                }
+                drop(a);
+                if let Some(h) = HOST.get() {
+                    for &off in &offs[..count] {
+                        h.free_block(off);
+                    }
+                }
+            }
+            return;
+        }
         let own = std::mem::take(&mut lock(&self.open).own);
         let mut a = lock(area());
         for (off, _) in &own {
@@ -366,6 +445,10 @@ impl Drop for AddressSpace {
 }
 
 impl FileHandle for AddressSpace {
+    fn as_goldfish_as(self: Arc<Self>) -> Option<Arc<Self>> {
+        Some(self)
+    }
+
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> SysResult {
         Err(Errno::EINVAL)
     }
@@ -382,6 +465,9 @@ impl FileHandle for AddressSpace {
     fn may_map(&self, offset: u64, len: u64, _prot: u32, _shared: bool) -> Result<(), Errno> {
         let len = len.checked_add(PAGE - 1).ok_or(Errno::EINVAL)? & !(PAGE - 1);
         let end = offset.checked_add(len).ok_or(Errno::EPERM)?;
+        if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
+            return if (r.may_map)(self.handle, offset, end) != 0 { Ok(()) } else { Err(Errno::EPERM) };
+        }
         let o = lock(&self.open);
         let inside = |l: &[(u64, u64)]| l.iter().any(|&(b, s)| offset >= b && end <= b + s);
         if inside(&o.own) || inside(&o.shared) {

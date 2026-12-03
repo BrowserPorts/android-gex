@@ -104,8 +104,15 @@ impl Services for Host {
         if h <= 0 {
             return None;
         }
+        crate::gfxpipe_ref(h as u32);
         Some(Box::new(RemotePipe { handle: h as u32 }))
     }
+}
+
+/// Adopt an already-referenced host gfxstream pipe handle (received over Binder
+/// or inherited across fork).
+pub fn adopt_pipe(handle: u32) -> Box<dyn Service> {
+    Box::new(RemotePipe { handle })
 }
 
 struct RemotePipe {
@@ -152,10 +159,16 @@ impl Service for RemotePipe {
     fn recv_waits(&self) -> bool {
         unsafe { gfxstream_poll(self.handle) & 4 != 0 }
     }
+
+    fn host_handle(&self) -> Option<u32> {
+        Some(self.handle)
+    }
 }
 
 impl Drop for RemotePipe {
     fn drop(&mut self) {
-        unsafe { gfxstream_close(self.handle) };
+        if crate::gfxpipe_unref(self.handle) == 0 {
+            unsafe { gfxstream_close(self.handle) };
+        }
     }
 }
