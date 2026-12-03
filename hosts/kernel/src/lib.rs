@@ -318,7 +318,7 @@ pub extern "C" fn k_slot_get_held(page: u64, key: u64, pid: i32) -> u32 {
     let sl = slots().lock().unwrap_or_else(|e| e.into_inner());
     let base = sl.get(&(page, key)).copied().unwrap_or(0);
     if base != 0 {
-        slot_ranges().lock().unwrap_or_else(|e| e.into_inner()).hold(pid, base as u64);
+        slot_ranges().lock().unwrap_or_else(|e| e.into_inner()).hold(pid, entry_to_flat_slot(base));
     }
     base
 }
@@ -758,6 +758,14 @@ fn slots_per_table() -> u64 {
     (gex_abi::DISPATCH_TABLE_MAX_SLOTS / gex_abi::SLOTS_PER_PAGE) * gex_abi::SLOTS_PER_PAGE
 }
 
+/// Convert a packed `dispatch_entry(table, base)` (`table << 24 | base`) into
+/// the flat linear slot index stored in `SlotRanges::live`.
+fn entry_to_flat_slot(entry: u32) -> u64 {
+    let table = gex_abi::dispatch_entry_table(entry) as u64;
+    let base = gex_abi::dispatch_entry_base(entry) as u64;
+    table * slots_per_table() + base
+}
+
 /// Take back the oldest ranges no live process holds until `want` slots are
 /// free (or none is left to take): out of the slot map, their modules made
 /// empty in the store (an id stays an id; its bytes, pages and claims go, and
@@ -790,10 +798,10 @@ fn reclaim(m: &mut ModStore, sl: &mut BTreeMap<(u64, u64), u32>, r: &mut SlotRan
         let i = gone.partition_point(|&(b, _)| b <= slot);
         i > 0 && slot < gone[i - 1].0 + gone[i - 1].1
     };
-    sl.retain(|_, base| !inside(*base as u64));
+    sl.retain(|_, base| !inside(entry_to_flat_slot(*base)));
     let mut dropped: BTreeSet<u32> = BTreeSet::new();
     for (i, sm) in m.mods.iter_mut().enumerate().skip(1) {
-        if sm.dirs.iter().any(|&(_, base)| inside(base as u64)) {
+        if sm.dirs.iter().any(|&(_, base)| inside(entry_to_flat_slot(base))) {
             if sm.at.0 != u32::MAX {
                 m.total -= sm.at.2 as usize;
             }
@@ -898,7 +906,7 @@ pub extern "C" fn k_mod_hold(id: u32, pid: i32) -> u32 {
     }
     let mut r = slot_ranges().lock().unwrap_or_else(|e| e.into_inner());
     for &(_, base) in &sm.dirs {
-        r.hold(pid, base as u64);
+        r.hold(pid, entry_to_flat_slot(base));
     }
     1
 }
