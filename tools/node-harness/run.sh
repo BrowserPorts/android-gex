@@ -10,6 +10,7 @@
 #   GEX_METALGLDRV_SHIM  (macOS) Directory containing libEGL.1.dylib / libGLESv2.2.dylib
 #   GEX_MESA_LIB         (Linux, optional) Extra library directory for Mesa
 #   GEX_WASM_CACHE_DIR   Persistent V8 TurboFan wasm compile cache directory
+#   GEX_WASM_MAX_CODE_MB V8 committed wasm code cap in MiB (default 16384 on patched Node)
 #   GEX_BIG64            1 (default) for 64 GiB memory64; 0 for 16 GiB
 #   GEX_MEM64            1 (default) for memory64; 0 for 32-bit guest memory
 #   GEX_GL_NATIVE        1 (default) to serve /dev/gex-gl via gex_node_gl.node
@@ -20,9 +21,22 @@ ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 OS=$(uname -s)
 
 BUILD=${GEX_HARNESS_BUILD:-${CARGO_TARGET_DIR:-$ROOT/target}/node-harness}
-NODE_BIN=${GEX_NODE:-$BUILD/node/out/Release/node}
-if [ ! -x "$NODE_BIN" ]; then
-    NODE_BIN=$(command -v node)
+PATCHED_NODE=1
+if [ -n "${GEX_NODE:-}" ]; then
+    if [ ! -x "$GEX_NODE" ]; then
+        echo "run.sh: GEX_NODE is not executable: '$GEX_NODE'" >&2
+        exit 2
+    fi
+    NODE_BIN="$GEX_NODE"
+elif [ -x "$BUILD/node/out/Release/node" ]; then
+    NODE_BIN="$BUILD/node/out/Release/node"
+else
+    NODE_BIN=$(command -v node || true)
+    if [ -z "$NODE_BIN" ]; then
+        echo "run.sh: no node binary found (set GEX_NODE or build via build-deps.sh)" >&2
+        exit 2
+    fi
+    PATCHED_NODE=0
 fi
 
 export GEX_SHARED=${GEX_SHARED:-1}
@@ -57,18 +71,32 @@ else
 fi
 
 WASM_MAX_CODE_FLAG=""
-if [ -n "${GEX_WASM_MAX_CODE_MB:-}" ]; then
-    # V8 computes `v8_flags.wasm_max_committed_code_mb * MB` in 32-bit unsigned
-    # arithmetic (`wasm-code-manager.cc`), so values > 4095 wrap around.
-    # Reject empty, non-digits, leading zeros, and 5+ digits before `-gt`.
+if [ "$PATCHED_NODE" = "1" ]; then
+    WASM_MAX_CODE_MB=${GEX_WASM_MAX_CODE_MB:-16384}
+    # Patched Node widens `wasm_max_committed_code_mb * MB` to `size_t`
+    # (`0001-node-gex.patch`), unlocking > 4 GiB wasm code space for multi-process
+    # Android boots. Reject empty, non-digits, leading zeros, and 7+ digits first.
+    case "$WASM_MAX_CODE_MB" in
+        ''|*[!0-9]*|0*|???????*)
+            echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..131072: '$WASM_MAX_CODE_MB'" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$WASM_MAX_CODE_MB" -gt 131072 ]; then
+        echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..131072: '$WASM_MAX_CODE_MB'" >&2
+        exit 2
+    fi
+    WASM_MAX_CODE_FLAG="--wasm-max-committed-code-mb=$WASM_MAX_CODE_MB"
+elif [ -n "${GEX_WASM_MAX_CODE_MB:-}" ]; then
+    # Unpatched V8 multiplies `wasm_max_committed_code_mb * MB` in 32-bit uint.
     case "$GEX_WASM_MAX_CODE_MB" in
         ''|*[!0-9]*|0*|?????*)
-            echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..4095: '$GEX_WASM_MAX_CODE_MB'" >&2
+            echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..4095 on unpatched node: '$GEX_WASM_MAX_CODE_MB'" >&2
             exit 2
             ;;
     esac
     if [ "$GEX_WASM_MAX_CODE_MB" -gt 4095 ]; then
-        echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..4095: '$GEX_WASM_MAX_CODE_MB'" >&2
+        echo "run.sh: GEX_WASM_MAX_CODE_MB must be 1..4095 on unpatched node: '$GEX_WASM_MAX_CODE_MB'" >&2
         exit 2
     fi
     WASM_MAX_CODE_FLAG="--wasm-max-committed-code-mb=$GEX_WASM_MAX_CODE_MB"

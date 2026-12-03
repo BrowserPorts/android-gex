@@ -74,3 +74,25 @@ index 60ba0803..e919e2a4 100644
  // SourceMap APIs
  Module.findSourceMap = findSourceMap;
  Module.SourceMap = SourceMap;
+diff --git a/deps/v8/src/wasm/wasm-code-manager.cc b/deps/v8/src/wasm/wasm-code-manager.cc
+index 36815750..8d6cf9c4 100644
+--- a/deps/v8/src/wasm/wasm-code-manager.cc
++++ b/deps/v8/src/wasm/wasm-code-manager.cc
+@@ -916,7 +916,7 @@ base::Vector<uint8_t> WasmCodeAllocator::AllocateForCodeInRegion(
+     committed_code_space_.fetch_add(commit_end - commit_start);
+     // Committed code cannot grow bigger than maximum code space size.
+     DCHECK_LE(committed_code_space_.load(),
+-              v8_flags.wasm_max_committed_code_mb * MB);
++              static_cast<size_t>(v8_flags.wasm_max_committed_code_mb) * MB);
+   }
+   DCHECK(IsAligned(code_space.begin(), kCodeAlignment));
+   generated_code_size_.fetch_add(code_space.size(), std::memory_order_relaxed);
+@@ -2197,7 +2197,7 @@ v8::PageAllocator* GetPageAllocator() {
+ }
+ }  // namespace
+ WasmCodeManager::WasmCodeManager()
+-    : max_committed_code_space_(v8_flags.wasm_max_committed_code_mb * MB),
++    : max_committed_code_space_(static_cast<size_t>(v8_flags.wasm_max_committed_code_mb) * MB),
+       critical_committed_code_space_(max_committed_code_space_ / 2),
+ #ifdef V8_OS_IOS
+       // On iOS, the CodeRange is not yet initialized when WasmCodeManager is
