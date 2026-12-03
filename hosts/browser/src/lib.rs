@@ -525,6 +525,8 @@ extern "C" {
     fn k_selinux_get(at: gex_kernel::PAddr, cap: u32) -> i32;
     fn k_selinux_intern(at: gex_kernel::PAddr, len: u32, force: u32) -> u32;
     fn k_selinux_lookup(sid: u32, force: u32, out: gex_kernel::PAddr, cap: u32) -> i32;
+    fn k_sysctl_get(id: u32) -> i64;
+    fn k_sysctl_set(id: u32, value: i64) -> i32;
     fn k_proc_set_usage(pid: i32, cpu_ns: u64, rss: u64, vsize: u64, start_ns: u64);
     fn k_proc_add_task_cpu(tid: i32, ns: u64);
     fn k_proc_set_task_name(tid: i32, at: gex_kernel::PAddr, len: u32);
@@ -1493,6 +1495,10 @@ fn global_procs() -> Option<Arc<gex_kernel::proc::ProcTable>> {
         intern: r_selinux_intern,
         lookup: r_selinux_lookup,
     });
+    gex_kernel::vfs::procfs::sysctl_host::set_remote(gex_kernel::vfs::procfs::sysctl_host::Remote {
+        get: r_sysctl_get,
+        set: r_sysctl_set,
+    });
     Some(Arc::new(gex_kernel::proc::ProcTable::shared(
         gex_kernel::proc::Remote {
             queue: r_queue,
@@ -1571,6 +1577,12 @@ extern "C" fn r_selinux_intern(at: gex_kernel::PAddr, len: u32, force: u32) -> u
 }
 extern "C" fn r_selinux_lookup(sid: u32, force: u32, out: gex_kernel::PAddr, cap: u32) -> i32 {
     unsafe { k_selinux_lookup(sid, force, out, cap) }
+}
+extern "C" fn r_sysctl_get(id: u32) -> i64 {
+    unsafe { k_sysctl_get(id) }
+}
+extern "C" fn r_sysctl_set(id: u32, value: i64) -> i32 {
+    unsafe { k_sysctl_set(id, value) }
 }
 
 extern "C" fn r_queue(pid: i32) -> u32 {

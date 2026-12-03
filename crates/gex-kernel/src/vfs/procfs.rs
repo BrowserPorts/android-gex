@@ -730,7 +730,49 @@ impl Setting {
 /// boot unless 24 is taken. **Kept and not applied:** where gex puts a
 /// mapping is not random at all, which is said the first time it is set.
 /// (There is no `mmap_rnd_compat_bits`: this kernel runs no 32-bit ARM.)
+/// Optional remote hooks so multi-worker hosts share integer sysctls through
+/// the central kernel module instead of keeping per-worker statics.
+pub mod sysctl_host {
+    use crate::errno::Errno;
+    use std::sync::OnceLock;
+
+    pub const UNPRIV_BPF: u32 = 0;
+    pub const KPTR_RESTRICT: u32 = 1;
+    pub const BPF_JIT_KALLSYMS: u32 = 2;
+    pub const MMAP_RND_BITS: u32 = 3;
+    pub const OVERCOMMIT_MEMORY: u32 = 4;
+    pub const NET_RMEM_DEFAULT: u32 = 5;
+    pub const NET_RMEM_MAX: u32 = 6;
+    pub const NET_WMEM_DEFAULT: u32 = 7;
+    pub const NET_WMEM_MAX: u32 = 8;
+
+    #[derive(Clone, Copy)]
+    pub struct Remote {
+        pub get: extern "C" fn(id: u32) -> i64,
+        pub set: extern "C" fn(id: u32, value: i64) -> i32,
+    }
+
+    static REMOTE: OnceLock<Remote> = OnceLock::new();
+
+    pub fn set_remote(r: Remote) {
+        let _ = REMOTE.set(r);
+    }
+
+    pub fn get(id: u32) -> Option<u32> {
+        let r = REMOTE.get()?;
+        let v = (r.get)(id);
+        (v >= 0).then_some(v as u32)
+    }
+
+    pub fn set(id: u32, value: i64) -> Option<Result<(), Errno>> {
+        let r = REMOTE.get()?;
+        let rc = (r.set)(id, value);
+        Some(if rc == 0 { Ok(()) } else { Err(Errno(-rc)) })
+    }
+}
+
 pub mod mmap_rnd_bits {
+    use super::sysctl_host;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     pub const MIN: i64 = 18;
@@ -738,10 +780,16 @@ pub mod mmap_rnd_bits {
     static BITS: AtomicU32 = AtomicU32::new(MIN as u32);
 
     pub fn get() -> u32 {
+        if let Some(v) = sysctl_host::get(sysctl_host::MMAP_RND_BITS) {
+            return v;
+        }
         BITS.load(Ordering::Relaxed)
     }
 
     pub fn set(value: i64) -> Result<(), crate::errno::Errno> {
+        if let Some(res) = sysctl_host::set(sysctl_host::MMAP_RND_BITS, value) {
+            return res;
+        }
         if !(MIN..=MAX).contains(&value) {
             return Err(crate::errno::Errno::EINVAL);
         }
@@ -758,15 +806,22 @@ pub mod mmap_rnd_bits {
 /// keeps no commit charge and refuses no mapping for one, which is policy
 /// 1's behaviour whatever is set; 2 is said once.
 pub mod overcommit {
+    use super::sysctl_host;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static POLICY: AtomicU32 = AtomicU32::new(0);
 
     pub fn get() -> u32 {
+        if let Some(v) = sysctl_host::get(sysctl_host::OVERCOMMIT_MEMORY) {
+            return v;
+        }
         POLICY.load(Ordering::Relaxed)
     }
 
     pub fn set(value: i64) -> Result<(), crate::errno::Errno> {
+        if let Some(res) = sysctl_host::set(sysctl_host::OVERCOMMIT_MEMORY, value) {
+            return res;
+        }
         if !(0..=2).contains(&value) {
             return Err(crate::errno::Errno::EINVAL);
         }
@@ -795,6 +850,7 @@ pub mod overcommit {
 /// `CAP_SYS_ADMIN` of a write to it; here who may write a setting is its
 /// file's mode, root's.)
 pub mod bpf_sysctl {
+    use super::sysctl_host;
     use crate::errno::Errno;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -815,7 +871,7 @@ pub mod bpf_sysctl {
     /// to anyone when `perf_event_paranoid` is 1 or less; here it is 2, as
     /// Linux starts it, and there is no perf to change it.)
     pub fn addresses_shown(syslog: bool) -> bool {
-        match KPTR.load(Ordering::Relaxed) {
+        match Which::KptrRestrict.get() {
             0 | 1 => syslog,
             _ => false,
         }
@@ -834,10 +890,10 @@ pub mod bpf_sysctl {
 
         pub fn get(self) -> u32 {
             match self {
-                Which::UnprivDisabled => UNPRIV.load(Ordering::Relaxed),
+                Which::UnprivDisabled => sysctl_host::get(sysctl_host::UNPRIV_BPF).unwrap_or_else(|| UNPRIV.load(Ordering::Relaxed)),
                 Which::JitEnable => 1,
-                Which::JitKallsyms => KALLSYMS.load(Ordering::Relaxed),
-                Which::KptrRestrict => KPTR.load(Ordering::Relaxed),
+                Which::JitKallsyms => sysctl_host::get(sysctl_host::BPF_JIT_KALLSYMS).unwrap_or_else(|| KALLSYMS.load(Ordering::Relaxed)),
+                Which::KptrRestrict => sysctl_host::get(sysctl_host::KPTR_RESTRICT).unwrap_or_else(|| KPTR.load(Ordering::Relaxed)),
             }
         }
 
@@ -853,6 +909,9 @@ pub mod bpf_sysctl {
         pub fn set(self, value: i64) -> Result<(), Errno> {
             match self {
                 Which::UnprivDisabled => {
+                    if let Some(res) = sysctl_host::set(sysctl_host::UNPRIV_BPF, value) {
+                        return res;
+                    }
                     if !(0..=2).contains(&value) {
                         return Err(Errno::EINVAL);
                     }
@@ -864,12 +923,18 @@ pub mod bpf_sysctl {
                 Which::JitEnable if value != 1 => return Err(Errno::EINVAL),
                 Which::JitEnable => {}
                 Which::JitKallsyms => {
+                    if let Some(res) = sysctl_host::set(sysctl_host::BPF_JIT_KALLSYMS, value) {
+                        return res;
+                    }
                     if !(0..=1).contains(&value) {
                         return Err(Errno::EINVAL);
                     }
                     KALLSYMS.store(value as u32, Ordering::Relaxed);
                 }
                 Which::KptrRestrict => {
+                    if let Some(res) = sysctl_host::set(sysctl_host::KPTR_RESTRICT, value) {
+                        return res;
+                    }
                     if !(0..=2).contains(&value) {
                         return Err(Errno::EINVAL);
                     }

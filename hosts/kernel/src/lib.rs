@@ -2696,6 +2696,50 @@ pub extern "C" fn k_selinux_get(at: gex_kmem::PAddr, cap: u32) -> i32 {
     guard.1.len() as i32
 }
 
+/// Read a global integer sysctl shared across all Workers.
+#[no_mangle]
+pub extern "C" fn k_sysctl_get(id: u32) -> i64 {
+    use gex_kernel::netlink::sysctl as net;
+    use gex_kernel::vfs::procfs::{bpf_sysctl::Which, mmap_rnd_bits, overcommit, sysctl_host as h};
+    match id {
+        h::UNPRIV_BPF => Which::UnprivDisabled.get() as i64,
+        h::KPTR_RESTRICT => Which::KptrRestrict.get() as i64,
+        h::BPF_JIT_KALLSYMS => Which::JitKallsyms.get() as i64,
+        h::MMAP_RND_BITS => mmap_rnd_bits::get() as i64,
+        h::OVERCOMMIT_MEMORY => overcommit::get() as i64,
+        h::NET_RMEM_DEFAULT => net::get("rmem_default").map_or(-1, |v| v as i64),
+        h::NET_RMEM_MAX => net::get("rmem_max").map_or(-1, |v| v as i64),
+        h::NET_WMEM_DEFAULT => net::get("wmem_default").map_or(-1, |v| v as i64),
+        h::NET_WMEM_MAX => net::get("wmem_max").map_or(-1, |v| v as i64),
+        _ => -1,
+    }
+}
+
+/// Write a global integer sysctl shared across all Workers. Returns 0 or -errno.
+#[no_mangle]
+pub extern "C" fn k_sysctl_set(id: u32, value: i64) -> i32 {
+    use gex_kernel::errno::Errno;
+    use gex_kernel::netlink::sysctl as net;
+    use gex_kernel::vfs::procfs::{bpf_sysctl::Which, mmap_rnd_bits, overcommit, sysctl_host as h};
+    let u32_val = || u32::try_from(value).map_err(|_| Errno::EINVAL);
+    let res = match id {
+        h::UNPRIV_BPF => Which::UnprivDisabled.set(value),
+        h::KPTR_RESTRICT => Which::KptrRestrict.set(value),
+        h::BPF_JIT_KALLSYMS => Which::JitKallsyms.set(value),
+        h::MMAP_RND_BITS => mmap_rnd_bits::set(value),
+        h::OVERCOMMIT_MEMORY => overcommit::set(value),
+        h::NET_RMEM_DEFAULT => u32_val().and_then(|v| net::set("rmem_default", v)),
+        h::NET_RMEM_MAX => u32_val().and_then(|v| net::set("rmem_max", v)),
+        h::NET_WMEM_DEFAULT => u32_val().and_then(|v| net::set("wmem_default", v)),
+        h::NET_WMEM_MAX => u32_val().and_then(|v| net::set("wmem_max", v)),
+        _ => Err(Errno::ENOENT),
+    };
+    match res {
+        Ok(()) => 0,
+        Err(e) => -e.0,
+    }
+}
+
 /// What a process has used, said by the process itself
 /// (`ProcTable::set_usage`).
 #[no_mangle]

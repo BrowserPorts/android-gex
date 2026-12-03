@@ -645,19 +645,31 @@ const MIN_SNDBUF: u32 = 4608;
 /// and are set through `/proc/sys/net/core` (Android's `init.rc` sets
 /// both maxima to 262144).
 pub mod sysctl {
+    use crate::vfs::procfs::sysctl_host;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static VALUES: [AtomicU32; 4] = [AtomicU32::new(212_992), AtomicU32::new(4 << 20), AtomicU32::new(212_992), AtomicU32::new(4 << 20)];
     pub const NAMES: [&str; 4] = ["rmem_default", "rmem_max", "wmem_default", "wmem_max"];
+    const IDS: [u32; 4] = [
+        sysctl_host::NET_RMEM_DEFAULT,
+        sysctl_host::NET_RMEM_MAX,
+        sysctl_host::NET_WMEM_DEFAULT,
+        sysctl_host::NET_WMEM_MAX,
+    ];
 
     pub fn get(name: &str) -> Option<u32> {
-        NAMES.iter().position(|n| *n == name).map(|i| VALUES[i].load(Ordering::Acquire))
+        NAMES.iter().position(|n| *n == name).map(|i| {
+            sysctl_host::get(IDS[i]).unwrap_or_else(|| VALUES[i].load(Ordering::Acquire))
+        })
     }
 
     /// Set one: no less than the least a buffer of its kind may be
     /// (`EINVAL` below it, as the kernel's table has their minima).
     pub fn set(name: &str, value: u32) -> Result<(), crate::errno::Errno> {
         let i = NAMES.iter().position(|n| *n == name).ok_or(crate::errno::Errno::ENOENT)?;
+        if let Some(res) = sysctl_host::set(IDS[i], value as i64) {
+            return res;
+        }
         let least = if name.starts_with('r') { super::MIN_RCVBUF } else { super::MIN_SNDBUF };
         if value < least || value > i32::MAX as u32 {
             return Err(crate::errno::Errno::EINVAL);
