@@ -51,7 +51,8 @@ import { ProcessHost } from './host.mjs';
 import { enableSingle, FiberWorker, sched } from './single.mjs';
 import { helperStackTop, kernelThread, lazyFetch, processMemories, spareMemories } from './lazy-fetch.mjs';
 import { blockIo } from './blocks.mjs';
-import { pageFs } from './page-fs.mjs';
+import { pageFs, setPageFs } from './page-fs.mjs';
+import { PageFsHost } from '../../../runtime/src/mount.js';
 import { pageHosts } from './page-host.mjs';
 import { envOptions } from './options.mjs';
 import { makeGlChannel, serveGl } from './gl-bridge.mjs';
@@ -150,6 +151,7 @@ const inputs = [];
 const xattrs = {};
 let strace = false;
 let cwd = null;
+let sysroot = null;
 const extract = [];
 let argv0 = null;
 const env = [];
@@ -175,9 +177,14 @@ const rest = [];
       const spec = av[++i] ?? '';
       const eq = spec.indexOf('=');
       if (eq <= 0) { console.error('--file wants <guest>=<host>'); process.exit(2); }
-      files[spec.slice(0, eq)] = readFileSync(spec.slice(eq + 1));
-      inputs.push(spec.slice(eq + 1));
-      mtimes[spec.slice(0, eq)] = Math.trunc(statSync(spec.slice(eq + 1)).mtimeMs / 1000);
+      const gpath = spec.slice(0, eq), hpath = spec.slice(eq + 1);
+      files[gpath] = readFileSync(hpath);
+      inputs.push(hpath);
+      const st = statSync(hpath);
+      mtimes[gpath] = Math.trunc(st.mtimeMs / 1000);
+      modes[gpath] = st.mode & 0o7777;
+    } else if (av[i] === '--sysroot') {
+      sysroot = resolve(av[++i] ?? '');
     } else if (av[i] === '--dir') {
       // A whole directory tree, which is what a program that reads headers or
       // data files needs and what a page would bundle up front.
@@ -576,6 +583,160 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   glChannel = makeGlChannel();
 }
 
+// --sysroot <hostDir>: serve a host rootfs (such as an Android 17 system tree)
+// on demand via PageFsHost so large trees mount instantaneously without copying
+// tens of thousands of files into wasm memory.
+let pageFsHost = null;
+const sysrootMounts = [];
+if (sysroot && kernel) {
+  pageFsHost = new PageFsHost(null, { shared: SHARED });
+  setPageFs(pageFsHost.control);
+  const SKIP_TOP = new Set(['proc', 'dev', 'sys', 'lost+found', '~']);
+  const WRITABLE_TOP = new Set(['tmp', 'data', 'cache', 'mnt', 'metadata', 'config', 'debug_ramdisk', 'storage', 'run', 'var']);
+  const makeNodeDirProvider = (baseDir, rootDir) => {
+    const linkCache = new Map();
+    const resolveInside = (rel) => {
+      const clean = (rel || '/').replace(/^\/+/, '');
+      let cur = clean ? join(baseDir, clean) : baseDir;
+      for (let hops = 0; hops < 40; hops++) {
+        const st = lstatSync(cur);
+        if (!st.isSymbolicLink()) return { path: cur, st };
+        const target = readlinkSync(cur);
+        cur = target.startsWith('/') ? join(rootDir, target.replace(/^\/+/, '')) : resolve(dirname(cur), target);
+      }
+      throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' });
+    };
+    const toPath = (rel) => {
+      const clean = (rel || '/').replace(/^\/+/, '');
+      return clean ? join(baseDir, clean) : baseDir;
+    };
+    const statOf = (st) => ({
+      type: st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'file',
+      mode: st.mode & 0o7777,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ino: st.ino,
+    });
+    return {
+      lstat(p) {
+        return statOf(lstatSync(toPath(p)));
+      },
+      stat(p) {
+        return statOf(resolveInside(p).st);
+      },
+      readlink(p) {
+        if (linkCache.has(p)) {
+          const v = linkCache.get(p);
+          if (v === null) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+          return v;
+        }
+        const full = toPath(p);
+        const st = lstatSync(full);
+        if (!st.isSymbolicLink()) {
+          linkCache.set(p, null);
+          throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+        }
+        const t = readlinkSync(full);
+        linkCache.set(p, t);
+        return t;
+      },
+      readdir(p) {
+        const full = resolveInside(p).path;
+        return readdirSync(full, { withFileTypes: true }).map((d) => ({
+          name: d.name,
+          type: d.isDirectory() ? 'directory' : d.isSymbolicLink() ? 'symlink' : 'file',
+        }));
+      },
+      open(p, opts) {
+        if (opts?.write || opts?.create || opts?.truncate) {
+          throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        }
+        const { path: real } = resolveInside(p);
+        return { fd: openSync(real, 'r') };
+      },
+      read(h, off, len) {
+        const buf = Buffer.allocUnsafe(len);
+        const n = readSync(h.fd, buf, 0, len, off);
+        return buf.subarray(0, n);
+      },
+      close(h) {
+        closeSync(h.fd);
+      },
+    };
+  };
+  for (const name of readdirSync(sysroot)) {
+    if (SKIP_TOP.has(name)) continue;
+    const full = join(sysroot, name);
+    let st;
+    try { st = lstatSync(full); } catch { continue; }
+    const gpath = `/${name}`;
+    if (st.isSymbolicLink()) {
+      if (!(gpath in symlinks)) symlinks[gpath] = readlinkSync(full);
+    } else if (st.isDirectory()) {
+      if (WRITABLE_TOP.has(name)) {
+        dirs.push(gpath);
+      } else {
+        const id = pageFsHost.add(makeNodeDirProvider(full, sysroot));
+        sysrootMounts.push([gpath, id]);
+      }
+    } else if (st.isFile()) {
+      if (!(gpath in files)) {
+        try {
+          if (st.size >= DIR_LAZY_MIN && !dirEager) {
+            accessSync(full, fsc.R_OK);
+            lazy.push([gpath, st.size, full.replace(/^\/+/, '')]);
+            process.env.GEX_NODE_LAZY = '1';
+          } else {
+            files[gpath] = readFileSync(full);
+          }
+          mtimes[gpath] = Math.trunc(st.mtimeMs / 1000);
+          modes[gpath] = st.mode & 0o7777;
+        } catch {}
+      }
+    }
+  }
+  // Ensure writable /data/local/tmp exists and carry any small fixtures there
+  // (e.g. hello.jar placed by tests/android/oracle/art.sh).
+  dirs.push('/data/local', '/data/local/tmp');
+  const localTmp = join(sysroot, 'data/local/tmp');
+  try {
+    for (const f of readdirSync(localTmp)) {
+      const full = join(localTmp, f);
+      const st = lstatSync(full);
+      if (st.isFile() && st.size < (4 << 20)) {
+        const gp = `/data/local/tmp/${f}`;
+        if (!(gp in files)) {
+          files[gp] = readFileSync(full);
+          mtimes[gp] = Math.trunc(st.mtimeMs / 1000);
+          modes[gp] = st.mode & 0o7777;
+        }
+      }
+    }
+  } catch {}
+  // Mount each top-level sysroot partition into the global kernel's pagefs.
+  const scratch = new WebAssembly.Memory(MEM64
+    ? { address: 'i64', initial: 1n, maximum: 1n, shared: SHARED }
+    : { initial: 1, maximum: 1, shared: SHARED });
+  const kInst = new WebAssembly.Instance(kernel.module, {
+    env: {
+      memory: kernel.memory,
+      ...processMemories(scratch, MEM64, kernel.spare),
+      lazy_fetch: lazyFetch(kernel.memory),
+      block_io: blockIo(kernel.memory),
+      page_fs: pageFs(kernel.memory),
+    },
+  });
+  const kExp = kInst.exports;
+  kernelThread(kExp, helperStackTop(kExp, 'hostFwd'));
+  const enc = new TextEncoder();
+  const sptr = MEM64 ? 0n : 0;
+  for (const [gpath, id] of sysrootMounts) {
+    const b = enc.encode(gpath);
+    new Uint8Array(scratch.buffer, 0, b.length).set(b);
+    kExp.k_pagefs_mount(sptr, b.length, id);
+  }
+}
+
 const host = new ProcessHost({
   makeWorker: SINGLE ? () => new FiberWorker() : () => new Worker(new URL('./worker.mjs', import.meta.url),
     // GEX_CPU_PROF=<dir>: write a V8 CPU profile per Worker, to see where the
@@ -639,6 +800,7 @@ const host = new ProcessHost({
     // serves it on the host GPU (metalgldrv on macOS, Mesa on Linux).
     glChannel,
     gfxstreamChannel,
+    pageFs: pageFsHost?.control,
     emulatorHost: process.env.GEX_EMULATOR_HOST === '1' || undefined,
     // GEX_TEST_BREAK_STACK_GUARD=1: each Worker's shim stack guard broken at
     // its start (a test-only switch).
@@ -1171,6 +1333,7 @@ try {
 // does not wait for them to drain. Setting the code lets node finish the writes.
 if (glServer) glServer.stop();
 if (gfxstreamServer) gfxstreamServer.stop();
+if (pageFsHost) pageFsHost.stop();
 if (hostForwardConns.size > 0) {
   await Promise.all([...hostForwardConns].map((c) => c.flushAndClose()));
 }

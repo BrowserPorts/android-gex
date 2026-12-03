@@ -508,8 +508,8 @@ pub extern "C" fn k_mfs_walk_meta(
     let abs = crate::path_of_raw(path, path_len);
     let mstr = crate::path_of_raw(mounts, mounts_len);
     if fs_id == 0 && crate::pagefs::any() {
-        let r = crate::rootfs().walk(&abs, true, &crate::pagefs::with_points(&mstr)).and_then(|w| {
-            if w.at_mount && gex_kernel::vfs::within_any(&w.path, &mstr) {
+        let r = crate::page_walk_links(abs, true, &mstr).and_then(|w| {
+            if w.at_mount {
                 return Ok(None);
             }
             match crate::pagefs::find(&w.path) {
@@ -776,6 +776,20 @@ pub extern "C" fn k_mfs_xattr(
     len: u32,
     flags: u32,
 ) -> i32 {
+    if handle < 0 && fs_id == 0 && crate::pagefs::any() {
+        let p = crate::path_of(path, path_len);
+        if let Some((m, rel)) = crate::pagefs::find(&p) {
+            if let Err(e) = m.metadata_nofollow(&rel) {
+                return -e.0;
+            }
+            return match op {
+                xattr_op::GET => -Errno::ENODATA.0,
+                xattr_op::LIST => 0,
+                xattr_op::SET | xattr_op::REMOVE => -Errno::EROFS.0,
+                _ => -Errno::EINVAL.0,
+            };
+        }
+    }
     if handle >= 0 || fs_id == 0 {
         return crate::k_fs_xattr(handle, path, path_len, op, name, name_len, buf, len, flags);
     }
@@ -828,6 +842,11 @@ pub extern "C" fn k_mfs_xattr(
 pub extern "C" fn k_mfs_access(fs_id: u32, path: gex_kmem::PAddr, path_len: u32, mode: u32) -> i32 {
     let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
     let p = crate::path_of(path, path_len);
+    if fs_id == 0 {
+        if let Some((m, rel)) = crate::pagefs::find(&p) {
+            return crate::as_unit(m.access(&rel, mode));
+        }
+    }
     crate::as_unit(fs.access(&p, mode))
 }
 

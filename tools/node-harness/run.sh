@@ -81,7 +81,7 @@ for arg in "$@"; do
         continue
     fi
     case "$arg" in
-        --file|--dir|--root|--busybox|--argv0|--cwd|--env)
+        --file|--dir|--root|--sysroot|--busybox|--argv0|--cwd|--env)
             PRE_COUNT=$((PRE_COUNT + 1))
             SKIP_NEXT=1
             ;;

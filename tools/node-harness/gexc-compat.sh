@@ -19,26 +19,65 @@ def main() -> int:
         args = args[1:]
 
     uid = None
+    argv0 = None
+    sysroot = None
+    cwd = None
+    binds = []
+    envs = []
     while args:
         if args[0] == "--uid" and len(args) >= 2:
             uid = args[1]
             args = args[2:]
-        elif args[0] == "--mem64":
+        elif args[0] == "--argv0" and len(args) >= 2:
+            argv0 = args[1]
+            args = args[2:]
+        elif args[0] == "--sysroot" and len(args) >= 2:
+            sysroot = os.path.abspath(args[1])
+            args = args[2:]
+        elif args[0] == "--cwd" and len(args) >= 2:
+            cwd = args[1]
+            args = args[2:]
+        elif args[0] == "--bind" and len(args) >= 2:
+            spec = args[1]
+            if "=" in spec:
+                host_p, guest_p = spec.split("=", 1)
+                binds.append((guest_p, os.path.abspath(host_p)))
+            args = args[2:]
+        elif args[0] == "--env" and len(args) >= 2:
+            envs.append(args[1])
+            args = args[2:]
+        elif args[0] in ("--mem64", "--selinuxfs"):
             args = args[1:]
         else:
             break
 
     if not args:
-        sys.stderr.write("usage: gexc-compat.sh [run] [--uid N] [--mem64] <prog> [args...]\n")
+        sys.stderr.write("usage: gexc-compat.sh [run] [--uid N] [--mem64] [--sysroot DIR] [--bind H=G] [--env K=V] [--argv0 S] <prog> [args...]\n")
         return 2
 
     prog = os.path.abspath(args[0])
     rest = args[1:]
 
-    cmd = ["sh", run_sh, "--file", f"{prog}={prog}", "--argv0", prog]
-    for a in rest:
-        if a.startswith("/") and os.path.isfile(a):
-            cmd.extend(["--file", f"{a}={a}"])
+    cmd = ["sh", run_sh]
+    if sysroot:
+        cmd.extend(["--sysroot", sysroot])
+    bound_guests = set()
+    for guest_p, host_p in binds:
+        cmd.extend(["--file", f"{guest_p}={host_p}"])
+        bound_guests.add(guest_p)
+    guest_argv0 = argv0 if argv0 is not None else prog
+    if not sysroot or not prog.startswith(sysroot + "/"):
+        if guest_argv0 not in bound_guests:
+            cmd.extend(["--file", f"{guest_argv0}={prog}"])
+    cmd.extend(["--argv0", guest_argv0])
+    if cwd:
+        cmd.extend(["--cwd", cwd])
+    for e in envs:
+        cmd.extend(["--env", e])
+    if not sysroot:
+        for a in rest:
+            if a.startswith("/") and os.path.isfile(a):
+                cmd.extend(["--file", f"{a}={a}"])
     cmd.append(prog)
     cmd.extend(rest)
 

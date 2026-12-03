@@ -67,6 +67,7 @@ export class PageFsHost {
   #seen = 0;
   #listings = new Map(); // `${id}:${path}` -> names, for a listing read in pages
   #serving = false;
+  #stopped = false;
   /** `(name, json) => Promise<{ ok, text }>`: a guest's call to the page. */
   #hostCall;
   /** Answers longer than one slot, read in parts: id -> bytes. */
@@ -110,11 +111,21 @@ export class PageFsHost {
     for (const [n, x] of this.#handles) if (x.id === id) this.#handles.delete(n);
   }
 
+  stop() {
+    this.#stopped = true;
+    if (this.#i32) {
+      Atomics.add(this.#i32, 0, 1);
+      Atomics.notify(this.#i32, 0);
+    }
+  }
+
   #serve() {
-    if (this.#serving || !this.#ctl) return;
+    if (this.#serving || this.#stopped || !this.#ctl) return;
     this.#serving = true;
     const loop = () => {
+      if (this.#stopped) return;
       this.#scan();
+      if (this.#stopped) return;
       const w = Atomics.waitAsync(this.#i32, 0, this.#seen);
       if (w.async) w.value.then(loop);
       else queueMicrotask(loop);

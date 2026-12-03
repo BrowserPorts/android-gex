@@ -3942,13 +3942,25 @@ pub extern "C" fn k_fs_read_link(path: gex_kmem::PAddr, path_len: u32, at: gex_k
     }
 }
 
-/// [`k_fs_walk`] with the page's mounts (`pagefs`): the walk stops at a
-/// mount point of theirs as at the caller's own, and a path in one is the
-/// answer as it is (its own names are the page's to resolve).
+/// Walk `abs` across `rootfs()` and any mounted `pagefs` trees, following
+/// symlinks in both and stopping at `own` mounts.
+pub(crate) fn page_walk_links(abs: String, follow_final: bool, own: &str) -> Result<gex_kernel::vfs::Walked, gex_kernel::errno::Errno> {
+    gex_kernel::vfs::walk_links(abs, follow_final, own, &|rel| {
+        if let Some((m, r)) = pagefs::find(rel) {
+            m.read_link(&r)
+        } else {
+            rootfs().read_link(rel)
+        }
+    })
+}
+
+/// [`k_fs_walk`] with the page's mounts (`pagefs`): follows symlinks across
+/// both `rootfs()` and mounted `pagefs` trees, stopping at the caller's own
+/// mounts (`own`).
 fn page_walk(path: gex_kmem::PAddr, path_len: u32, mounts: gex_kmem::PAddr, mounts_len: u32, follow: u32, at: gex_kmem::PAddr, cap: u32) -> i32 {
     let abs = path_of_raw(path, path_len);
     let own = path_of_raw(mounts, mounts_len);
-    match rootfs().walk(&abs, follow != 0, &pagefs::with_points(&own)) {
+    match page_walk_links(abs, follow != 0, &own) {
         Ok(w) => {
             let b = w.path.as_bytes();
             if b.len() as u32 > cap {
@@ -3957,8 +3969,8 @@ fn page_walk(path: gex_kmem::PAddr, path_len: u32, mounts: gex_kmem::PAddr, moun
             if !b.is_empty() {
                 unsafe { gex_kmem::push_checked(at, b.as_ptr(), b.len() as u32) };
             }
-            let at_mount = w.at_mount && gex_kernel::vfs::within_any(&w.path, &own);
-            b.len() as i32 | if at_mount { gex_kernel::vfs::remote::WALK_AT_MOUNT } else { 0 }
+            let flag = if w.at_mount { gex_kernel::vfs::remote::WALK_AT_MOUNT } else { 0 };
+            b.len() as i32 | flag
         }
         Err(e) => -e.0,
     }
@@ -3968,8 +3980,8 @@ fn page_walk(path: gex_kmem::PAddr, path_len: u32, mounts: gex_kmem::PAddr, moun
 fn page_walk_meta(path: gex_kmem::PAddr, path_len: u32, mounts: gex_kmem::PAddr, mounts_len: u32, at: gex_kmem::PAddr) -> i32 {
     let abs = path_of_raw(path, path_len);
     let own = path_of_raw(mounts, mounts_len);
-    let r = rootfs().walk(&abs, true, &pagefs::with_points(&own)).and_then(|w| {
-        if w.at_mount && gex_kernel::vfs::within_any(&w.path, &own) {
+    let r = page_walk_links(abs, true, &own).and_then(|w| {
+        if w.at_mount {
             return Ok(None);
         }
         match pagefs::find(&w.path) {
