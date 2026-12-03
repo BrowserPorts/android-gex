@@ -379,7 +379,10 @@ pub fn prog_or_fetch(id: u32) -> Option<Arc<crate::bpfprog::Prog>> {
         return None;
     }
     buf.truncate((got as usize).min(buf.len()));
-    deserialize_prog(&buf).ok()
+    let p = deserialize_prog(&buf).ok()?;
+    static FETCHED: Mutex<BTreeMap<u32, Arc<crate::bpfprog::Prog>>> = Mutex::new(BTreeMap::new());
+    FETCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::clone(&p));
+    Some(p)
 }
 
 struct LocalRestore {
