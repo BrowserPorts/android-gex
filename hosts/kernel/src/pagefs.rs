@@ -36,6 +36,11 @@ fn owner_store() -> &'static Mutex<HashMap<(u32, String), (u32, u32)>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn mode_store() -> &'static Mutex<HashMap<(u32, String), u32>> {
+    static S: OnceLock<Mutex<HashMap<(u32, String), u32>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
     const XATTR_CREATE: u32 = 1;
     const XATTR_REPLACE: u32 = 2;
@@ -381,10 +386,16 @@ impl PageFs {
             .get(&key)
             .copied()
             .or_else(|| (uid != u32::MAX && gid != u32::MAX).then_some((uid, gid)));
+        let mode = mode_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| u32_at(b, 4) & 0o7777);
         Metadata {
             file_type: ft,
             size: u64_at(b, 8),
-            mode: u32_at(b, 4) & 0o7777,
+            mode,
             ino,
             mtime: u64_at(b, 16) as i64,
             nlink: if ft == FileType::Directory { 2 } else { 1 },
@@ -426,12 +437,15 @@ impl FileSystem for PageFs {
 
     fn open(&self, rel: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let created = (flags & oflags::O_CREAT != 0) && self.stat(LSTAT, rel).is_err();
+        let host_mode = if flags & oflags::O_CREAT != 0 { (mode & 0o7777) | 0o600 } else { mode & 0o7777 };
         let mut out = [0u8; STAT_BYTES + 4];
         // The page opens a file; a directory it only stats (handle -1).
-        self.req(OPEN).flags(flags as u32).mode(mode).paths(&abs(rel), "").call(&mut out)?;
+        self.req(OPEN).flags(flags as u32).mode(host_mode).paths(&abs(rel), "").call(&mut out)?;
         if created {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            mode_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), mode & 0o7777);
             if let Some(owner) = gex_kernel::vfs::Maker::current() {
-                owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert((self.id, rel.trim_matches('/').to_string()), owner);
+                owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key, owner);
             }
         }
         let meta = self.meta(&out, rel);
@@ -467,14 +481,17 @@ impl FileSystem for PageFs {
         self.req(UNLINK).paths(&abs(rel), "").unit()?;
         let key = (self.id, rel.trim_matches('/').to_string());
         owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        mode_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         Ok(())
     }
 
     fn mkdir(&self, rel: &str, mode: u32) -> Result<(), Errno> {
-        self.req(MKDIR).mode(mode).paths(&abs(rel), "").unit()?;
+        self.req(MKDIR).mode((mode & 0o7777) | 0o700).paths(&abs(rel), "").unit()?;
+        let key = (self.id, rel.trim_matches('/').to_string());
+        mode_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), mode & 0o7777);
         if let Some(owner) = gex_kernel::vfs::Maker::current() {
-            owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert((self.id, rel.trim_matches('/').to_string()), owner);
+            owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key, owner);
         }
         Ok(())
     }
@@ -483,6 +500,7 @@ impl FileSystem for PageFs {
         self.req(RMDIR).paths(&abs(rel), "").unit()?;
         let key = (self.id, rel.trim_matches('/').to_string());
         owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        mode_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         Ok(())
     }
@@ -497,6 +515,14 @@ impl FileSystem for PageFs {
                 owners.insert(k_to.clone(), o);
             } else {
                 owners.remove(&k_to);
+            }
+        }
+        {
+            let mut modes = mode_store().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = modes.remove(&k_from) {
+                modes.insert(k_to.clone(), m);
+            } else {
+                modes.remove(&k_to);
             }
         }
         {
@@ -518,7 +544,14 @@ impl FileSystem for PageFs {
     }
 
     fn chmod(&self, rel: &str, mode: u32) -> Result<(), Errno> {
-        self.req(CHMOD).mode(mode).paths(&abs(rel), "").unit()
+        let is_dir = self.stat(LSTAT, rel).is_ok_and(|m| m.file_type == FileType::Directory);
+        let host_mode = (mode & 0o7777) | if is_dir { 0o700 } else { 0o600 };
+        self.req(CHMOD).mode(host_mode).paths(&abs(rel), "").unit()?;
+        mode_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((self.id, rel.trim_matches('/').to_string()), mode & 0o7777);
+        Ok(())
     }
 
     fn chown(&self, rel: &str, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
