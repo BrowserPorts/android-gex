@@ -672,6 +672,12 @@ pub fn snap_prog(p: &Arc<crate::bpfprog::Prog>, w: &mut crate::snap::W, ids: &mu
         w.u64(i as u64);
         snap_map(m, w, ids)?;
     }
+    w.bool(p.btf.is_some());
+    if let Some(pb) = &p.btf {
+        snap_btf(&pb.btf, w, ids);
+        w.bytes(&pb.func_info);
+        w.bytes(&pb.line_info);
+    }
     Ok(())
 }
 
@@ -697,8 +703,17 @@ pub fn unsnap_prog(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore
         let fd = raw.get(at + 4..at + 8).map(|b| i32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| Refused::new("a BPF program's map load past its end"))?;
         by_fd.insert(fd, m);
     }
+    let btf = if r.bool()? {
+        Some(crate::bpfprog::ProgBtf {
+            btf: unsnap_btf(r, cx)?,
+            func_info: r.bytes()?.to_vec(),
+            line_info: r.bytes()?.to_vec(),
+        })
+    } else {
+        None
+    };
     let license = if gpl { "GPL" } else { "Proprietary" };
-    let mut p = crate::bpfprog::Prog::load(ty, expected_attach, &raw, license, name, uid, None, &|fd| by_fd.get(&fd).cloned().ok_or(Errno::EBADF))
+    let mut p = crate::bpfprog::Prog::load(ty, expected_attach, &raw, license, name, uid, btf, &|fd| by_fd.get(&fd).cloned().ok_or(Errno::EBADF))
         .map_err(|e| Refused::new(format!("BPF program {name:?} does not load again: {e:?}")))?;
     p.id = num;
     let p = Arc::new(p);
