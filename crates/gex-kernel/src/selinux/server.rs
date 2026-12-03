@@ -219,19 +219,21 @@ impl Server {
     }
 
     /// Apply a Worker's snapshot onto the authoritative global server:
-    /// when `seqno` matches (enforce/boolean update, not a fresh policy load),
-    /// keep all globally interned SIDs intact.
-    pub fn apply_remote_snapshot(&mut self, fresh: Server) {
+    /// when the loaded policy binary is unchanged (enforce/boolean commit,
+    /// not a fresh policy load), keep all globally interned SIDs intact.
+    pub fn apply_remote_snapshot(&mut self, fresh: Server) -> bool {
         if let (Some(cur), Some(new)) = (&mut self.loaded, &fresh.loaded) {
-            if self.seqno == fresh.seqno && cur.bools.len() == new.bools.len() && cur.pending.len() == new.pending.len() {
+            if cur.raw == new.raw && cur.bools.len() == new.bools.len() && cur.pending.len() == new.pending.len() {
                 cur.bools.clone_from(&new.bools);
                 cur.pending.clone_from(&new.pending);
                 self.enforcing = fresh.enforcing;
+                self.seqno = fresh.seqno;
                 self.changes = fresh.changes;
-                return;
+                return true;
             }
         }
         *self = fresh;
+        false
     }
 
     pub fn policy(&self) -> Option<&Policy> {

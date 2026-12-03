@@ -1999,7 +1999,7 @@ impl FdIo<'_> {
         // JIT memfd (two MAP_SHARED views of one memfd written in RW and read in
         // RO/RX without syscalls) cannot stay coherent. Returning ENOSYS here
         // makes ART cleanly fall back to its single-view JIT memory region.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         if matches!(name.as_str(), "jit-cache" | "jit-zygote-cache") {
             return Err(Errno::ENOSYS);
         }

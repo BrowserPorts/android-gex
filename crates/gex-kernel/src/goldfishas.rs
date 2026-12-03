@@ -413,9 +413,12 @@ impl Drop for AddressSpace {
     /// `as_release`: the host handle and the open's own blocks go.
     fn drop(&mut self) {
         if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
-            let mut offs = [0u64; 1024];
-            let n = (r.close)(self.handle, offs.as_mut_ptr() as crate::PAddr, offs.len() as u32);
-            if n > 0 {
+            let mut offs = [0u64; 256];
+            loop {
+                let n = (r.close)(self.handle, offs.as_mut_ptr() as crate::PAddr, offs.len() as u32);
+                if n <= 0 {
+                    break;
+                }
                 let count = (n as usize).min(offs.len());
                 let mut a = lock(area());
                 for &off in &offs[..count] {
@@ -426,6 +429,9 @@ impl Drop for AddressSpace {
                     for &off in &offs[..count] {
                         h.free_block(off);
                     }
+                }
+                if count < offs.len() {
+                    break;
                 }
             }
             return;
@@ -540,6 +546,7 @@ mod tests {
     fn dev() -> AddressSpace {
         AddressSpace {
             handle: gen_handle(),
+            remote: false,
             open: Mutex::new(Open::default()),
             node: Arc::new(|| Metadata { file_type: crate::vfs::FileType::CharDevice, size: 0, mode: 0o666, ino: 1, mtime: 0, nlink: 1, rdev: 0, dev: 0, times: Default::default(), owner: None }),
         }

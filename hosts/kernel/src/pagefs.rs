@@ -507,32 +507,38 @@ impl FileSystem for PageFs {
 
     fn rename(&self, from: &str, to: &str) -> Result<(), Errno> {
         self.req(RENAME).paths(&abs(from), &abs(to)).unit()?;
-        let k_from = (self.id, from.trim_matches('/').to_string());
-        let k_to = (self.id, to.trim_matches('/').to_string());
-        {
-            let mut owners = owner_store().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(o) = owners.remove(&k_from) {
-                owners.insert(k_to.clone(), o);
-            } else {
-                owners.remove(&k_to);
+        let from_norm = from.trim_matches('/');
+        let to_norm = to.trim_matches('/');
+        fn rename_subtree<V>(map: &mut HashMap<(u32, String), V>, fs_id: u32, from_norm: &str, to_norm: &str) {
+            let from_prefix = format!("{from_norm}/");
+            let to_prefix = format!("{to_norm}/");
+            let drop_keys: Vec<(u32, String)> = map
+                .keys()
+                .filter(|(id, p)| *id == fs_id && (p == to_norm || p.starts_with(&to_prefix)))
+                .cloned()
+                .collect();
+            for k in drop_keys {
+                map.remove(&k);
+            }
+            let move_keys: Vec<(u32, String)> = map
+                .keys()
+                .filter(|(id, p)| *id == fs_id && (p == from_norm || p.starts_with(&from_prefix)))
+                .cloned()
+                .collect();
+            for old_k in move_keys {
+                if let Some(v) = map.remove(&old_k) {
+                    let new_p = if old_k.1 == from_norm {
+                        to_norm.to_string()
+                    } else {
+                        format!("{to_prefix}{}", &old_k.1[from_prefix.len()..])
+                    };
+                    map.insert((fs_id, new_p), v);
+                }
             }
         }
-        {
-            let mut modes = mode_store().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = modes.remove(&k_from) {
-                modes.insert(k_to.clone(), m);
-            } else {
-                modes.remove(&k_to);
-            }
-        }
-        {
-            let mut xattrs = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(x) = xattrs.remove(&k_from) {
-                xattrs.insert(k_to, x);
-            } else {
-                xattrs.remove(&k_to);
-            }
-        }
+        rename_subtree(&mut owner_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
+        rename_subtree(&mut mode_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
+        rename_subtree(&mut xattr_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
         Ok(())
     }
 

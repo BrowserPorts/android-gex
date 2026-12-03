@@ -2635,8 +2635,7 @@ pub extern "C" fn k_selinux_set(at: gex_kmem::PAddr, len: u32) -> u32 {
         if fresh.unsnap(&mut reader).is_ok() {
             let srv = gex_kernel::selinux::raw_kernel_server();
             let mut s = srv.lock().unwrap_or_else(|e| e.into_inner());
-            let same_policy = s.seqno == fresh.seqno && s.policy().is_some();
-            s.apply_remote_snapshot(fresh);
+            let same_policy = s.apply_remote_snapshot(fresh);
             if same_policy {
                 let mut w = gex_kernel::snap::W::new();
                 s.snap(&mut w);
@@ -2788,27 +2787,29 @@ pub extern "C" fn k_gas_close(id: u32, out_offs: gex_kmem::PAddr, cap: u32) -> i
     let Some(o) = t.opens.get_mut(&id) else {
         return 0;
     };
-    o.refs = o.refs.saturating_sub(1);
+    if o.refs > 0 {
+        o.refs -= 1;
+    }
     if o.refs > 0 {
         return 0;
     }
-    let Some(o) = t.opens.remove(&id) else {
-        return 0;
-    };
-    let mut offs = Vec::with_capacity(o.own.len());
-    for (off, _) in o.own {
-        t.host_blocks.remove(&off);
-        offs.push(off);
+    let take = o.own.len().min(cap as usize);
+    let drained: Vec<u64> = o.own.drain(..take).map(|(off, _)| off).collect();
+    let empty = o.own.is_empty();
+    if empty {
+        t.opens.remove(&id);
     }
-    let n = offs.len().min(cap as usize);
-    if n > 0 {
-        let mut bytes = Vec::with_capacity(n * 8);
-        for &off in &offs[..n] {
+    for &off in &drained {
+        t.host_blocks.remove(&off);
+    }
+    if !drained.is_empty() {
+        let mut bytes = Vec::with_capacity(drained.len() * 8);
+        for &off in &drained {
             bytes.extend_from_slice(&off.to_le_bytes());
         }
         unsafe { gex_kmem::push_checked(out_offs, bytes.as_ptr(), bytes.len() as u32) };
     }
-    n as i32
+    drained.len() as i32
 }
 
 #[no_mangle]
