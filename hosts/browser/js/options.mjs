@@ -100,7 +100,7 @@ export const OPTIONS = [
   // A parked thread says what it waits on once its wait has lasted N s,
   // 2N, 4N... (waitq.rs `PARK_REPORT_NS`): a hung page's threads.
   ['parkReport',     'GEX_PARK_REPORT',      'parkreport',    'GEX_PARK_REPORT',       'num',    'opts',  false],
-  ['straceExe',      'GEX_STRACE_EXE',       'straceexe',     null,                    'str',    'opts',  false],
+  ['straceExe',      'GEX_STRACE_EXE',       'straceexe',     'GEX_STRACE_EXE',        'str',    'opts',  false],
 ];
 
 /** A row's value from a string (a URL key's or an environment variable's),
