@@ -42,7 +42,7 @@
 // GEX_WEB_DIR: the directory holding the shim, kernel and seed (default
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
-import { accessSync, appendFileSync, closeSync, constants as fsc, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -152,6 +152,8 @@ const xattrs = {};
 let strace = false;
 let cwd = null;
 let sysroot = null;
+let bootconfig = null;
+const bindDirs = [];
 const extract = [];
 let argv0 = null;
 const env = [];
@@ -185,6 +187,13 @@ const rest = [];
       modes[gpath] = st.mode & 0o7777;
     } else if (av[i] === '--sysroot') {
       sysroot = resolve(av[++i] ?? '');
+    } else if (av[i] === '--bootconfig') {
+      bootconfig = readFileSync(av[++i] ?? '', 'utf8');
+    } else if (av[i] === '--bind-dir') {
+      const spec = av[++i] ?? '';
+      const eq = spec.indexOf('=');
+      if (eq <= 0) { console.error('--bind-dir wants <guest>=<host>'); process.exit(2); }
+      bindDirs.push([spec.slice(0, eq), resolve(spec.slice(eq + 1))]);
     } else if (av[i] === '--dir') {
       // A whole directory tree, which is what a program that reads headers or
       // data files needs and what a page would bundle up front.
@@ -583,18 +592,51 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   glChannel = makeGlChannel();
 }
 
-// --sysroot <hostDir>: serve a host rootfs (such as an Android 17 system tree)
-// on demand via PageFsHost so large trees mount instantaneously without copying
-// tens of thousands of files into wasm memory.
+// --sysroot <hostDir> / --bind-dir <guest>=<host>: serve host directories on
+// demand via PageFsHost so large trees (such as an Android 17 system image) and
+// writable host bind mounts (/gexlog, /gexdata) work without copying into wasm.
 let pageFsHost = null;
-const sysrootMounts = [];
-if (sysroot && kernel) {
+const pageFsMounts = [];
+if ((sysroot || bindDirs.length > 0) && kernel) {
   pageFsHost = new PageFsHost(null, { shared: SHARED });
   setPageFs(pageFsHost.control);
   const SKIP_TOP = new Set(['proc', 'dev', 'sys', 'lost+found', '~']);
   const WRITABLE_TOP = new Set(['tmp', 'data', 'cache', 'mnt', 'metadata', 'config', 'debug_ramdisk', 'storage', 'run', 'var']);
-  const makeNodeDirProvider = (baseDir, rootDir) => {
+  const xattrScratch = new Uint8Array(4096);
+  const readHostXattr = (fullPath, name) => {
+    if (!glAddon?.fsLgetxattr) return null;
+    const n = glAddon.fsLgetxattr(fullPath, name, xattrScratch);
+    if (n >= 0) return xattrScratch.slice(0, n);
+    return null;
+  };
+  const ownerOf = (st, fullPath) => {
+    if (process.platform === 'darwin' && fullPath) {
+      const b = readHostXattr(fullPath, 'user.gex.owner');
+      if (b) {
+        const parts = new TextDecoder().decode(b).trim().split(/\s+/);
+        if (parts.length >= 2) {
+          const u = Number(parts[0]), g = Number(parts[1]);
+          if (Number.isInteger(u) && Number.isInteger(g)) return { uid: u, gid: g };
+        }
+      }
+    }
+    return { uid: st.uid, gid: st.gid };
+  };
+  const statOf = (st, fullPath = null) => {
+    const { uid, gid } = ownerOf(st, fullPath);
+    return {
+      type: st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'file',
+      mode: st.mode & 0o7777,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ino: st.ino,
+      uid,
+      gid,
+    };
+  };
+  const makeNodeDirProvider = (baseDir, rootDir, writable = false, overlays = null) => {
     const linkCache = new Map();
+    const normRel = (p) => `/${(p || '').replace(/^\/+/, '').replace(/\/+$/, '')}`;
     const resolveInside = (rel) => {
       const clean = (rel || '/').replace(/^\/+/, '');
       let cur = clean ? join(baseDir, clean) : baseDir;
@@ -602,7 +644,7 @@ if (sysroot && kernel) {
         const st = lstatSync(cur);
         if (!st.isSymbolicLink()) return { path: cur, st };
         const target = readlinkSync(cur);
-        cur = target.startsWith('/') ? join(rootDir, target.replace(/^\/+/, '')) : resolve(dirname(cur), target);
+        cur = target.startsWith('/') && rootDir ? join(rootDir, target.replace(/^\/+/, '')) : resolve(dirname(cur), target);
       }
       throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' });
     };
@@ -610,22 +652,27 @@ if (sysroot && kernel) {
       const clean = (rel || '/').replace(/^\/+/, '');
       return clean ? join(baseDir, clean) : baseDir;
     };
-    const statOf = (st) => ({
-      type: st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'file',
-      mode: st.mode & 0o7777,
-      size: st.size,
-      mtimeMs: st.mtimeMs,
-      ino: st.ino,
-    });
+    const overlayOf = (p) => overlays?.get(normRel(p)) ?? null;
     return {
       lstat(p) {
-        return statOf(lstatSync(toPath(p)));
+        const ov = overlayOf(p);
+        if (ov) return { type: 'file', mode: ov.mode, size: ov.bytes.length, mtimeMs: ov.mtimeMs, ino: ov.ino, uid: 0, gid: 0 };
+        const full = toPath(p);
+        return statOf(lstatSync(full), full);
       },
       stat(p) {
-        return statOf(resolveInside(p).st);
+        const ov = overlayOf(p);
+        if (ov) return { type: 'file', mode: ov.mode, size: ov.bytes.length, mtimeMs: ov.mtimeMs, ino: ov.ino, uid: 0, gid: 0 };
+        const res = resolveInside(p);
+        return statOf(res.st, res.path);
+      },
+      getxattr(p, name) {
+        if (overlayOf(p)) return null;
+        return readHostXattr(toPath(p), name);
       },
       readlink(p) {
-        if (linkCache.has(p)) {
+        if (overlayOf(p)) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+        if (!writable && linkCache.has(p)) {
           const v = linkCache.get(p);
           if (v === null) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
           return v;
@@ -633,87 +680,183 @@ if (sysroot && kernel) {
         const full = toPath(p);
         const st = lstatSync(full);
         if (!st.isSymbolicLink()) {
-          linkCache.set(p, null);
+          if (!writable) linkCache.set(p, null);
           throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
         }
         const t = readlinkSync(full);
-        linkCache.set(p, t);
+        if (!writable) linkCache.set(p, t);
         return t;
       },
       readdir(p) {
         const full = resolveInside(p).path;
-        return readdirSync(full, { withFileTypes: true }).map((d) => ({
+        const list = readdirSync(full, { withFileTypes: true }).map((d) => ({
           name: d.name,
           type: d.isDirectory() ? 'directory' : d.isSymbolicLink() ? 'symlink' : 'file',
         }));
+        if (overlays) {
+          const dir = normRel(p);
+          const prefix = dir === '/' ? '/' : `${dir}/`;
+          const seen = new Set(list.map((d) => d.name));
+          for (const k of overlays.keys()) {
+            if (!k.startsWith(prefix)) continue;
+            const rest = k.slice(prefix.length);
+            const name = rest.includes('/') ? rest.slice(0, rest.indexOf('/')) : rest;
+            if (name && !seen.has(name)) {
+              seen.add(name);
+              list.push({ name, type: rest.includes('/') ? 'directory' : 'file' });
+            }
+          }
+        }
+        return list;
       },
       open(p, opts) {
-        if (opts?.write || opts?.create || opts?.truncate) {
+        const ov = overlayOf(p);
+        if (ov) {
+          if (opts?.write || opts?.create || opts?.truncate) {
+            throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+          }
+          return { bytes: ov.bytes };
+        }
+        const wantWrite = !!(opts?.write || opts?.create || opts?.truncate || opts?.append);
+        if (!writable && wantWrite) {
           throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
         }
-        const { path: real } = resolveInside(p);
-        return { fd: openSync(real, 'r') };
+        if (!writable) {
+          const { path: real } = resolveInside(p);
+          return { fd: openSync(real, 'r') };
+        }
+        let f = opts?.write ? (opts?.read ? fsc.O_RDWR : fsc.O_WRONLY) : fsc.O_RDONLY;
+        if (opts?.create) f |= fsc.O_CREAT;
+        if (opts?.exclusive) f |= fsc.O_EXCL;
+        if (opts?.truncate) f |= fsc.O_TRUNC;
+        if (opts?.append) f |= fsc.O_APPEND;
+        return { fd: openSync(toPath(p), f, opts?.mode ?? 0o644) };
       },
       read(h, off, len) {
+        if (h.bytes) {
+          return off >= h.bytes.length ? new Uint8Array(0) : h.bytes.subarray(off, Math.min(h.bytes.length, off + len));
+        }
         const buf = Buffer.allocUnsafe(len);
         const n = readSync(h.fd, buf, 0, len, off);
         return buf.subarray(0, n);
       },
+      write(h, off, data) {
+        if (!writable || h.bytes) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        return writeSync(h.fd, data, 0, data.length, off);
+      },
       close(h) {
-        closeSync(h.fd);
+        if (!h.bytes) closeSync(h.fd);
+      },
+      mkdir(p, mode) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        mkdirSync(toPath(p), { mode });
+      },
+      unlink(p) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        unlinkSync(toPath(p));
+      },
+      rmdir(p) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        rmdirSync(toPath(p));
+      },
+      rename(a, b) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        renameSync(toPath(a), toPath(b));
+      },
+      truncate(p, len, h) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        if (h && !h.bytes) ftruncateSync(h.fd, len);
+        else truncateSync(toPath(p), len);
+      },
+      chmod(p, mode) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        chmodSync(toPath(p), mode);
+      },
+      utimes(p, mt) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        utimesSync(toPath(p), mt, mt);
+      },
+      symlink(target, p) {
+        if (!writable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+        symlinkSync(target, toPath(p));
       },
     };
   };
-  for (const name of readdirSync(sysroot)) {
-    if (SKIP_TOP.has(name)) continue;
-    const full = join(sysroot, name);
-    let st;
-    try { st = lstatSync(full); } catch { continue; }
-    const gpath = `/${name}`;
-    if (st.isSymbolicLink()) {
-      if (!(gpath in symlinks)) symlinks[gpath] = readlinkSync(full);
-    } else if (st.isDirectory()) {
-      if (WRITABLE_TOP.has(name)) {
-        dirs.push(gpath);
-      } else {
-        const id = pageFsHost.add(makeNodeDirProvider(full, sysroot));
-        sysrootMounts.push([gpath, id]);
-      }
-    } else if (st.isFile()) {
-      if (!(gpath in files)) {
-        try {
-          if (st.size >= DIR_LAZY_MIN && !dirEager) {
-            accessSync(full, fsc.R_OK);
-            lazy.push([gpath, st.size, full.replace(/^\/+/, '')]);
-            process.env.GEX_NODE_LAZY = '1';
-          } else {
-            files[gpath] = readFileSync(full);
+  let nextOverlayIno = 0x70000000;
+  if (sysroot) {
+    for (const name of readdirSync(sysroot)) {
+      if (SKIP_TOP.has(name)) continue;
+      const full = join(sysroot, name);
+      let st;
+      try { st = lstatSync(full); } catch { continue; }
+      const gpath = `/${name}`;
+      if (st.isSymbolicLink()) {
+        if (!(gpath in symlinks)) symlinks[gpath] = readlinkSync(full);
+      } else if (st.isDirectory()) {
+        if (WRITABLE_TOP.has(name)) {
+          dirs.push(gpath);
+        } else {
+          // Move any `--file` entries that fall inside this read-only partition
+          // into its overlay map so `--bind fstab.gex=/vendor/etc/fstab.ranchu`
+          // overrides the host sysroot file cleanly.
+          const prefix = `${gpath}/`;
+          let overlays = null;
+          for (const gp of Object.keys(files)) {
+            if (gp.startsWith(prefix)) {
+              overlays ??= new Map();
+              const rel = gp.slice(gpath.length);
+              overlays.set(rel, {
+                bytes: files[gp],
+                mode: modes[gp] ?? 0o644,
+                mtimeMs: (mtimes[gp] ?? 0) * 1000,
+                ino: nextOverlayIno++,
+              });
+              delete files[gp];
+            }
           }
-          mtimes[gpath] = Math.trunc(st.mtimeMs / 1000);
-          modes[gpath] = st.mode & 0o7777;
-        } catch {}
-      }
-    }
-  }
-  // Ensure writable /data/local/tmp exists and carry any small fixtures there
-  // (e.g. hello.jar placed by tests/android/oracle/art.sh).
-  dirs.push('/data/local', '/data/local/tmp');
-  const localTmp = join(sysroot, 'data/local/tmp');
-  try {
-    for (const f of readdirSync(localTmp)) {
-      const full = join(localTmp, f);
-      const st = lstatSync(full);
-      if (st.isFile() && st.size < (4 << 20)) {
-        const gp = `/data/local/tmp/${f}`;
-        if (!(gp in files)) {
-          files[gp] = readFileSync(full);
-          mtimes[gp] = Math.trunc(st.mtimeMs / 1000);
-          modes[gp] = st.mode & 0o7777;
+          const id = pageFsHost.add(makeNodeDirProvider(full, sysroot, false, overlays));
+          pageFsMounts.push([gpath, id]);
+        }
+      } else if (st.isFile()) {
+        if (!(gpath in files)) {
+          try {
+            if (st.size >= DIR_LAZY_MIN && !dirEager) {
+              accessSync(full, fsc.R_OK);
+              lazy.push([gpath, st.size, full.replace(/^\/+/, '')]);
+              process.env.GEX_NODE_LAZY = '1';
+            } else {
+              files[gpath] = readFileSync(full);
+            }
+            mtimes[gpath] = Math.trunc(st.mtimeMs / 1000);
+            modes[gpath] = st.mode & 0o7777;
+          } catch {}
         }
       }
     }
-  } catch {}
-  // Mount each top-level sysroot partition into the global kernel's pagefs.
+    // Ensure writable /data/local/tmp exists and carry any small fixtures there
+    // (e.g. hello.jar placed by tests/android/oracle/art.sh).
+    dirs.push('/data/local', '/data/local/tmp');
+    const localTmp = join(sysroot, 'data/local/tmp');
+    try {
+      for (const f of readdirSync(localTmp)) {
+        const full = join(localTmp, f);
+        const st = lstatSync(full);
+        if (st.isFile() && st.size < (4 << 20)) {
+          const gp = `/data/local/tmp/${f}`;
+          if (!(gp in files)) {
+            files[gp] = readFileSync(full);
+            mtimes[gp] = Math.trunc(st.mtimeMs / 1000);
+            modes[gp] = st.mode & 0o7777;
+          }
+        }
+      }
+    } catch {}
+  }
+  for (const [gpath, hdir] of bindDirs) {
+    const id = pageFsHost.add(makeNodeDirProvider(hdir, null, true, null));
+    pageFsMounts.push([gpath, id]);
+  }
+  // Mount each pagefs directory into the global kernel before pid 1 starts.
   const scratch = new WebAssembly.Memory(MEM64
     ? { address: 'i64', initial: 1n, maximum: 1n, shared: SHARED }
     : { initial: 1, maximum: 1, shared: SHARED });
@@ -730,7 +873,7 @@ if (sysroot && kernel) {
   kernelThread(kExp, helperStackTop(kExp, 'hostFwd'));
   const enc = new TextEncoder();
   const sptr = MEM64 ? 0n : 0;
-  for (const [gpath, id] of sysrootMounts) {
+  for (const [gpath, id] of pageFsMounts) {
     const b = enc.encode(gpath);
     new Uint8Array(scratch.buffer, 0, b.length).set(b);
     kExp.k_pagefs_mount(sptr, b.length, id);
@@ -801,6 +944,7 @@ const host = new ProcessHost({
     glChannel,
     gfxstreamChannel,
     pageFs: pageFsHost?.control,
+    bootconfig: bootconfig || undefined,
     emulatorHost: process.env.GEX_EMULATOR_HOST === '1' || undefined,
     // GEX_TEST_BREAK_STACK_GUARD=1: each Worker's shim stack guard broken at
     // its start (a test-only switch).

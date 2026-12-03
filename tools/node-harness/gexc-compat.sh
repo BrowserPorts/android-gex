@@ -21,8 +21,10 @@ def main() -> int:
     uid = None
     argv0 = None
     sysroot = None
+    bootconfig = None
     cwd = None
     binds = []
+    bind_dirs = []
     envs = []
     while args:
         if args[0] == "--uid" and len(args) >= 2:
@@ -34,6 +36,9 @@ def main() -> int:
         elif args[0] == "--sysroot" and len(args) >= 2:
             sysroot = os.path.abspath(args[1])
             args = args[2:]
+        elif args[0] == "--bootconfig" and len(args) >= 2:
+            bootconfig = os.path.abspath(args[1])
+            args = args[2:]
         elif args[0] == "--cwd" and len(args) >= 2:
             cwd = args[1]
             args = args[2:]
@@ -41,7 +46,11 @@ def main() -> int:
             spec = args[1]
             if "=" in spec:
                 host_p, guest_p = spec.split("=", 1)
-                binds.append((guest_p, os.path.abspath(host_p)))
+                abs_host = os.path.abspath(host_p)
+                if os.path.isdir(abs_host):
+                    bind_dirs.append((guest_p, abs_host))
+                else:
+                    binds.append((guest_p, abs_host))
             args = args[2:]
         elif args[0] == "--env" and len(args) >= 2:
             envs.append(args[1])
@@ -52,7 +61,7 @@ def main() -> int:
             break
 
     if not args:
-        sys.stderr.write("usage: gexc-compat.sh [run] [--uid N] [--mem64] [--sysroot DIR] [--bind H=G] [--env K=V] [--argv0 S] <prog> [args...]\n")
+        sys.stderr.write("usage: gexc-compat.sh [run] [--uid N] [--mem64] [--sysroot DIR] [--bootconfig FILE] [--bind H=G] [--env K=V] [--argv0 S] <prog> [args...]\n")
         return 2
 
     prog = os.path.abspath(args[0])
@@ -61,9 +70,14 @@ def main() -> int:
     cmd = ["sh", run_sh]
     if sysroot:
         cmd.extend(["--sysroot", sysroot])
+    if bootconfig:
+        cmd.extend(["--bootconfig", bootconfig])
     bound_guests = set()
     for guest_p, host_p in binds:
         cmd.extend(["--file", f"{guest_p}={host_p}"])
+        bound_guests.add(guest_p)
+    for guest_p, host_p in bind_dirs:
+        cmd.extend(["--bind-dir", f"{guest_p}={host_p}"])
         bound_guests.add(guest_p)
     guest_argv0 = argv0 if argv0 is not None else prog
     if not sysroot or not prog.startswith(sysroot + "/"):
@@ -84,6 +98,8 @@ def main() -> int:
     env = os.environ.copy()
     if uid is not None:
         env["GEX_UID"] = uid
+    if sysroot and "GEX_NULL_GUARD" not in env:
+        env["GEX_NULL_GUARD"] = "1"
 
     timeout_s = env.get("GEX_TEST_TIMEOUT")
     if timeout_s:

@@ -1560,7 +1560,7 @@ export class Gex {
    *  constructor is told. Per runtime, not a global: the single-thread
    *  build's processes of both flavours share one realm. */
   #wide = false;
-  #memory; #shim; #guest; #env; #u8; #imports; #net = null; #netShared = false; #gl = null; #d3d = false; #gfxstream = null; #emulatorHost = false; #wl = null;
+  #memory; #shim; #guest; #env; #u8; #imports; #net = null; #netShared = false; #gl = null; #d3d = false; #gfxstream = null; #emulatorHost = false; #bootconfig = null; #wl = null;
   // The channel `#turn` posts to itself on, made once and kept.
   #tick = null;
   // Translated modules this Worker has put into its own dispatch tables. Per
@@ -2723,6 +2723,7 @@ export class Gex {
     if (this.#emulatorHost || globalThis.process?.env?.GEX_EMULATOR_HOST === '1') {
       this.#shim.exports.gex_set_emulator_host?.(1);
     }
+    this.#applyBootconfig();
     this.#shim.exports.gex_set_gfxstream?.(this.#gfxstream ? 1 : 0);
     // And `useCgen`, before the process boots: the exe and ntdll are mapped
     // there, and their units are looked up then.
@@ -3389,6 +3390,7 @@ export class Gex {
       if (this.#emulatorHost || globalThis.process?.env?.GEX_EMULATOR_HOST === '1') {
         this.#shim.exports.gex_set_emulator_host?.(1);
       }
+      this.#applyBootconfig();
       this.#shim.exports.gex_set_gfxstream?.(this.#gfxstream ? 1 : 0);
       this.#shim.exports.gex_set_wl?.(this.#wl ? 1 : 0);
       if (this.#wlOut) this.#shim.exports.gex_set_wl_output?.(...this.#wlOut);
@@ -8793,6 +8795,20 @@ export class Gex {
   useEmulatorHost(on) {
     this.#emulatorHost = !!on;
     this.#shim?.exports?.gex_set_emulator_host?.(on ? 1 : 0);
+  }
+
+  useBootconfig(text) {
+    this.#bootconfig = typeof text === 'string' ? text : null;
+    this.#applyBootconfig();
+  }
+
+  #applyBootconfig() {
+    if (!this.#bootconfig || !this.#shim?.exports?.gex_set_bootconfig) return;
+    const b = new TextEncoder().encode(this.#bootconfig);
+    const p = this.#shim.exports.gex_alloc(b.length) >>> 0;
+    this.#bytes().set(b, p);
+    this.#shim.exports.gex_set_bootconfig(p, b.length);
+    this.#shim.exports.gex_free?.(p, b.length);
   }
 
   /**

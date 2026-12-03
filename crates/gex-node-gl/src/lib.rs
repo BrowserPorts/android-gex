@@ -450,6 +450,7 @@ fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<Str
         },
     )?;
     r.set_dma(Box::new(NodeDma));
+    let frame_path = frame_path.or_else(|| std::env::var("GEX_GFXSTREAM_FRAME").ok());
     if let Some(path) = frame_path.filter(|s| !s.is_empty()) {
         let path = std::path::PathBuf::from(path);
         let mut last: Option<std::time::Instant> = None;
@@ -732,6 +733,57 @@ unsafe extern "C" fn napi_gfxstream_dma_changes(env: NapiEnv, _info: NapiCallbac
     js_u32(env, DMA_CHANGES.load(Ordering::Relaxed) as u32)
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn lgetxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize) -> isize;
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn getxattr(
+        path: *const c_char,
+        name: *const c_char,
+        value: *mut c_void,
+        size: usize,
+        position: u32,
+        options: i32,
+    ) -> isize;
+}
+
+/// `fsLgetxattr(path: string, name: string, out: Uint8Array) -> i32`
+/// Returns bytes read (>= 0) or negated Linux errno (-61 ENODATA, -2 ENOENT, -34 ERANGE).
+unsafe extern "C" fn napi_fs_lgetxattr(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 3usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 3];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 3 {
+        return js_i32(env, -22);
+    }
+    let (Some(path), Some(name), Some(out)) = (arg_string(env, argv[0]), arg_string(env, argv[1]), arg_bytes_mut(env, argv[2])) else {
+        return js_i32(env, -22);
+    };
+    let (Ok(cp), Ok(cn)) = (std::ffi::CString::new(path), std::ffi::CString::new(name)) else {
+        return js_i32(env, -22);
+    };
+    #[cfg(target_os = "linux")]
+    let r = lgetxattr(cp.as_ptr(), cn.as_ptr(), out.as_mut_ptr() as *mut c_void, out.len());
+    #[cfg(target_os = "macos")]
+    let r = getxattr(cp.as_ptr(), cn.as_ptr(), out.as_mut_ptr() as *mut c_void, out.len(), 0, 1 /* XATTR_NOFOLLOW */);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let r: isize = -1;
+    if r >= 0 {
+        return js_i32(env, r as i32);
+    }
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+    let linux_err = match err {
+        #[cfg(target_os = "macos")]
+        93 => 61, // ENOATTR -> ENODATA
+        #[cfg(target_os = "macos")]
+        45 => 95, // ENOTSUP -> EOPNOTSUPP
+        e => e,
+    };
+    js_i32(env, -linux_err)
+}
+
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)
 unsafe extern "C" fn napi_gfxstream_pipe_count(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     let n = gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.len() as i32;
@@ -765,5 +817,6 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"gfxstreamDmaWrite", napi_gfxstream_dma_write);
     export_fn(env, exports, c"gfxstreamDmaChanges", napi_gfxstream_dma_changes);
     export_fn(env, exports, c"gfxstreamPipeCount", napi_gfxstream_pipe_count);
+    export_fn(env, exports, c"fsLgetxattr", napi_fs_lgetxattr);
     exports
 }

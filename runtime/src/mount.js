@@ -7,15 +7,15 @@
 
 import { HEAD, SLOT, SLOTS, DATA, ASKED, TAKEN, DONE, makePageFsControl } from '../../hosts/browser/js/page-fs.mjs';
 
-const OP = { STAT: 1, LSTAT: 2, READDIR: 3, OPEN: 4, READ: 5, WRITE: 6, CLOSE: 7, MKDIR: 8, UNLINK: 9, RMDIR: 10, RENAME: 11, TRUNCATE: 12, CHMOD: 13, UTIMES: 14, READLINK: 15, SYMLINK: 16, HOSTCALL: 17, HOSTREAD: 18, HOSTDONE: 19 };
+const OP = { STAT: 1, LSTAT: 2, READDIR: 3, OPEN: 4, READ: 5, WRITE: 6, CLOSE: 7, MKDIR: 8, UNLINK: 9, RMDIR: 10, RENAME: 11, TRUNCATE: 12, CHMOD: 13, UTIMES: 14, READLINK: 15, SYMLINK: 16, HOSTCALL: 17, HOSTREAD: 18, HOSTDONE: 19, GETXATTR: 20 };
 const O = { ACCMODE: 3, WRONLY: 1, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000 };
 const ERRNO = {
   EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EAGAIN: 11, ENOMEM: 12, EACCES: 13, EBUSY: 16, EEXIST: 17, EXDEV: 18,
-  ENODEV: 19, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EFBIG: 27, ENOSPC: 28, EROFS: 30, ENAMETOOLONG: 36,
-  ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40, ENOTSUP: 95, EOPNOTSUPP: 95, ETIMEDOUT: 110,
+  ENODEV: 19, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EFBIG: 27, ENOSPC: 28, EROFS: 30, ERANGE: 34, ENAMETOOLONG: 36,
+  ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40, ENODATA: 61, ENOTSUP: 95, EOPNOTSUPP: 95, ETIMEDOUT: 110,
 };
 const TYPE = { file: 1, directory: 2, symlink: 3 };
-const STAT_BYTES = 32;
+const STAT_BYTES = 40;
 
 /** An error a provider threw, as a negated errno: its `errno` (positive or
  *  negative), its `code` ('ENOENT'), a DOMException's name, else EIO. */
@@ -50,6 +50,10 @@ function putStat(dv, at, st) {
   dv.setBigInt64(at + 16, BigInt(Math.floor(mt / 1000)), true);
   const ino = Number(st?.ino ?? 0);
   dv.setBigUint64(at + 24, BigInt(Number.isFinite(ino) && ino > 0 ? Math.floor(ino) : 0), true);
+  const uid = Number.isInteger(st?.uid) ? st.uid >>> 0 : 0xffffffff;
+  const gid = Number.isInteger(st?.gid) ? st.gid >>> 0 : 0xffffffff;
+  dv.setUint32(at + 32, uid, true);
+  dv.setUint32(at + 36, gid, true);
 }
 
 /** The page's filesystems, its host calls, and the requests for them. One
@@ -261,6 +265,13 @@ export class PageFsHost {
         if (!fs.symlink) throw fail('EPERM');
         await fs.symlink(path, path2);
         return [0, null];
+      case OP.GETXATTR: {
+        if (!fs.getxattr) throw fail('ENODATA');
+        const val = await fs.getxattr(path, path2);
+        if (!val) throw fail('ENODATA');
+        const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
+        return [bytes.length, bytes];
+      }
       default:
         throw fail('ENOSYS');
     }

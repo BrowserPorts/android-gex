@@ -1042,6 +1042,7 @@ async function handle(msg) {
   // The GL device runs D3D too: /dev/gex-d3d beside /dev/gex-gl.
   if (msg.glChannel?.d3d) gex.useD3d(true);
   if (msg.emulatorHost) gex.useEmulatorHost(true);
+  if (msg.bootconfig) gex.useBootconfig(msg.bootconfig);
   if (msg.gfxstreamChannel) {
     const { GfxstreamProxy } = await bridge('gfxstream');
     gex.useGfxstream(new GfxstreamProxy(msg.gfxstreamChannel));
