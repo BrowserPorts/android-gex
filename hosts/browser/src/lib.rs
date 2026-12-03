@@ -17215,16 +17215,27 @@ fn dying_frames() -> String {
     let reg = |i: u8| gm.read_u64(ctx_addr + ctx::x(i) as u64).unwrap_or(0);
     let sp = gm.read_u64(ctx_addr + ctx::SP as u64).unwrap_or(0);
     let mut out = format!(
-        " x0={:#x} x1={:#x} x2={:#x} x8={:#x} x19={:#x} x29={:#x} x30={:#x} {} sp={sp:#x}",
+        " x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} x17={:#x} x19={:#x} x29={:#x} x30={:#x} {} sp={sp:#x}",
         reg(0),
         reg(1),
         reg(2),
         reg(8),
+        reg(16),
+        reg(17),
         reg(19),
         reg(29),
         reg(30),
         object_off_at(reg(30)),
     );
+    let (f_pc, f_addr, f_wr) = LAST_ACCESS_FAULT.with(|f| f.get());
+    if f_pc != 0 {
+        out.push_str(&format!(
+            " last_fault=({} {:#x} at pc={:#x})",
+            if f_wr { "write" } else { "read" },
+            f_addr,
+            f_pc,
+        ));
+    }
     // What x0 points at (a method's `this`): its mapping and first words,
     // with those of the object its first word points at (a d-pointer). A
     // freed glibc chunk shows its tcache link and key there.
@@ -18857,6 +18868,11 @@ fn heal_dirs(start: u64) {
     }
 }
 
+thread_local! {
+    /// pc, address, and write flag of the last access fault delivered to the guest.
+    static LAST_ACCESS_FAULT: std::cell::Cell<(u64, u64, bool)> = const { std::cell::Cell::new((0, 0, false)) };
+}
+
 /// An access check failed (`cache_op::PERM_READ`, `PERM_WRITE`): the
 /// instruction at `pc`, whose state the context holds, would load from or
 /// store to `addr`. The process's map decides (`Kernel::access_verdict`):
@@ -18881,13 +18897,16 @@ fn access_fault(ctx: i32, pc: u64, addr: u64, size: u32, write: bool) -> ! {
             let _ = gm.write_u64(c + ctx::PC as u64, pc);
             resume(pc)
         }
-        Some((at, fault, signo)) => match sigs::fault_as(&mut gm, c, signo, Some(fault), pc, at) {
-            gex_kernel::signal::Delivery::Resume(target) => resume(target),
-            _ => {
-                trace_line(&format!("gex: {} at {addr:#x} its page does not allow, at pc={pc:#x} (signal {signo})\n", if write { "a store" } else { "a load" }));
-                exit_here(-(signo as i32), Some(pc));
+        Some((at, fault, signo)) => {
+            LAST_ACCESS_FAULT.with(|f| f.set((pc, addr, write)));
+            match sigs::fault_as(&mut gm, c, signo, Some(fault), pc, at) {
+                gex_kernel::signal::Delivery::Resume(target) => resume(target),
+                _ => {
+                    trace_line(&format!("gex: {} at {addr:#x} its page does not allow, at pc={pc:#x} (signal {signo})\n", if write { "a store" } else { "a load" }));
+                    exit_here(-(signo as i32), Some(pc));
+                }
             }
-        },
+        }
     }
     trap();
 }
