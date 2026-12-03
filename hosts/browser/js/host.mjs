@@ -662,8 +662,8 @@ export class ProcessHost {
     }
     this.#evictPageKeys(evicted);
   }
-  /** Drop evicted page-wide module keys from pooled and active Workers so V8
-   *  can collect unused NativeModules and reclaim WasmCodePointerTable slots. */
+  /** Drop evicted page-wide module keys from pooled Workers so V8 can collect
+   *  unused NativeModules and reclaim WasmCodePointerTable slots. */
   #evictPageKeys(keys) {
     if (!keys.length) return;
     for (const p of this.#warm) {
@@ -671,9 +671,6 @@ export class ProcessHost {
       let any = false;
       for (const k of keys) if (p[POOLED].delete(k)) any = true;
       if (any) p.postMessage({ kind: 'droppedModules', keys });
-    }
-    for (const other of this.#workers.values()) {
-      other.postMessage({ kind: 'droppedModules', keys });
     }
   }
   /** Unit module `key` to process `proc`'s live Workers but `from`. */
@@ -2086,7 +2083,7 @@ export class ProcessHost {
               this.#poolModule(m.key, m.mod);
               this.#unitBytes += Number(m.key.split(':')[1]);
               const evicted = [];
-              while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > UNIT_PAGE_MODULES) && this.#unitModules.size > 1) {
+              while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > RELAY_MODULES) && this.#unitModules.size > 1) {
                 const oldest = this.#unitModules.keys().next().value;
                 this.#unitBytes -= Number(oldest.split(':')[1]);
                 this.#unitModules.delete(oldest);

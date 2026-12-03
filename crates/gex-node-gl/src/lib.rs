@@ -769,19 +769,28 @@ unsafe extern "C" fn napi_fs_lgetxattr(env: NapiEnv, info: NapiCallbackInfo) -> 
     #[cfg(target_os = "macos")]
     let r = getxattr(cp.as_ptr(), cn.as_ptr(), out.as_mut_ptr() as *mut c_void, out.len(), 0, 1 /* XATTR_NOFOLLOW */);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let r: isize = -1;
-    if r >= 0 {
-        return js_i32(env, r as i32);
+    return js_i32(env, -95); // EOPNOTSUPP
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if r >= 0 {
+            return js_i32(env, r as i32);
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+        let linux_err = match err {
+            #[cfg(target_os = "macos")]
+            45 => 95, // ENOTSUP -> EOPNOTSUPP
+            #[cfg(target_os = "macos")]
+            62 => 40, // ELOOP
+            #[cfg(target_os = "macos")]
+            63 => 36, // ENAMETOOLONG
+            #[cfg(target_os = "macos")]
+            93 => 61, // ENOATTR -> ENODATA
+            #[cfg(target_os = "macos")]
+            102 => 95, // EOPNOTSUPP
+            e => e,
+        };
+        js_i32(env, -linux_err)
     }
-    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
-    let linux_err = match err {
-        #[cfg(target_os = "macos")]
-        93 => 61, // ENOATTR -> ENODATA
-        #[cfg(target_os = "macos")]
-        45 => 95, // ENOTSUP -> EOPNOTSUPP
-        e => e,
-    };
-    js_i32(env, -linux_err)
 }
 
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)

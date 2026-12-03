@@ -609,6 +609,7 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
     if (n >= 0) return xattrScratch.slice(0, n);
     return null;
   };
+  const isHostRoot = typeof process.getuid === 'function' && process.getuid() === 0;
   const ownerOf = (st, fullPath) => {
     if (fullPath) {
       const b = readHostXattr(fullPath, 'user.gex.owner');
@@ -620,7 +621,7 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
         }
       }
     }
-    return { uid: st.uid, gid: st.gid };
+    return isHostRoot ? { uid: st.uid, gid: st.gid } : { uid: 0xffffffff, gid: 0xffffffff };
   };
   const statOf = (st, fullPath = null) => {
     const { uid, gid } = ownerOf(st, fullPath);
@@ -636,21 +637,32 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
   };
   const makeNodeDirProvider = (baseDir, rootDir, writable = false, overlays = null) => {
     const linkCache = new Map();
+    const baseResolved = resolve(baseDir);
+    const jail = resolve(rootDir || baseDir);
+    const assertInside = (absPath, root) => {
+      const r = resolve(absPath);
+      if (r !== root && !r.startsWith(root + '/')) {
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      }
+      return r;
+    };
     const normRel = (p) => `/${(p || '').replace(/^\/+/, '').replace(/\/+$/, '')}`;
-    const resolveInside = (rel) => {
+    const toPath = (rel) => {
       const clean = (rel || '/').replace(/^\/+/, '');
-      let cur = clean ? join(baseDir, clean) : baseDir;
+      return assertInside(clean ? join(baseResolved, clean) : baseResolved, baseResolved);
+    };
+    const resolveInside = (rel) => {
+      let cur = toPath(rel);
       for (let hops = 0; hops < 40; hops++) {
+        cur = assertInside(cur, jail);
         const st = lstatSync(cur);
         if (!st.isSymbolicLink()) return { path: cur, st };
         const target = readlinkSync(cur);
-        cur = target.startsWith('/') && rootDir ? join(rootDir, target.replace(/^\/+/, '')) : resolve(dirname(cur), target);
+        cur = target.startsWith('/')
+          ? assertInside(join(jail, target.replace(/^\/+/, '')), jail)
+          : assertInside(resolve(dirname(cur), target), jail);
       }
       throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' });
-    };
-    const toPath = (rel) => {
-      const clean = (rel || '/').replace(/^\/+/, '');
-      return clean ? join(baseDir, clean) : baseDir;
     };
     const overlayOf = (p) => overlays?.get(normRel(p)) ?? null;
     return {
@@ -712,30 +724,36 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
       open(p, opts) {
         const ov = overlayOf(p);
         if (ov) {
-          if (opts?.write || opts?.truncate || opts?.append) {
-            throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
-          }
           if (opts?.create && opts?.exclusive) {
             throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+          }
+          if (opts?.write || opts?.truncate || opts?.append) {
+            throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
           }
           return { bytes: ov.bytes };
         }
         const wantWrite = !!(opts?.write || opts?.truncate || opts?.append);
-        if (!writable && wantWrite) {
-          throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
-        }
         if (!writable) {
           let real;
           try {
             real = resolveInside(p).path;
           } catch (e) {
             if (opts?.create && e?.code === 'ENOENT') {
+              // Missing parent is ENOENT; missing leaf in existing parent is EROFS.
+              try {
+                lstatSync(dirname(toPath(p)));
+              } catch {
+                throw e;
+              }
               throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
             }
             throw e;
           }
           if (opts?.create && opts?.exclusive) {
             throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+          }
+          if (wantWrite) {
+            throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
           }
           return { fd: openSync(real, 'r') };
         }
