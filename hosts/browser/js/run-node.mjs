@@ -610,7 +610,7 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
     return null;
   };
   const ownerOf = (st, fullPath) => {
-    if (process.platform === 'darwin' && fullPath) {
+    if (fullPath) {
       const b = readHostXattr(fullPath, 'user.gex.owner');
       if (b) {
         const parts = new TextDecoder().decode(b).trim().split(/\s+/);

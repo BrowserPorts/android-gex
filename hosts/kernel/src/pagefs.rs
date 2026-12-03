@@ -425,9 +425,15 @@ impl FileSystem for PageFs {
     }
 
     fn open(&self, rel: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let created = (flags & oflags::O_CREAT != 0) && self.stat(LSTAT, rel).is_err();
         let mut out = [0u8; STAT_BYTES + 4];
         // The page opens a file; a directory it only stats (handle -1).
         self.req(OPEN).flags(flags as u32).mode(mode).paths(&abs(rel), "").call(&mut out)?;
+        if created {
+            if let Some(owner) = gex_kernel::vfs::Maker::current() {
+                owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert((self.id, rel.trim_matches('/').to_string()), owner);
+            }
+        }
         let meta = self.meta(&out, rel);
         let h = i32::from_le_bytes(out[STAT_BYTES..].try_into().unwrap());
         if meta.file_type == FileType::Directory {
@@ -466,7 +472,11 @@ impl FileSystem for PageFs {
     }
 
     fn mkdir(&self, rel: &str, mode: u32) -> Result<(), Errno> {
-        self.req(MKDIR).mode(mode).paths(&abs(rel), "").unit()
+        self.req(MKDIR).mode(mode).paths(&abs(rel), "").unit()?;
+        if let Some(owner) = gex_kernel::vfs::Maker::current() {
+            owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert((self.id, rel.trim_matches('/').to_string()), owner);
+        }
+        Ok(())
     }
 
     fn rmdir(&self, rel: &str) -> Result<(), Errno> {
@@ -481,11 +491,21 @@ impl FileSystem for PageFs {
         self.req(RENAME).paths(&abs(from), &abs(to)).unit()?;
         let k_from = (self.id, from.trim_matches('/').to_string());
         let k_to = (self.id, to.trim_matches('/').to_string());
-        if let Some(o) = owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&k_from) {
-            owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert(k_to.clone(), o);
+        {
+            let mut owners = owner_store().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(o) = owners.remove(&k_from) {
+                owners.insert(k_to.clone(), o);
+            } else {
+                owners.remove(&k_to);
+            }
         }
-        if let Some(x) = xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&k_from) {
-            xattr_store().lock().unwrap_or_else(|e| e.into_inner()).insert(k_to, x);
+        {
+            let mut xattrs = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(x) = xattrs.remove(&k_from) {
+                xattrs.insert(k_to, x);
+            } else {
+                xattrs.remove(&k_to);
+            }
         }
         Ok(())
     }
@@ -524,7 +544,11 @@ impl FileSystem for PageFs {
     }
 
     fn symlink(&self, target: &str, rel: &str) -> Result<(), Errno> {
-        self.req(SYMLINK).paths(target, &abs(rel)).unit()
+        self.req(SYMLINK).paths(target, &abs(rel)).unit()?;
+        if let Some(owner) = gex_kernel::vfs::Maker::current() {
+            owner_store().lock().unwrap_or_else(|e| e.into_inner()).insert((self.id, rel.trim_matches('/').to_string()), owner);
+        }
+        Ok(())
     }
 
     fn link(&self, _from: &str, _to: &str) -> Result<(), Errno> {
