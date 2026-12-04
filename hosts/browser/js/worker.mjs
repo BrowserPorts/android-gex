@@ -294,11 +294,23 @@ port.on((msg) => {
   // and the next one starts on a new call (see `workerMain`).
   if (msg?.kind === 'reset') {
     life.on = false;
+    workerGex = null;
+    preattached = null;
+    spareGot = null;
+    spareWaiter = null;
+    stdinWaiter = null;
+    lflag = () => 0;
+    winsize = () => {};
+    arrived.length = 0;
+    wanted.clear();
+    forkReadyWaiters.clear();
+    unitFiles.clear();
     resetRealm();
     workerMain(rawPort, { pooled, runs }).catch((e) => {
       console.error('gex: a given-back worker could not start again:', e?.stack ?? e);
       rawPort.post({ kind: 'threw', message: String(e?.message ?? e) });
     });
+    if (typeof globalThis.gc === 'function') queueMicrotask(globalThis.gc);
     return;
   }
   handle(msg).catch((e) => {
@@ -450,6 +462,7 @@ async function handle(msg) {
   // let go of: dropped here as well.
   if (msg?.kind === 'droppedModules') {
     workerGex?.dropSharedModules(msg.keys);
+    preattached?.then((p) => p?.gex?.dropSharedModules(msg.keys));
     for (const k of msg.keys ?? []) pooled.delete(k);
     return;
   }
@@ -489,7 +502,7 @@ async function handle(msg) {
         mem64,
         kernel: { ...msg.kernel, stackTop: stack },
         shared,
-        modules: pooled,
+        modules: new Map(pooled),
         fiber: rawPort.fiber ?? null,
       });
       await gex.preattach(msg.shim, msg.guest);
@@ -987,7 +1000,7 @@ async function handle(msg) {
       memory: msg.memory ?? msg.recycledMemory ?? null,
       moduleStore: msg.moduleStore ?? null,
       shared: !!msg.shared,
-      modules: pooled,
+      modules: new Map(pooled),
       fiber: rawPort.fiber ?? null,
       mem64: !!msg.mem64,
     });
@@ -998,7 +1011,10 @@ async function handle(msg) {
     if (!msg.memory) await endUnstarted(msg).catch((err) => console.error(`[gex] pid ${msg.child?.pid ?? msg.pid ?? '?'}: its end was not recorded: ${err?.message ?? err}`));
     throw e;
   }
-  if (gex === pre?.gex) gex.setEnv(new WorkerEnv());
+  if (gex === pre?.gex) {
+    gex.setEnv(new WorkerEnv());
+    for (const [key, mod] of pooled) gex.addSharedModule(key, mod);
+  }
   // A runtime made ahead of the message (`preattach`) has its shim already.
   if (msg.noHeadroom) gex.shim?.exports.gex_set_no_headroom?.(1);
   // Module-scope, so a `sharedModule` message (which arrives outside this

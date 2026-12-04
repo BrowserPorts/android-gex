@@ -4078,8 +4078,11 @@ export class Gex {
     // A program the page started (host.mjs `spawnExec`): the shim settles its
     // memory flavour and environment as an execve would.
     if (child.page) e.gex_page_program?.();
-    if (SP_CODE && single.on) return this.#putBytesP(child.exec, e.gex_adopted_exec);
-    return this.#putBytes(child.exec, e.gex_adopted_exec);
+    const r = (SP_CODE && single.on)
+      ? await this.#putBytesP(child.exec, e.gex_adopted_exec)
+      : this.#putBytes(child.exec, e.gex_adopted_exec);
+    this.#execGen = this.#committedExecGen();
+    return r;
   }
 
   /** `#putBytes` for the single-thread build: `f` on a JSPI stack of its own
@@ -4603,6 +4606,7 @@ export class Gex {
     this.#promise = !thread.spare;
     // A Worker whose last thread ended (`parkThread`) is attached already.
     if (!thread.parked) await this.attach(shimWasm, guestWasm, { devices: false });
+    this.#execGen = this.#committedExecGen();
     // The hot tier's helper (`#fjitHelperDue`): no thread, no module to
     // install, the JIT's queue until the process's program is over.
     if (thread.fjitHelper) {
@@ -4660,6 +4664,7 @@ export class Gex {
     _t('attached, adopting');
     const entry = this.#shim.exports.gex_adopt_thread(thread.tid);
     this.adoptGen = this.#shim.exports.gex_exec_gen?.() ?? 0;
+    this.#execGen = this.#committedExecGen();
     // Gone before its Worker came up: the process exec'd (the other threads go
     // with the old program) or ended. Nothing to run, and nothing wrong.
     if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true };
@@ -4698,6 +4703,7 @@ export class Gex {
     const e = this.#shim.exports;
     const entry = e.gex_snap_thread(thread.tid, BigInt(thread.snap.pc), BigInt(thread.snap.sp));
     if (!entry) throw new Error(`snapshot: process has no thread ${thread.tid}`);
+    this.#execGen = this.#committedExecGen();
     if (thread.procOpts) this.#opts = thread.procOpts;
     await this.#catchUp();
     this.#cgenCatchUp();
@@ -6626,6 +6632,7 @@ export class Gex {
   }
 
   #cgenCatchUp(spare = false) {
+    this.#dropPreExecModules();
     const e = this.#shim.exports;
     if (!e.gex_ftab_log_len) return;
     if (!spare && this.#relayWait.size) this.#relayWait.clear();
@@ -8636,6 +8643,7 @@ export class Gex {
     // (out of guest code, so the exec did not wait for it): what is staged
     // and published now is the new program's, for that thread's Worker.
     if (e.gex_thread_gone?.()) return;
+    this.#dropPreExecModules();
     this.#fjitHelperDue();
     this.#wasmprogServe();
     // ELF libraries' export providers (cgen/elfprov.rs): provider-only units,
@@ -9696,6 +9704,10 @@ export class Gex {
     this.#inherited = [];
     this.#lazyInherited = [];
     this.#compiled = [];
+    for (const k of this.#sharedModules.keys()) {
+      if (!/^(?:u|wasm|cgen|cgenfile|cold|late|plan):/.test(k)) this.#sharedModules.delete(k);
+    }
+    this.#deadKeys.clear();
   }
 
   async #maybeAdopt() {

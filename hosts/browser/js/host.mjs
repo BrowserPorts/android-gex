@@ -256,7 +256,7 @@ const UNIT_PAGE_MODULES = 4096;
 /** The most unit-cache files the page keeps for its Workers (`#unitFiles`). */
 const UNIT_FILES = 16384;
 /** The most wasm the page-wide unit cache (`#unitModules`) keeps compiled. */
-const UNIT_MODULE_BYTES = 128 << 20;
+const UNIT_MODULE_BYTES = 64 << 20;
 /** The most wasm one process's relay cache (`#moduleCache`) keeps: a pc
  *  translated again and again (a dispatch that does not
  *  converge) made a fresh key each time, and an
@@ -564,9 +564,16 @@ export class ProcessHost {
   /** What a starting Worker gets: its process's modules and the page's. */
   #sharedFor(pid, withProcess, w = null) {
     const own = withProcess ? [...(this.#moduleCache.get(String(pid).split(':')[0])?.entries() ?? [])] : [];
-    // And the page's translation units (empty unless `extra.unitCache`),
-    // less those the Worker was given while it waited in the pool.
-    const page = [...this.#pageModules.entries(), ...this.#unitModules.entries(), ...this.#cgenModules.entries(), ...this.#lateModules.entries(), ...this.#planModules.entries()];
+    // Translation units (`#unitModules`) go only to fresh processes
+    // (`!withProcess`), never to sibling thread Workers (which already have
+    // `own` and often park in Atomics.wait, pinning rotated unit modules).
+    const page = [
+      ...this.#pageModules.entries(),
+      ...(withProcess ? [] : this.#unitModules.entries()),
+      ...this.#cgenModules.entries(),
+      ...this.#lateModules.entries(),
+      ...this.#planModules.entries(),
+    ];
     const had = w?.[POOLED];
     return [...own, ...(had ? page.filter(([k]) => !had.has(k)) : page)];
   }
@@ -576,7 +583,7 @@ export class ProcessHost {
    *  demo after a few commands; 2.5 ms to clone in, 1.1 ms more in transit
    *  and 0.7 ms to register, of every child's start). */
   #poolModules(w) {
-    const entries = [...this.#pageModules.entries(), ...this.#unitModules.entries(), ...this.#cgenModules.entries(), ...this.#lateModules.entries(), ...this.#planModules.entries()];
+    const entries = [...this.#pageModules.entries(), ...this.#cgenModules.entries(), ...this.#lateModules.entries(), ...this.#planModules.entries()];
     w[POOLED] = new Set(entries.map(([k]) => k));
     if (entries.length) w.postMessage({ kind: 'pooledModules', entries });
   }
@@ -677,7 +684,14 @@ export class ProcessHost {
     this.#pendingEvict.clear();
     if (!batch.length) return;
     for (const w of this.#workers.values()) {
+      if (w[POOLED]) for (const k of batch) w[POOLED].delete(k);
       w.postMessage({ kind: 'droppedModules', keys: batch });
+    }
+    for (const p of this.#warm) {
+      if (!p[POOLED]) continue;
+      let any = false;
+      for (const k of batch) if (p[POOLED].delete(k)) any = true;
+      if (any) p.postMessage({ kind: 'droppedModules', keys: batch });
     }
   }
   /** Drop evicted page-wide module keys from pooled and live Workers so V8 can
@@ -2136,7 +2150,6 @@ export class ProcessHost {
               this.#unitModules.set(m.key, prev);
             } else {
               this.#unitModules.set(m.key, m.mod);
-              this.#poolModule(m.key, m.mod);
               this.#unitBytes += Number(m.key.split(':')[1]);
               const evicted = [];
               while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > RELAY_MODULES) && this.#unitModules.size > 1) {
