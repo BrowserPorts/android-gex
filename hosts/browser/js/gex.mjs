@@ -6527,8 +6527,16 @@ export class Gex {
     const live = () => !e.gex_exited?.() && (e.gex_exec_gen?.() ?? 0) === gen;
     e.gex_fjit_helper_up(1);
     if (said) console.warn(`[fjit] pid ${pid}: helper up`);
+    const kern = this.#kernelSpec?.memory;
+    const snapWords = kern && this.#kernel?.k_snap_word ? new Int32Array(kern.buffer) : null;
+    const snapAt = snapWords ? ((this.#kernel.k_snap_word() >>> 0) >>> 2) : -1;
     try {
       while (live()) {
+        if (snapWords && Atomics.load(snapWords, snapAt) !== 0) {
+          this.#env.snapParked?.({ pid: e.gex_my_pid?.() ?? 0, fjitHelper: true });
+          await this.#snapWaitWordAsync(false);
+          continue;
+        }
         const word = new Int32Array(this.#memory.buffer, at, 1);
         const seq = Atomics.load(word, 0);
         // The guest's Workers grow the memory as they map code: this
@@ -6537,11 +6545,17 @@ export class Gex {
         const t0 = performance.now();
         const n = e.gex_fjit_bg_translate();
         if (n === -1) {
-          // Nothing queued: until the next root (or a while, to look at the
-          // process again).
+          // Nothing queued: until the next root (or a snapshot request, or a
+          // while to look at the process again).
           const w = Atomics.waitAsync ? Atomics.waitAsync(word, 0, seq, 500) : null;
-          if (w?.async) await w.value;
-          else if (!w) await new Promise((r) => setTimeout(r, 20));
+          if (w?.async) {
+            if (snapWords) {
+              const sw = Atomics.waitAsync(snapWords, snapAt, 0, 500);
+              if (sw.async) await Promise.race([w.value, sw.value]);
+            } else {
+              await w.value;
+            }
+          } else if (!w) await new Promise((r) => setTimeout(r, 20));
           continue;
         }
         const t1 = performance.now();
@@ -7363,6 +7377,101 @@ export class Gex {
       snap_park: (rec) => this.#snapPark(rec),
     };
   }
+  /** Whether this Worker is its process's main Worker (owns Phase-2 dirty-run
+   *  scanning for `memory64` snapshots). */
+  #snapMainWorker = true;
+  setSnapMain(on) { this.#snapMainWorker = !!on; }
+
+  /** Scan all dirty nonzero ranges of a `memory64` process using the shim's
+   *  `gex_image_runs64` while all sibling Workers are parked, skipping clean
+   *  `PROT_NONE` high-arena reservations. Returns `[[at, len], ...]`. */
+  #scanDirtyRuns64() {
+    const e = this.#shim.exports;
+    if (!this.#wide || !e.gex_image_runs64) return null;
+    try { this.#memory.grow(0n); } catch {}
+    let runsCap = 1024;
+    let runsAt = e.gex_alloc(runsCap * 16) >>> 0;
+    const scratch = [[runsAt, runsCap * 16]];
+    try {
+      for (;;) {
+        const live = this.#memory.buffer.byteLength;
+        const n = e.gex_image_runs64(0n, BigInt(live), runsAt, runsCap);
+        if (n >= 0) {
+          const dv = new DataView(this.#memory.buffer, runsAt, n * 16);
+          const out = new Array(n + scratch.length);
+          for (let j = 0; j < n; j++) {
+            out[j] = [Number(dv.getBigUint64(j * 16, true)), Number(dv.getBigUint64(j * 16 + 8, true))];
+          }
+          // Include every scratch allocation range so allocator metadata
+          // written by `gex_free` below is always captured by `snapTake`.
+          for (let j = 0; j < scratch.length; j++) out[n + j] = scratch[j];
+          return out;
+        }
+        e.gex_free?.(runsAt, runsCap * 16);
+        runsCap *= 4;
+        runsAt = e.gex_alloc(runsCap * 16) >>> 0;
+        scratch.push([runsAt, runsCap * 16]);
+      }
+    } finally {
+      e.gex_free?.(runsAt, runsCap * 16);
+    }
+  }
+
+  /** Wait on the kernel's snapshot word through Phase 1 (park = 1), Phase 2
+   *  (quiescent dirty-run scan = 2), and release (= 0). Synchronous variant
+   *  for wasm imports (`#snapPark`). */
+  #snapWaitWordSync(isScanner) {
+    const kern = this.#kernelSpec?.memory, k = this.#kernel;
+    const words = new Int32Array(kern.buffer);
+    const at = (k.k_snap_word() >>> 0) >>> 2;
+    let scanned = false;
+    for (;;) {
+      const v = Atomics.load(words, at);
+      if (v === 0) break;
+      if (v === 2 && isScanner && !scanned) {
+        scanned = true;
+        this.#env.snapRuns?.(this.#scanDirtyRuns64());
+      }
+      Atomics.wait(words, at, v, 1000);
+    }
+  }
+
+  /** Async counterpart of `#snapWaitWordSync` for `#runLoop` and `#fjitServe`. */
+  async #snapWaitWordAsync(isScanner) {
+    const kern = this.#kernelSpec?.memory, k = this.#kernel;
+    const words = new Int32Array(kern.buffer);
+    const at = (k.k_snap_word() >>> 0) >>> 2;
+    let scanned = false;
+    for (;;) {
+      const v = Atomics.load(words, at);
+      if (v === 0) break;
+      if (v === 2 && isScanner && !scanned) {
+        scanned = true;
+        this.#env.snapRuns?.(this.#scanDirtyRuns64());
+      }
+      if (typeof Atomics.waitAsync === 'function') {
+        const w = Atomics.waitAsync(words, at, v, 1000);
+        if (w.async) await w.value;
+      } else {
+        Atomics.wait(words, at, v, 100);
+      }
+    }
+  }
+
+  /** Maximum pages for this process's linear memory (64-bit or 32-bit). */
+  #snapMaxPages() {
+    return this.#wide ? Math.ceil(LIMIT64_BYTES / 65536) : (memCapPages() ?? PAGES);
+  }
+
+  /** Record kernel file extents once (first thread to stop). */
+  #snapNoteExtents() {
+    const kern = this.#kernelSpec?.memory, k = this.#kernel;
+    if (!kern || !k?.k_snap_extents_at) return;
+    const words = new Int32Array(kern.buffer);
+    const h = (k.k_snap_extents_at() >>> 0) >>> 2;
+    if (Atomics.compareExchange(words, h, 0, 1) === 0) k.k_snap_extents();
+  }
+
   /** Park this Worker's thread for the session snapshot, its record `rec`
    *  filled in, until the kernel's snapshot word is cleared. */
   #snapPark(rec) {
@@ -7371,25 +7480,23 @@ export class Gex {
     const dv = () => new DataView(this.#memory.buffer);
     const kern = this.#kernelSpec?.memory;
     if (!kern || !k()) throw new Error('gex.snap_park: no global kernel');
-    const words = new Int32Array(kern.buffer);
-    const at = (k().k_snap_word() >>> 0) >>> 2;
     const r = Number(rec) >>> 0, d = dv();
-    // The first thread to stop lists where the kernel's file bytes lie
-    // (`k_snap_extents`), for the host's references.
-    if (k().k_snap_extents_at) {
-      const h = (k().k_snap_extents_at() >>> 0) >>> 2;
-      if (Atomics.compareExchange(words, h, 0, 1) === 0) k().k_snap_extents();
-    }
+    this.#snapNoteExtents();
+    const canScan64 = !!(this.#wide && this.#snapMainWorker && e.gex_image_runs64);
     this.#env.snapParked?.({
       pid: e.gex_my_pid?.() ?? 0,
       tid: e.gex_snap_tid?.() ?? this.#threadTid,
       rec: r,
       entry: d.getUint32(r + 8, true),
       start: d.getUint32(r + 12, true),
-      maxPages: memCapPages() ?? PAGES,
+      ctx: BigInt(e.gex_snap_ctx?.() ?? 0),
+      mode: 'wasmprog',
+      mem64: this.#wide,
+      canScan64,
+      maxPages: this.#snapMaxPages(),
       moduleStore: this.#moduleStore ?? undefined,
     });
-    while (Atomics.load(words, at) !== 0) Atomics.wait(words, at, Atomics.load(words, at), 1000);
+    this.#snapWaitWordSync(canScan64);
   }
   /** A snapshot's stop where the program's handler came back unwinding,
    *  called by the snapshot entry function (`entryFnSnapModule`, `route`

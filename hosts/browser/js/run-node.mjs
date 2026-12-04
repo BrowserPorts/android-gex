@@ -460,6 +460,7 @@ if (MEM64 && SHARED && kernel) {
 // (`ProcessHost.restore`), in place of the program. A refused snapshot ends
 // the run with status 3, as does asking a restored run for one (both set).
 const SNAP_OUT = process.env.GEX_SNAP_OUT, SNAP_AT = process.env.GEX_SNAP_AT, SNAP_IN = process.env.GEX_SNAP_IN;
+const SNAP_AFTER_MS = process.env.GEX_SNAP_AFTER_MS !== undefined ? Number(process.env.GEX_SNAP_AFTER_MS) : null;
 let snapSeen = '', snapTaken = false;
 function snapWatch(text) {
   if (!SNAP_OUT || !SNAP_AT || snapTaken) return;
@@ -467,6 +468,14 @@ function snapWatch(text) {
   if (!snapSeen.includes(SNAP_AT)) return;
   snapTaken = true;
   setTimeout(snapTake, Number(process.env.GEX_SNAP_DELAY_MS ?? 200));
+}
+if (SNAP_OUT && !SNAP_AT && SNAP_AFTER_MS !== null && Number.isFinite(SNAP_AFTER_MS) && SNAP_AFTER_MS >= 0) {
+  const t = setTimeout(() => {
+    if (snapTaken) return;
+    snapTaken = true;
+    snapTake();
+  }, SNAP_AFTER_MS);
+  t.unref?.();
 }
 async function snapTake() {
   const resume = process.env.GEX_SNAP_RESUME === '1';
@@ -490,28 +499,41 @@ async function snapTake() {
 }
 // A memory as the snapshot holds it (its nonzero runs): NAME.bin the runs'
 // bytes one after another, NAME.map `{ length, runs: [[offset, length]] }`.
-// The bytes written.
+// Chunked at 64 MiB so single runs above 2 GiB stay under Node's syscall cap.
+const SNAP_IO_CHUNK = 64 << 20;
 function snapWrite(name, m) {
   const fd = openSync(`${name}.bin`, 'w');
   let n = 0;
-  for (const [, bytes] of m.runs) { writeSync(fd, bytes); n += bytes.length; }
+  for (const [, bytes] of m.runs) {
+    for (let pos = 0; pos < bytes.length;) {
+      const chunk = Math.min(bytes.length - pos, SNAP_IO_CHUNK);
+      pos += writeSync(fd, bytes, pos, chunk);
+    }
+    n += bytes.length;
+  }
   closeSync(fd);
-  writeFileSync(`${name}.map`, JSON.stringify({ length: m.length, runs: m.runs.map(([at, b]) => [at, b.length]) }));
+  writeFileSync(`${name}.map`, JSON.stringify({
+    length: Number(m.length),
+    runs: m.runs.map(([at, b]) => [Number(at), b.length]),
+  }));
   return n;
 }
 function snapMem(name) {
   const map = JSON.parse(readFileSync(`${name}.map`, 'utf8'));
-  // Run by run: a kernel's file passes what one read may take (2 GiB).
+  // Run by run, chunked so both kernel and mem64 runs stay under Node's 2 GiB readSync cap.
   const fd = openSync(`${name}.bin`, 'r');
   let off = 0;
   const runs = map.runs.map(([at, len]) => {
     const b = Buffer.allocUnsafe(len);
-    for (let got = 0; got < len;) got += readSync(fd, b, got, len - got, off + got);
+    for (let got = 0; got < len;) {
+      const chunk = Math.min(len - got, SNAP_IO_CHUNK);
+      got += readSync(fd, b, got, chunk, off + got);
+    }
     off += len;
-    return [at, b];
+    return [Number(at), b];
   });
   closeSync(fd);
-  return { length: map.length, runs };
+  return { length: Number(map.length), runs };
 }
 // What a snapshot's kernel pages may be by reference to (host.mjs
 // `snapRefs`): this run's bundled files (kind 0, by guest path) and its lazy

@@ -741,9 +741,13 @@ async function handle(msg) {
     // `WebAssembly.Memory` crosses `postMessage` as itself, so the other Worker
     // is on this process's address space.
     // A session snapshot's stop: this Worker's thread parked, its frames
-    // unwound into its record (`Gex#snapImports`).
+    // unwound into its record (`Gex#snapImports`) or at a translated boundary.
     snapParked(info) {
       port.post({ kind: 'snap-parked', ...info, memory: gex.memory });
+    }
+    // Phase-2 dirty runs reported by a parked mem64 process's main Worker.
+    snapRuns(runs) {
+      port.post({ kind: 'snap-runs', runs });
     }
     async spawnThread(thread) {
       recyclable = false;
@@ -1057,6 +1061,7 @@ async function handle(msg) {
   // Module-scope, so a `sharedModule` message (which arrives outside this
   // handler's run/adopt/thread path) can reach this Worker's runtime.
   workerGex = gex;
+  gex.setSnapMain(msg.kind !== 'thread' || !!msg.snapMain);
   gex.setDoorWord(msg.doorWord);
   if (msg.door) gex.setDoor(msg.door);
   if (msg.cgen?.mode) gex.useCgen(msg.cgen.mode);

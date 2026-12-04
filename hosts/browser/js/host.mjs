@@ -276,25 +276,60 @@ const keyBytes = (k) => Number(String(k).split(':')[1]) || 0;
 /** A memory's bytes in a snapshot (`ProcessHost.restore`): a Uint8Array of
  *  all of them, or `{ length, runs }`, its nonzero runs as `[offset, bytes]`
  *  (the rest zero, as a new memory is). */
-function snapLength(m) {
-  return m.length;
+export function snapLength(m) {
+  return Number(m.length);
 }
-/** A memory's nonzero 64 KiB pages, copied, as `{ length, runs }`, less
- *  the pages in `skip` (by offset). */
 /** A restored session's answer to a snapshot request. */
 const SNAP_RESTORED = 'a restored session takes no snapshot: a new one comes from a fresh boot that records';
-function snapTake(buffer, skip = null) {
-  const P = 65536, length = buffer.byteLength;
-  const words = new Int32Array(buffer, 0, length >>> 2);
+/** A memory's nonzero pages, copied, as `{ length, runs }`, less any 64 KiB
+ *  pages in `skip` (by offset). When `dirtyRuns` (`[[at, len], ...]`, e.g.
+ *  from `gex_image_runs64`) is given, only those ranges are scanned (in 4 KiB
+ *  pages) so untouched `PROT_NONE` high-arena reservations in a 64 GiB
+ *  memory64 are never read or faulted. */
+export function snapTake(buffer, skip = null, dirtyRuns = null) {
+  const length = buffer.byteLength;
   const spans = [];
+  if (dirtyRuns) {
+    const P = 4096;
+    const merged = [];
+    for (const r of dirtyRuns) {
+      const a = Math.max(0, Math.floor(Number(r[0]) / P) * P);
+      const b = Math.min(length, Math.ceil((Number(r[0]) + Number(r[1])) / P) * P);
+      if (a < b) merged.push([a, b]);
+    }
+    merged.sort((x, y) => x[0] - y[0]);
+    const ranges = [];
+    for (const [a, b] of merged) {
+      const last = ranges.at(-1);
+      if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+      else ranges.push([a, b]);
+    }
+    for (const [start, end] of ranges) {
+      for (let p = start; p < end; p += P) {
+        if (skip?.has(Math.floor(p / 65536) * 65536)) continue;
+        const n = Math.min(P, end - p);
+        const words = new Int32Array(buffer, p, Math.floor(n / 4));
+        let z = true;
+        for (let i = 0; i < words.length; i++) if (words[i] !== 0) { z = false; break; }
+        if (z) continue;
+        const last = spans.at(-1);
+        if (last && last[0] + last[1] === p) last[1] += n;
+        else spans.push([p, n]);
+      }
+    }
+    return { length, runs: spans.map(([at, len]) => [at, new Uint8Array(buffer, at, len).slice()]) };
+  }
+  const P = 65536;
   for (let p = 0; p < length; p += P) {
     if (skip?.has(p)) continue;
+    const n = Math.min(P, length - p);
+    const words = new Int32Array(buffer, p, Math.floor(n / 4));
     let z = true;
-    for (let i = p >>> 2, e = (p + P) >>> 2; i < e; i++) if (words[i] !== 0) { z = false; break; }
+    for (let i = 0; i < words.length; i++) if (words[i] !== 0) { z = false; break; }
     if (z) continue;
     const last = spans.at(-1);
-    if (last && last[0] + last[1] === p) last[1] += P;
-    else spans.push([p, P]);
+    if (last && last[0] + last[1] === p) last[1] += n;
+    else spans.push([p, n]);
   }
   return { length, runs: spans.map(([at, len]) => [at, new Uint8Array(buffer, at, len).slice()]) };
 }
@@ -303,15 +338,21 @@ function snapTake(buffer, skip = null) {
 function snapNow() {
   return String(BigInt(Math.round(performance.timeOrigin * 1000)) * 1000n + BigInt(Math.round(performance.now() * 1e6)));
 }
-function snapFill(memory, m, sources = null) {
-  const to = new Uint8Array(memory.buffer);
-  if (!m.runs) to.set(m);
-  else for (const [at, bytes] of m.runs) to.set(bytes, at);
-  for (const [at, len, si, off] of m.refs ?? []) {
+export function snapFill(memory, m, sources = null) {
+  if (!m.runs) {
+    new Uint8Array(memory.buffer, 0, m.length).set(m);
+  } else {
+    for (const [rawAt, bytes] of m.runs) {
+      const at = Number(rawAt);
+      if (bytes.length) new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
+    }
+  }
+  for (const [rawAt, rawLen, si, rawOff] of m.refs ?? []) {
+    const at = Number(rawAt), len = Number(rawLen), off = Number(rawOff);
     const [kind, name] = m.sources[si];
     const b = sources?.read(kind, name, off, len);
     if (!b || b.length !== len) throw new Error(`restore: ${name} has no ${len} bytes at ${off} (the snapshot's source)`);
-    to.set(b, at);
+    new Uint8Array(memory.buffer, at, len).set(b);
   }
 }
 /** Whether two byte ranges hold the same bytes. */
@@ -1092,6 +1133,33 @@ export class ProcessHost {
       release();
       return { refused: `not stopped: ${want.filter((k) => !parked.has(k)).join(' ')}`, stopMs };
     }
+    // Phase 2: while every thread of every process is parked and quiescent,
+    // ask each mem64 process's main Worker to report its dirty ranges via
+    // `gex_image_runs64` so `snapTake` never touches clean high-arena pages.
+    const scanners = want.filter((k) => {
+      const m = parked.get(k);
+      return m && !m.fjitHelper && !k.includes(':') && m.canScan64;
+    });
+    const scanRuns = new Map();
+    if (scanners.length) {
+      let scanTimer;
+      const scanOk = await new Promise((res) => {
+        this.#snapRunsWait = {
+          runs: scanRuns,
+          check: () => { if (scanners.every((k) => scanRuns.has(k))) res(true); },
+        };
+        scanTimer = setTimeout(() => res(false), timeout);
+        Atomics.store(words, st.snapWord >>> 2, 2);
+        Atomics.notify(words, st.snapWord >>> 2);
+        this.#snapRunsWait.check();
+      });
+      clearTimeout(scanTimer);
+      this.#snapRunsWait = null;
+      if (!scanOk) {
+        release();
+        return { refused: `dirty-run scan timed out: ${scanners.filter((k) => !scanRuns.has(k)).join(' ')}`, stopMs };
+      }
+    }
     // The kernel's pages that still hold a source's bytes (the page's
     // bundle, its lazy files' chunks), by reference; the rest copied.
     const kb = this.#kernel.memory.buffer;
@@ -1104,23 +1172,37 @@ export class ProcessHost {
       if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
       if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
     }
-    const memories = new Map(), stores = new Map(), maxPages = {};
+    const memories = new Map(), stores = new Map(), maxPages = {}, procMem64 = {};
     const threads = [];
     for (const key of want) {
       const m = parked.get(key);
+      if (m.fjitHelper) continue;
       const pid = Number(key.split(':')[0]);
       if (!memories.has(pid)) {
-        memories.set(pid, snapTake(m.memory.buffer));
+        const dirty = scanRuns.get(String(pid)) ?? null;
+        memories.set(pid, snapTake(m.memory.buffer, null, dirty));
         maxPages[pid] = m.maxPages;
+        procMem64[pid] = m.mem64 ?? this.#mem64(pid);
         if (m.moduleStore) {
           const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
           stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
         }
       }
-      threads.push({ key, pid, tid: m.tid, pc: m.entry, sp: m.start, main: !key.includes(':') });
+      threads.push({
+        key,
+        pid,
+        tid: m.tid,
+        pc: m.entry,
+        sp: m.start,
+        ctx: m.ctx ?? 0n,
+        mode: m.mode ?? 'wasmprog',
+        main: !key.includes(':'),
+      });
     }
     const meta = {
-      version: 1,
+      version: 2,
+      mem64: !!this.#extra?.mem64,
+      procMem64,
       stacks: { ...st },
       threads,
       maxPages,
@@ -1136,6 +1218,7 @@ export class ProcessHost {
     return { kernel, memories, stores, meta, stopMs, copyMs };
   }
   #snapWait = null;
+  #snapRunsWait = null;
 
   /**
    * Run a session from a snapshot (`snapshot`) in place of `start`: the global
@@ -1167,7 +1250,22 @@ export class ProcessHost {
     const words = new Int32Array(km.buffer), word = meta.stacks.snapWord >>> 2;
     Atomics.store(words, word, 1);
     this.#stacks = meta.stacks;
-    for (const [p, f] of meta.flavourOf ?? []) this.#flavourOf.set(p, f);
+    const hostMem64 = !!this.#extra?.mem64;
+    if (meta.procMem64) {
+      for (const [p, is64] of Object.entries(meta.procMem64)) {
+        const pid = Number(p);
+        if (!!is64 !== hostMem64) this.#flavourOf.set(pid, !!is64);
+        else this.#flavourOf.delete(pid);
+      }
+    } else {
+      const snapMem64 = !!meta.mem64;
+      const saved = new Map(meta.flavourOf ?? []);
+      for (const pid of memories.keys()) {
+        const is64 = saved.has(pid) ? !!saved.get(pid) : snapMem64;
+        if (is64 !== hostMem64) this.#flavourOf.set(pid, is64);
+        else this.#flavourOf.delete(pid);
+      }
+    }
     inform(`[gex] restore: ${meta.threads.length} threads of ${memories.size} processes`);
     const byPid = new Map();
     for (const t of meta.threads) {
@@ -1181,12 +1279,30 @@ export class ProcessHost {
     const order = [...byPid].sort(([a], [b]) => (b === meta.door?.pid) - (a === meta.door?.pid));
     for (const [pid, ts] of order) {
       const bytes = memories.get(pid);
-      const memory = wasmMemory({ initial: snapLength(bytes) / 65536, maximum: meta.maxPages[pid], shared: true }, 'a restored process memory', this.#kernel?.spare);
+      const is64 = this.#mem64(pid);
+      const initPages = Math.ceil(snapLength(bytes) / 65536);
+      const rawMax = meta.maxPages?.[pid];
+      const maxPages = Math.max(initPages, rawMax !== undefined ? Number(rawMax) : (is64 ? 1048576 : 65536));
+      const memory = wasmMemory(
+        is64
+          ? { address: 'i64', initial: BigInt(initPages), maximum: BigInt(maxPages), shared: true }
+          : { initial: initPages, maximum: maxPages, shared: true },
+        is64 ? 'a restored process memory64' : 'a restored process memory',
+        this.#kernel?.spare,
+      );
       snapFill(memory, bytes);
       let moduleStore;
       const sb = stores.get(pid);
       if (sb) {
-        moduleStore = new SharedArrayBuffer(Math.max(1 << 20, sb.length), { maxByteLength: 4 * 1024 * 1024 * 1024 });
+        const initBytes = Math.max(1 << 20, sb.length);
+        for (const max of [32, 16, 8, 4, 2, 1].map((g) => g * 1024 * 1024 * 1024)) {
+          if (max < initBytes) continue;
+          try {
+            moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: max });
+            break;
+          } catch {}
+        }
+        if (!moduleStore) moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: initBytes });
         new Uint8Array(moduleStore).set(sb);
       }
       if (MEMORIES) (globalThis.__gexMemories ??= new Map()).set(pid, memory);
@@ -1198,8 +1314,9 @@ export class ProcessHost {
         this.#snapUp.set(t.key, up);
         const done = this.#spawn(t.main ? pid : t.key, {
           kind: 'thread', tid: t.tid, memory, moduleStore,
-          ctx: 0n, pc: BigInt(t.pc),
-          snap: { pc: t.pc, sp: t.sp, door }, snapMain: t.main || undefined, snapThreads: ts.length, snapReset: reset || undefined,
+          ctx: BigInt(t.ctx ?? 0n), pc: BigInt(t.pc ?? 0n),
+          snap: { pc: t.pc ?? 0n, sp: t.sp ?? 0n, ctx: t.ctx ?? 0n, mode: t.mode ?? 'wasmprog', door },
+          snapMain: t.main || undefined, snapThreads: ts.length, snapReset: reset || undefined,
         });
         return { attached, done };
       };
@@ -1978,6 +2095,10 @@ export class ProcessHost {
       case 'snap-parked':
         this.#snapWait?.parked.set(String(pid), m);
         this.#snapWait?.check();
+        break;
+      case 'snap-runs':
+        this.#snapRunsWait?.runs.set(String(pid), m.runs);
+        this.#snapRunsWait?.check();
         break;
       case 'snap-attached': {
         const up = this.#snapUp.get(String(pid));
