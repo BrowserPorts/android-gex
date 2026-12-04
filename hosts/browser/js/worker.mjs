@@ -87,7 +87,7 @@ import { pageFs, setPageFs } from './page-fs.mjs';
 // Blink attribute of the global scope, and reading it costs more than `now()`.
 const perf = globalThis.performance;
 
-import { noteFetch, noteStatus, setNoteSink } from './fetch-note.mjs';
+import { noteFetch, noteStatus, setFetchSay, setNoteSink } from './fetch-note.mjs';
 import { workerOptions } from './options.mjs';
 import { Gex, Env, utf8, narrate, hostNowNs, vforkTrace } from './gex.mjs';
 import { UsdClock } from './usd-clock.mjs';
@@ -193,7 +193,92 @@ function resetRealm() {
 // next process starts on a new call of it, in a realm whose JS is compiled
 // and warm. `carry` is what outlives a process: the page's modules, given
 // while it waited in the pool. Messages the old call still posts are dropped.
-async function workerMain(rawPort, carry = null) {
+/**
+ * Mark this Worker's console errors and (under Node) route console levels
+ * straight to fd 1/2 synchronously. Defined at module scope so the wrapper
+ * closures never capture a process's `handle(msg)` / `workerMain` context
+ * (which otherwise pinned the first process's `Gex` and 64 GiB
+ * `WebAssembly.Memory` for the entire lifetime of a given-back Worker).
+ */
+function markConsole() {
+  if (globalThis.__gexMarkedConsole) return;
+  globalThis.__gexMarkedConsole = true;
+  // Under Node, straight to fd 2: a Worker's console is a stream its event
+  // loop drains to the parent, so a process that parks in the shim (wait
+  // queues: no park bound brings it back to JS) and then exits
+  // lost every line it logged meanwhile -- unitcache-fork's GEX_DENSE_DEBUG
+  // adopts among them.
+  const fs = globalThis.process?.getBuiltinModule?.('fs');
+  const origError = console.error.bind(console);
+  const realError = fs
+    ? (...a) => {
+        const t = a.map((x) => (typeof x === 'string' ? x : x?.stack || String(x))).join(' ') + '\n';
+        try { fs.writeSync(2, t); } catch { origError(...a); }
+      }
+    : origError;
+  // One marker per *line*, not per call: Chrome's `--enable-logging=stderr`
+  // writes a console message up to its first newline and drops the rest, so a
+  // multi-line diagnostic (a `killed by signal` report with its thread,
+  // syscall and futex rings) reached the harness as only its first line and
+  // the part naming the fault was silently lost. Splitting here means every
+  // line is its own INFO:CONSOLE record, marked and captured. An Error is
+  // rendered through its stack so that survives too; a lone single-line call
+  // is passed through untouched, objects and all.
+  console.error = (...a) => {
+    const text = a
+      .map((x) => (typeof x === 'string' ? x : x?.stack || String(x)))
+      .join(' ');
+    if (text.includes('\n')) {
+      for (const line of text.split('\n')) realError('[gex-console-error]', line);
+    } else {
+      realError('[gex-console-error]', ...a);
+    }
+  };
+  // And the other levels, under Node, to the fds the parent's console
+  // would have used: a line said just before the Worker ends (a crash
+  // notice's companion, a process's exec as its vfork child's Worker is
+  // replaced) never reached the parent through the stream, which
+  // `terminate()` drops.
+  const format = globalThis.process?.getBuiltinModule?.('util')?.format;
+  if (fs && format) {
+    const to = (fd, real) => (...a) => {
+      try { fs.writeSync(fd, format(...a) + '\n'); } catch { real(...a); }
+    };
+    console.log = to(1, console.log.bind(console));
+    console.info = to(1, console.info.bind(console));
+    console.warn = to(2, console.warn.bind(console));
+  }
+}
+
+/**
+ * Restart a given-back Worker outside the previous `workerMain` closure so the
+ * exited process's `Gex` and linear memory become unreachable and are collected
+ * before `ready` is posted back to the host (preventing a reused Worker that
+ * immediately blocks in `Atomics.wait` from pinning the dead memory).
+ */
+function resetWorker(rawPort, carry) {
+  const queued = [];
+  rawPort.on((m) => {
+    if (m?.kind === 'pooledModules') {
+      for (const [key, mod] of m.entries ?? []) carry.pooled.set(key, mod);
+    } else if (m?.kind === 'droppedModules') {
+      for (const k of m.keys ?? []) carry.pooled.delete(k);
+    } else if (m?.kind === 'reset') {
+      queued.length = 0;
+    } else {
+      queued.push(m);
+    }
+  });
+  setTimeout(() => {
+    if (typeof globalThis.gc === 'function') globalThis.gc();
+    workerMain(rawPort, carry, queued).catch((e) => {
+      console.error('gex: a given-back worker could not start again:', e?.stack ?? e);
+      rawPort.post({ kind: 'threw', message: String(e?.message ?? e) });
+    });
+  }, 0);
+}
+
+async function workerMain(rawPort, carry = null, queued = null) {
 const life = { on: true };
 // The host's word on the other memory flavour's runtime (host.mjs
 // `#otherGate`), which an exec of a program of that flavour waits on
@@ -282,7 +367,7 @@ let winsize = () => {};
 // Nothing in here may fail quietly: the handler is async, so a throw becomes a
 // rejected promise nobody holds, and a Worker that rejects on the way in looks
 // exactly like one that is busy.
-port.on((msg) => {
+const dispatch = (msg) => {
   // A spare's thread, or its letting go (`spareGot`): never a start.
   if (msg?.kind === 'spareGo') {
     if (spareWaiter) spareWaiter(msg.thread ?? null);
@@ -305,12 +390,10 @@ port.on((msg) => {
     wanted.clear();
     forkReadyWaiters.clear();
     unitFiles.clear();
+    setNoteSink(null);
+    setFetchSay(null);
     resetRealm();
-    workerMain(rawPort, { pooled, runs }).catch((e) => {
-      console.error('gex: a given-back worker could not start again:', e?.stack ?? e);
-      rawPort.post({ kind: 'threw', message: String(e?.message ?? e) });
-    });
-    if (typeof globalThis.gc === 'function') queueMicrotask(globalThis.gc);
+    resetWorker(rawPort, { pooled, runs });
     return;
   }
   handle(msg).catch((e) => {
@@ -318,7 +401,8 @@ port.on((msg) => {
     if (typeof console !== 'undefined') console.error('gex: worker failed:', what);
     port.post({ kind: 'threw', message: what });
   });
-});
+};
+port.on(dispatch);
 
 /**
  * The guest's hottest back edges, as lines of `count  where`. Read here
@@ -545,56 +629,9 @@ async function handle(msg) {
   // reads: carried in the start message, since the page's globals are another
   // context's. Set before anything reads them (`?adopt=N`).
   workerOptions(msg);
-  // Mark this Worker's console errors: Chrome logs every level as INFO, so a
-  // fault is indistinguishable from progress once read outside, and a Worker
-  // cannot reach the page's reporter. Guarded so it is applied once.
-  if (!globalThis.__gexMarkedConsole) {
-    globalThis.__gexMarkedConsole = true;
-    // Under Node, straight to fd 2: a Worker's console is a stream its event
-    // loop drains to the parent, so a process that parks in the shim (wait
-    // queues: no park bound brings it back to JS) and then exits
-    // lost every line it logged meanwhile -- unitcache-fork's GEX_DENSE_DEBUG
-    // adopts among them.
-    const fs = globalThis.process?.getBuiltinModule?.('fs');
-    const realError = fs
-      ? (...a) => {
-          const t = a.map((x) => (typeof x === 'string' ? x : x?.stack || String(x))).join(' ') + '\n';
-          try { fs.writeSync(2, t); } catch { console.error(...a); }
-        }
-      : console.error.bind(console);
-    // One marker per *line*, not per call: Chrome's `--enable-logging=stderr`
-    // writes a console message up to its first newline and drops the rest, so a
-    // multi-line diagnostic (a `killed by signal` report with its thread,
-    // syscall and futex rings) reached the harness as only its first line and
-    // the part naming the fault was silently lost. Splitting here means every
-    // line is its own INFO:CONSOLE record, marked and captured. An Error is
-    // rendered through its stack so that survives too; a lone single-line call
-    // is passed through untouched, objects and all.
-    console.error = (...a) => {
-      const text = a
-        .map((x) => (typeof x === 'string' ? x : x?.stack || String(x)))
-        .join(' ');
-      if (text.includes('\n')) {
-        for (const line of text.split('\n')) realError('[gex-console-error]', line);
-      } else {
-        realError('[gex-console-error]', ...a);
-      }
-    };
-    // And the other levels, under Node, to the fds the parent's console
-    // would have used: a line said just before the Worker ends (a crash
-    // notice's companion, a process's exec as its vfork child's Worker is
-    // replaced) never reached the parent through the stream, which
-    // `terminate()` drops.
-    const format = globalThis.process?.getBuiltinModule?.('util')?.format;
-    if (fs && format) {
-      const to = (fd, real) => (...a) => {
-        try { fs.writeSync(fd, format(...a) + '\n'); } catch { real(...a); }
-      };
-      console.log = to(1, console.log.bind(console));
-      console.info = to(1, console.info.bind(console));
-      console.warn = to(2, console.warn.bind(console));
-    }
-  }
+  // Mark this Worker's console errors (module-scope helper so it never captures
+  // `handle`'s `gex`/`msg` context across Worker reuse).
+  markConsole();
   // Everything the guest writes goes back to whoever started this, posted
   // rather than accumulated so a long run says what it is doing as it runs.
   // How many output messages this Worker has posted, and how many the host
@@ -1850,7 +1887,7 @@ async function handle(msg) {
 // (`bash -c 'echo $(echo hi)'`), so `ready` never gets delivered and the child
 // never starts. `workerData` removes the dependency. `ready` is still posted
 // because a browser host has no `workerData`; sending both is harmless.
-const handed = await (async () => {
+const handed = carry ? null : await (async () => {
   if (typeof self !== 'undefined') return null;
   try {
     const { workerData } = await import('node:worker_threads');
@@ -1860,11 +1897,14 @@ const handed = await (async () => {
   }
 })();
 
+if (queued?.length) {
+  for (const qm of queued.splice(0)) {
+    if (!life.on) return;
+    dispatch(qm);
+  }
+  if (!life.on) return;
+}
 port.post({ kind: 'ready' });
-// After a reset, the previous workerMain closure (and its Gex + 64 GiB
-// WebAssembly.Memory) is now unreachable; collect on the next turn while
-// this Worker waits in the pool so idle Workers don't pin dead RSS.
-if (carry && typeof globalThis.gc === 'function') setTimeout(() => globalThis.gc(), 0);
 
 // The bridges every process of a page sets up before it runs (GL, Wayland,
 // network), loaded now, while this Worker waits in the host's pool: imported
