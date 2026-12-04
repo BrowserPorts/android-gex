@@ -263,11 +263,11 @@ const UNIT_MODULE_BYTES = 128 << 20;
  *  unbounded cache held every one, 10 GiB of renderer within minutes. Past
  *  it the oldest are dropped from the cache (Workers that installed them
  *  keep theirs; a thread started later compiles what it needs). */
-const PROCESS_MODULE_BYTES = 128 << 20;
+const PROCESS_MODULE_BYTES = 64 << 20;
 /** And the most modules it, or the page's unit cache, keeps: each module the
  *  main thread holds lengthens every collection there, and those hold up
  *  compiles on every Worker of the page. */
-const RELAY_MODULES = 512;
+const RELAY_MODULES = 256;
 /** A registry key's module size: `LENGTH:HASH:HASH` (or `u:LENGTH:...`). */
 const regKeyBytes = (k) => Number(String(k).replace(/^u:/, '').split(':')[0]) || 0;
 /** A `wasm:` key's module size: the key is `wasm:LENGTH:HASH:HASH`. */
@@ -1748,6 +1748,15 @@ export class ProcessHost {
     }
     if (!left.length) {
       this.#moduleCache.delete(proc);
+      // Drop the spare record (which holds a strong ref to the process's
+      // WebAssembly.Memory and moduleStore) even when no spare Worker is left
+      // alive for `proc` (e.g. spares timed out after SPARE_IDLE_MS); otherwise
+      // every exited multi-threaded process leaks its full linear memory.
+      this.#spareRec.delete(proc);
+      this.#threadsOf.delete(proc);
+      this.#startsOf.delete(proc);
+      this.#asked.delete(Number(proc));
+      this.#asked.delete(proc);
     }
     const slice = this.#stackOf.get(key);
     if (slice !== undefined) {
@@ -1756,10 +1765,11 @@ export class ProcessHost {
     }
     // Not the other flavour's: the pool is the page flavour's (`#other`).
     const reused = reuse && !this.#foreign(key) && this.#giveBack(w);
+    if (!left.length) this.#flavourOf.delete(Number(proc));
     if (!reused) w.terminate();
-    // Periodically collect on the main thread so dead NativeModules dropped
-    // from #moduleCache are reclaimed before V8's small JS heap triggers GC.
-    if (!left.length && (++this.#endedCount & 15) === 0) globalThis.gc?.();
+    // Periodically collect on the main thread so dead WebAssembly.Memorys and
+    // NativeModules dropped above are reclaimed promptly.
+    if (!left.length && (++this.#endedCount & 7) === 0) globalThis.gc?.();
   }
 
   #endedCount = 0;
@@ -2216,9 +2226,11 @@ export class ProcessHost {
         // one with that flavour's runtime, as a posix_spawn child's exec
         // does, and ends there.
         const child = m.child;
+        this.#dropSpares(String(pid));
+        this.#moduleCache.delete(String(pid));
+        this.#releaseNow(pid, w);
         if (child.mem64 !== undefined && child.mem64 !== !!this.#extra?.mem64) this.#flavourOf.set(Number(pid), child.mem64);
         else this.#flavourOf.delete(Number(pid));
-        this.#releaseNow(pid, w);
         this.#spawn(pid, { kind: 'adopt', child }).then(resolve, reject);
         break;
       }
