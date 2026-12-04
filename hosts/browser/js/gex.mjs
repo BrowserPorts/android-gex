@@ -4701,7 +4701,28 @@ export class Gex {
     if (thread.snapReset) this.#forkChild = true;
     await this.attach(shimWasm, guestWasm, { devices: false });
     const e = this.#shim.exports;
-    const entry = e.gex_snap_thread(thread.tid, BigInt(thread.snap.pc), BigInt(thread.snap.sp));
+    const mode = thread.snap.mode ?? 'wasmprog';
+    const translated = mode === 'runnable' || mode === 'blocked';
+    const blocked = mode === 'blocked';
+    let entry;
+    if (e.gex_snap_thread_ex) {
+      const flags = (translated ? 1 : 0) | (blocked ? 2 : 0) | (thread.snapReset ? 4 : 0);
+      entry = e.gex_snap_thread_ex(thread.tid, BigInt(thread.snap.pc ?? 0n), BigInt(thread.snap.sp ?? 0n), flags);
+    } else if (translated) {
+      // Backwards-compatible fallback on shims without `gex_snap_thread_ex`:
+      // `gex_snap_thread` writes `sp` to `ctx::sp_slot(true)` (which is `x4`
+      // on AArch64), so preserve the 8 bytes at `ctx + 4 * 8` across the call.
+      const savedCtx = Number(thread.snap.ctx ?? 0n);
+      const savedX4 = savedCtx ? new DataView(this.#memory.buffer).getBigUint64(savedCtx + 32, true) : null;
+      entry = e.gex_snap_thread(thread.tid, BigInt(thread.snap.pc ?? 0n), 0n);
+      const realCtx = Number(e.gex_snap_ctx());
+      if (savedX4 !== null && realCtx === savedCtx) {
+        new DataView(this.#memory.buffer).setBigUint64(realCtx + 32, savedX4, true);
+      }
+      if (thread.snapReset) e.gex_fjit_helper_up?.(0);
+    } else {
+      entry = e.gex_snap_thread(thread.tid, BigInt(thread.snap.pc), BigInt(thread.snap.sp));
+    }
     if (!entry) throw new Error(`snapshot: process has no thread ${thread.tid}`);
     this.#execGen = this.#committedExecGen();
     if (thread.procOpts) this.#opts = thread.procOpts;
@@ -4710,7 +4731,7 @@ export class Gex {
     // The wineserver's: its door, published again for the restored
     // session's Workers (the snapshot's area, in its memory).
     if (thread.snap.door !== undefined) this.#doorPublish(thread.snap.door >>> 0);
-    return { entry, ctx: Number(e.gex_snap_ctx()) };
+    return { entry, ctx: Number(e.gex_snap_ctx()), blocked: blocked && !!e.gex_snap_thread_ex };
   }
 
   /** A restored thread, attached (`snapThread`), waits here until the host
@@ -7472,6 +7493,46 @@ export class Gex {
     if (Atomics.compareExchange(words, h, 0, 1) === 0) k.k_snap_extents();
   }
 
+  /** Park a translated guest thread (AArch64 / x86-64) at a clean `#runLoop`
+   *  boundary (`mode`: `'runnable'` or `'blocked'`) until the host clears the
+   *  kernel's snapshot word. */
+  async #snapParkTranslated(mode, ctx, pc) {
+    const e = this.#shim.exports;
+    const kern = this.#kernelSpec?.memory;
+    if (!kern || !this.#kernel?.k_snap_word) return;
+    if (mode === 'blocked') e.gex_snap_leave_wait?.();
+    this.#snapNoteExtents();
+    const canScan64 = !!(this.#wide && this.#snapMainWorker && e.gex_image_runs64);
+    let sp = 0n;
+    try { sp = new DataView(this.#memory.buffer).getBigUint64(Number(ctx) + this.#ctxSp(), true); } catch {}
+    this.#env.snapParked?.({
+      pid: e.gex_my_pid?.() ?? 0,
+      tid: e.gex_snap_tid?.() ?? this.#threadTid,
+      entry: BigInt(pc ?? 0n),
+      start: sp,
+      ctx: BigInt(ctx ?? 0),
+      mode,
+      mem64: this.#wide,
+      canScan64,
+      maxPages: this.#snapMaxPages(),
+      moduleStore: this.#moduleStore ?? undefined,
+    });
+    await this.#snapWaitWordAsync(canScan64);
+  }
+
+  /** A promise that resolves to `sentinel` once `k_snap_word` becomes nonzero
+   *  (or immediately if already nonzero), for racing blocking host waits such
+   *  as stdin reads. Returns null if no shared snapshot word is available. */
+  #snapWakePromise(sentinel) {
+    const kern = this.#kernelSpec?.memory, k = this.#kernel;
+    if (!kern || !k?.k_snap_word || typeof Atomics.waitAsync !== 'function') return null;
+    const words = new Int32Array(kern.buffer);
+    const at = (k.k_snap_word() >>> 0) >>> 2;
+    if (Atomics.load(words, at) !== 0) return Promise.resolve(sentinel);
+    const w = Atomics.waitAsync(words, at, 0);
+    return w.async ? w.value.then(() => sentinel) : Promise.resolve(sentinel);
+  }
+
   /** Park this Worker's thread for the session snapshot, its record `rec`
    *  filled in, until the kernel's snapshot word is cleared. */
   #snapPark(rec) {
@@ -9022,7 +9083,7 @@ export class Gex {
     return this.#shim?.exports?.gex_wl_token?.() ?? 0;
   }
 
-  async run(entry, startCtx = 0x1000) {
+  async run(entry, startCtx = 0x1000, { blocked = false } = {}) {
     // Every switch, signal and miss leaves wasm by trapping, and V8 captures a
     // stack trace per trap that nothing here reads -- hundreds of thousands of
     // them for a program with contended locks.
@@ -9030,7 +9091,7 @@ export class Gex {
     if (!globalThis.__gexKeepTrace && !globalThis.GEX_TRAP_STACK) Error.stackTraceLimit = 0;
     try {
       try {
-        return await this.#runLoop(entry, startCtx);
+        return await this.#runLoop(entry, startCtx, blocked);
       } finally {
         if (this.#ws) this.#wsSay(this.#ws, 'at its end');
         this.#ws = null;
@@ -9042,7 +9103,7 @@ export class Gex {
     }
   }
 
-  async #runLoop(entry, startCtx = 0x1000) {
+  async #runLoop(entry, startCtx = 0x1000, startBlocked = false) {
     let pc = entry;
     // Which thread's registers to enter with. The first thread unless a thread
     // in its own Worker says otherwise, or it runs the main thread's registers.
@@ -9064,12 +9125,115 @@ export class Gex {
     // layout, cgen/wasmprog.rs): the process has ended, and its ELF container
     // is not guest code to enter.
     if (this.#shim.exports.gex_exited?.()) return this.#shim.exports.gex_exit_code();
+    // Wait until a blocked translated thread's wait resolves, parking cleanly
+    // on `k_snap_word` if a snapshot is requested mid-wait. Returns `{ exit }`
+    // or `{ pc, ctx }`.
+    const waitPaused = async (e) => {
+      let woke = 0;
+      const ws = this.#ws, wt = ws ? performance.now() : 0, wk = ws ? (e.gex_wait_code?.(ctx) ?? -1) : 0;
+      let snap = this.#netSnap();
+      const SNAP_WAKE = Symbol('snapWake');
+      while (e.gex_paused_for_net() || e.gex_paused_for_input()) {
+        if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
+        if (!this.#vfork.length && !this.#snapRec && this.#kernel?.k_snap_pending?.()) {
+          await this.#snapParkTranslated('blocked', ctx, pc);
+          if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
+          snap = this.#netSnap();
+          woke = e.gex_wake();
+          if (woke === 1) break;
+          continue;
+        }
+        if (e.gex_paused_for_input()) {
+          const key = this.#env.readStdin();
+          const racers = [key];
+          if (e.gex_paused_for_net()) racers.push(new Promise((r) => setTimeout(() => r(true), 5)));
+          const sw = !this.#vfork.length && !this.#snapRec ? this.#snapWakePromise(SNAP_WAKE) : null;
+          if (sw) racers.push(sw);
+          const more = racers.length > 1 ? await Promise.race(racers) : await key;
+          if (more === SNAP_WAKE) continue;
+          if (more === false) {
+            this.endStdin();
+            await new Promise((r) => setTimeout(r, 1));
+          }
+        } else {
+          if ((SP_CODE && single.on) ? (await this.#parkP(20)) < 0 : (e.gex_paused_for_host() || e.gex_park(20) < 0)) {
+            const onLoop = !!e.gex_paused_for_host();
+            this.#netTurns = onLoop ? this.#netTurns + 1 : 0;
+            if (onLoop && e.gex_wait_bound_ms && e.gex_wait_word?.()) {
+              this.waits.net++;
+              await this.#netWait(e, snap);
+            } else if (onLoop && (this.#netTurns & 1023) !== 0) {
+              this.waits.turn++;
+              await this.#turn();
+            } else {
+              this.waits.nap++;
+              await this.#nap();
+            }
+          } else {
+            this.waits.park++;
+            await this.#turn();
+          }
+        }
+        if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
+        if (!this.#vfork.length && !this.#snapRec && this.#kernel?.k_snap_pending?.()) {
+          await this.#snapParkTranslated('blocked', ctx, pc);
+          if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
+        }
+        snap = this.#netSnap();
+        woke = e.gex_wake();
+        if (woke === 1) break;
+      }
+      if (ws) this.#wsAdd(ws, wk, performance.now() - wt);
+      if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
+      if (woke !== 1) {
+        const stalled = (e.gex_exited ? !e.gex_exited() : false) && !(e.gex_ctx_exited?.(ctx) > 0);
+        if (stalled) {
+          try { e.gex_dump_threads?.(); } catch {}
+          const why =
+            `[gex] the run stopped and nothing could wake it ` +
+            `(wake=${woke}, exited=${!stalled})`;
+          this.#env.write(2, new TextEncoder().encode(`${why}\n`));
+          console.error(why);
+          return { exit: 125 };
+        }
+        return { exit: e.gex_exit_code() };
+      }
+      const nextPc = e.gex_resume_pc();
+      const wakeCtx = e.gex_resume_ctx() >>> 0;
+      return { pc: nextPc, ctx: wakeCtx !== 0 ? wakeCtx : ctx };
+    };
+    // A restored translated thread that was blocked in a syscall: probe its
+    // saved wait via `gex_wake` (which registers this Worker's fresh wait slot
+    // on the kernel's wait queues if still blocked) before entering guest code.
+    if (startBlocked) {
+      const e = this.#shim.exports;
+      const woke = e.gex_wake();
+      if (e.gex_exited?.()) return e.gex_exit_code();
+      if (woke === 1) {
+        pc = e.gex_resume_pc();
+        const wakeCtx = e.gex_resume_ctx() >>> 0;
+        if (wakeCtx !== 0) ctx = wakeCtx;
+      } else if (e.gex_paused_for_net() || e.gex_paused_for_input()) {
+        const w = await waitPaused(e);
+        if ('exit' in w) return w.exit;
+        pc = w.pc;
+        ctx = w.ctx;
+      } else {
+        return e.gex_exit_code();
+      }
+    }
     // Wine's stack pointer as each entry found it (`#progSpBack`).
     let psp;
     for (;;) {
       if (this.#cov.size && performance.now() - this.#covAt > 250) {
         this.#covAt = performance.now();
         this.covFlush();
+      }
+      // Park runnable translated threads cleanly between blocks / after
+      // syscalls / at safepoints when a session snapshot is requested.
+      if (!this.#vfork.length && !this.#snapRec && !hook && this.#kernel?.k_snap_pending?.()) {
+        await this.#snapParkTranslated('runnable', ctx, pc);
+        if (this.#shim.exports.gex_exited?.()) return this.#shim.exports.gex_exit_code();
       }
       try {
         // Address zero is never a guest instruction: entering there is how a
@@ -9448,108 +9612,10 @@ export class Gex {
         // a guest holding the one wasm stack is a guest nothing can reach. The
         // loop matters: one event-loop turn is no promise the wait is over.
         if (e.gex_paused_for_net() || e.gex_paused_for_input()) {
-          let woke = 0;
-          const ws = this.#ws, wt = ws ? performance.now() : 0, wk = ws ? (e.gex_wait_code?.(ctx) ?? -1) : 0;
-          let snap = this.#netSnap();
-          while (e.gex_paused_for_net() || e.gex_paused_for_input()) {
-            // Another Worker can execute exit_group while this one is parked.
-            // The global-kernel wake it generates is not a resume request for
-            // this dead thread, so observe the process flag before consuming it.
-            if (e.gex_exited?.()) return e.gex_exit_code();
-            // Input first, and the two are not exclusive: a guest can wait on
-            // the keyboard and a socket at once.
-            if (e.gex_paused_for_input()) {
-              // A keystroke is an indefinite wait, but when a clock or socket
-              // waits too it must end on its own so that thread can run. Losing
-              // the race is free -- a late key is still delivered.
-              const key = this.#env.readStdin();
-              const more = e.gex_paused_for_net()
-                ? await Promise.race([key, new Promise((r) => setTimeout(() => r(true), 5))])
-                : await key;
-              if (more === false) {
-                this.endStdin();
-                // An environment with no input answers instantly, so one tick
-                // keeps this loop from spinning.
-                await new Promise((r) => setTimeout(r, 1));
-              }
-            } else {
-              // `gex_park` sleeps this Worker in the global kernel's memory
-              // until another Worker bumps the wake counter (every syscall
-              // does) or the bound passes -- a wake, not a poll. The bound
-              // keeps it answerable: messages the host posts are queued while
-              // asleep and the turn below runs that queue. -1 is "no global
-              // kernel to sleep on", and a network wait cannot sleep at all --
-              // its bytes arrive on this Worker's own event loop.
-              // The single-thread build parks for the network as well: the
-              // park is a promise, so the event loop delivers the bytes, and
-              // the network's activity wakes it (`onActivity`). A turn per
-              // waiting fiber instead spins the one thread every fiber shares.
-              if ((SP_CODE && single.on) ? (await this.#parkP(20)) < 0 : (e.gex_paused_for_host() || e.gex_park(20) < 0)) {
-                // A network wait runs on this Worker's event loop, so it cannot
-                // sleep -- but it needs a turn, not a timer: a MessageChannel
-                // turn returns to the loop in microseconds where a nested
-                // `setTimeout(_, 1)` is clamped to 4ms, which was the whole
-                // speed of a download. `gex_paused_for_host` is the network
-                // case, so it is the condition for turning.
-                const onLoop = !!e.gex_paused_for_host();
-                this.#netTurns = onLoop ? this.#netTurns + 1 : 0;
-                if (onLoop && e.gex_wait_bound_ms && e.gex_wait_word?.()) {
-                  // Asleep until the network, another Worker or the clock.
-                  this.waits.net++;
-                  await this.#netWait(e, snap);
-                } else
-                // A nap every 1024th turn keeps an empty socket from spinning
-                // the Worker hot and lets timer-driven work run. Raising it
-                // from 64 did not change throughput -- the naps overlap with
-                // waiting for bytes rather than serialising it.
-                if (onLoop && (this.#netTurns & 1023) !== 0) {
-                  this.waits.turn++;
-                  await this.#turn();
-                } else {
-                  this.waits.nap++;
-                  // See `#nap` for why this is not a bare `setTimeout`.
-                  await this.#nap();
-                }
-              } else {
-                this.waits.park++;
-                await this.#turn();
-              }
-            }
-            if (e.gex_exited?.()) return e.gex_exit_code();
-            snap = this.#netSnap();
-            woke = e.gex_wake();
-            if (woke === 1) break;
-          }
-          if (ws) this.#wsAdd(ws, wk, performance.now() - wt);
-          if (e.gex_exited?.()) return e.gex_exit_code();
-          if (woke !== 1) {
-            // Every thread is waiting and nothing woke them. Two cases, told
-            // apart by whether the guest actually exited: a process whose last
-            // thread `exit`ed leaves its Worker here with nothing to wake, which
-            // is the ordinary end of every forked child -- it reports the guest's
-            // own code and stays quiet. A give-up (nothing exited, nothing woke)
-            // is the runtime stuck; that is 125 -- outside a program's range so
-            // it is not mistaken for a clean exit -- and it is said out loud.
-            // (A thread that ended in a process that goes on -- a joined
-            // worker thread -- is this Worker's end too, not a stall.)
-            const stalled = (e.gex_exited ? !e.gex_exited() : false) && !(e.gex_ctx_exited?.(ctx) > 0);
-            if (stalled) {
-              // Dump every thread's wait-state + pc so a give-up says WHICH
-              // thread is stuck on WHAT (futex vs socket read vs exited), not
-              // just that nothing moved. Prints via the shim; safe if borrowed.
-              try { e.gex_dump_threads?.(); } catch {}
-              const why =
-                `[gex] the run stopped and nothing could wake it ` +
-                `(wake=${woke}, exited=${!stalled})`;
-              this.#env.write(2, new TextEncoder().encode(`${why}\n`));
-              console.error(why);
-              return 125;
-            }
-            return e.gex_exit_code();
-          }
-          pc = e.gex_resume_pc();
-          const wakeCtx = e.gex_resume_ctx() >>> 0;
-          if (wakeCtx !== 0) ctx = wakeCtx;
+          const w = await waitPaused(e);
+          if ('exit' in w) return w.exit;
+          pc = w.pc;
+          ctx = w.ctx;
           continue;
         }
         // Anything this far is an unexpected trap whose message ("memory access

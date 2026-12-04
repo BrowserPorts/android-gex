@@ -1302,6 +1302,8 @@ async function handle(msg) {
     let ctx;
     // A thread the process lost before this Worker could adopt it.
     let gone = false;
+    // Whether a restored translated thread starts blocked in its saved wait.
+    let startBlocked = false;
     // A thread's: how many `execve`s its process had made when it came up.
     let execGen = 0;
     if (msg.kind === 'thread') {
@@ -1315,7 +1317,7 @@ async function handle(msg) {
           return new Promise((r) => { spareWaiter = r; });
         };
       }
-      ({ entry, ctx, gone } = await (msg.snap ? gex.snapThread(msg.shim, msg.guest, msg) : gex.adoptThread(msg.shim, msg.guest, msg)));
+      ({ entry, ctx, gone, blocked: startBlocked = false } = await (msg.snap ? gex.snapThread(msg.shim, msg.guest, msg) : gex.adoptThread(msg.shim, msg.guest, msg)));
       if (msg.snap) {
         // The process's other threads came back in Workers of their own
         // (`ProcessHost.restore`), not through this one's `spawnThread`:
@@ -1543,7 +1545,7 @@ async function handle(msg) {
         gex.memory.grow(0n);
       }
     }
-    let status = gone ? 0 : await gex.run(entry, ctx);
+    let status = gone ? 0 : await gex.run(entry, ctx, { blocked: startBlocked });
     // A thread that ended while its process runs on as the same program:
     // its Worker waits for one of the process's next threads, as a spare
     // does, if the host keeps it (`park`, answered by `spareGo`), and runs

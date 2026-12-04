@@ -3342,6 +3342,11 @@ pub(crate) fn check_cgroup_freeze() -> bool {
     let fq = unsafe { k_cgroup_freeze_queue() };
     let pq = unsafe { k_proc_queue(pid) };
     while is_held() && !exited() {
+        // Yield to a session snapshot request so frozen/SIGSTOPped processes
+        // park cleanly instead of refusing the snapshot.
+        if unsafe { k_snap_pending() } != 0 {
+            break;
+        }
         if unsafe { k_has_signals(pid) } != 0 {
             if let Some(home) = sigs::home() {
                 home.collect_signals();
@@ -11425,6 +11430,19 @@ fn syscall_entry(ctx: i32, pc: i64) {
         stop
     };
     let stop = if stop == 0
+        && !frames_stay()
+        && unsafe { k_present() != 0 && k_snap_pending() != 0 }
+    {
+        let ctx_addr = my_ctx();
+        let ret_pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
+        let _ = guest().write_u64(ctx_addr + ctx::PC as u64, ret_pc);
+        set_resume(ret_pc);
+        set_resume_ctx(ctx_addr);
+        1
+    } else {
+        stop
+    };
+    let stop = if stop == 0
         && (gex_kernel::signal::stops_asked()
             || unsafe { k_present() != 0 && k_proc_any_stopped() != 0 })
         && check_cgroup_freeze()
@@ -13972,6 +13990,113 @@ pub extern "C" fn gex_thread_park() -> i32 {
     1
 }
 
+/// Unregister this Worker's wait slot before parking for a session snapshot so
+/// no stale wait slot remains registered in the snapshotted global kernel.
+#[no_mangle]
+pub extern "C" fn gex_snap_leave_wait() {
+    waitq::leave();
+}
+
+/// Extended snapshot thread restoration supporting translated AArch64/x86-64
+/// threads in addition to native wasm32/wasm64 snapshot-flavour programs.
+///
+/// `flags`:
+/// - bit 0 (`1`): translated guest thread (preserve `ctx` registers; do not
+///   clobber `ctx::sp_slot(true)`, which is `x4` on AArch64).
+/// - bit 1 (`2`): blocked thread (preserve `r.waiting`, `r.blocked_on`,
+///   `r.owed`, and `r.pc`, and mark `PAUSED` so the JS run loop resumes in
+///   its wait loop via `gex_wake`).
+/// - bit 2 (`4`): first thread of a restored process (`snapReset`): reset
+///   `fjit` helper state, and for single-threaded translated processes whose
+///   registry is empty (`!j.ever_threaded`), clear stale dispatch-directory
+///   slots so the restored Worker fills from `k_mod_store` / lifts on demand.
+#[no_mangle]
+pub extern "C" fn gex_snap_thread_ex(tid: i32, pc: i64, sp: i64, flags: u32) -> i64 {
+    const SNAP_TRANSLATED: u32 = 1;
+    const SNAP_BLOCKED: u32 = 2;
+    const SNAP_RESET: u32 = 4;
+    let Some(home) = sigs::home() else { return 0 };
+    let table = home.table();
+    let Some(i) = table.position(tid) else {
+        return 0;
+    };
+    let translated = flags & SNAP_TRANSLATED != 0;
+    let blocked = flags & SNAP_BLOCKED != 0;
+    let reset = flags & SNAP_RESET != 0;
+    let mut entry_pc = pc as u64;
+    {
+        let mut r = table[i].run();
+        if blocked {
+            // Preserve `waiting`, `blocked_on`, `owed`, and `pc` across restore.
+            if entry_pc == 0 {
+                entry_pc = r.pc;
+            }
+        } else {
+            r.waiting = Waiting::Runnable;
+            r.blocked_on = None;
+            r.owed = Owed::default();
+            if entry_pc != 0 {
+                r.pc = entry_pc;
+            } else {
+                entry_pc = r.pc;
+            }
+        }
+        SNAP_CARRY.with(|c| c.set(r.snap_left.is_some()));
+    }
+    CURRENT.with(|c| c.set(i));
+    bind_free(i);
+    if reset {
+        fjit::gex_fjit_helper_up(0);
+        if translated {
+            with_jit_only(|j| {
+                if !j.ever_threaded && j.registry.is_empty() {
+                    let mut gm = guest();
+                    let (from, to) = gex_abi::dispatch_dir_range();
+                    let _ = gm.zero_dirty(from, (to - from) as usize);
+                    {
+                        let mut f = FILL_ASKED.lock();
+                        f.asked.clear();
+                        f.failed.clear();
+                    }
+                    SERVED_PAGE.0.borrow_mut().clear();
+                    LIVE_BASE.0.borrow_mut().clear();
+                    LAZY_OWNER.0.borrow_mut().clear();
+                    LAZY_N.store(0, std::sync::atomic::Ordering::Relaxed);
+                    IDENT_SNAPSHOT.0.borrow_mut().clear();
+                    *IDENT_SNAPSHOT_OF.0.borrow_mut() = None;
+                    j.page_table = shared_page_table(&[], j.page_table.slots(), usize::MAX);
+                    regview::publish_marks(&j.page_table);
+                    j.translated.clear();
+                    j.pending.clear();
+                    publish_pending(j);
+                    j.installed_mods.clear();
+                    j.mods_on_page.clear();
+                    j.dense_base.clear();
+                }
+            });
+        }
+    }
+    let c = my_ctx();
+    let mut data = guest();
+    if blocked {
+        // Leave all guest registers intact; enter JS wait loop via `gex_wake`.
+        set_paused_to(1);
+        if entry_pc == 0 {
+            entry_pc = data.read_u64(c + ctx::PC as u64).unwrap_or(1).max(1);
+        }
+    } else if translated {
+        if entry_pc != 0 {
+            data.write_u64(c + ctx::PC as u64, entry_pc).expect("the thread's context outside memory");
+        } else {
+            entry_pc = data.read_u64(c + ctx::PC as u64).unwrap_or(0);
+        }
+    } else {
+        data.write_u64(c + ctx::sp_slot(true) as u64, sp as u64).expect("the thread's context outside memory");
+        data.write_u64(c + ctx::PC as u64, entry_pc).expect("the thread's context outside memory");
+    }
+    entry_pc as i64
+}
+
 /// A thread of a restored session snapshot, in this Worker: thread `tid`
 /// of the process whose memory the snapshot held, bound here as a started
 /// thread is ([`gex_adopt_thread`]), its context's PC and stack pointer
@@ -13980,26 +14105,7 @@ pub extern "C" fn gex_thread_park() -> i32 {
 /// thread the process does not have.
 #[no_mangle]
 pub extern "C" fn gex_snap_thread(tid: i32, pc: i64, sp: i64) -> i64 {
-    let Some(home) = sigs::home() else { return 0 };
-    let table = home.table();
-    let Some(i) = table.position(tid) else {
-        return 0;
-    };
-    {
-        let mut r = table[i].run();
-        r.waiting = Waiting::Runnable;
-        r.blocked_on = None;
-        r.owed = Owed::default();
-        r.pc = pc as u64;
-        SNAP_CARRY.with(|c| c.set(r.snap_left.is_some()));
-    }
-    CURRENT.with(|c| c.set(i));
-    bind_free(i);
-    let c = my_ctx();
-    let mut data = guest();
-    data.write_u64(c + ctx::sp_slot(true) as u64, sp as u64).expect("the thread's context outside memory");
-    data.write_u64(c + ctx::PC as u64, pc as u64).expect("the thread's context outside memory");
-    pc
+    gex_snap_thread_ex(tid, pc, sp, 0)
 }
 
 /// A restored session snapshot's clocks, as the session goes on: this
@@ -16256,9 +16362,9 @@ fn content_base_agrees(p: &Px<'_>, page: u64, base: u32) -> bool {
     named && key_identity(p, page).is_some_and(|k| unsafe { k_slot_get(page, k) } == base)
 }
 
-/// Nanoseconds on the host clock.
+/// Monotonic host nanoseconds, excluding time a restored snapshot spent saved.
 fn now_ns() -> u64 {
-    host_now_ns()
+    host_now_ns().saturating_sub(gex_kernel::monotonic_held())
 }
 
 thread_local! {
@@ -19893,6 +19999,15 @@ fn safepoint(ctx: i32, pc: i64) {
         let _ = guest().write_u64(ctx as u32 as u64 + ctx::PC as u64, pc as u64);
         set_resume(pc as u64);
         set_resume_ctx(my_ctx());
+        trap();
+    }
+    // A session snapshot request: flush `pc` into the guest context and trap
+    // cleanly back to the JS run loop so busy translated loops park promptly.
+    if unsafe { k_present() != 0 && k_snap_pending() != 0 } {
+        let ctx_addr = ctx as u32 as u64;
+        let _ = guest().write_u64(ctx_addr + ctx::PC as u64, pc as u64);
+        set_resume(pc as u64);
+        set_resume_ctx(ctx_addr);
         trap();
     }
     // Preemption is the engine's job now: there is no other thread here to hand
