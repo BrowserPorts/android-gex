@@ -240,10 +240,10 @@ function imageExtent(child) {
 /** How many content-keyed modules (`wasm:`) the page keeps for every
  *  process, and how many bytes of wasm they may add up to (their compiled
  *  code is ~3-4x larger still; V8's committed wasm code cap is 4095 MiB).
- *  384 MiB of wasm stays above desktop apps (~210 MiB for Konsole) while
+ *  256 MiB of wasm stays above desktop apps (~210 MiB for Konsole) while
  *  leaving headroom for 60+ live processes on multi-process boots. */
 const PAGE_MODULES = 512;
-const PAGE_MODULE_BYTES = 384 << 20;
+const PAGE_MODULE_BYTES = 256 << 20;
 /** The most late-call modules (`late:`, gex.mjs `lateCalls`) the page keeps
  *  compiled for its Workers (`#lateModules`): each is a few hundred bytes. */
 const LATE_PAGE_MODULES = 4096;
@@ -263,7 +263,7 @@ const UNIT_MODULE_BYTES = 128 << 20;
  *  unbounded cache held every one, 10 GiB of renderer within minutes. Past
  *  it the oldest are dropped from the cache (Workers that installed them
  *  keep theirs; a thread started later compiles what it needs). */
-const PROCESS_MODULE_BYTES = 256 << 20;
+const PROCESS_MODULE_BYTES = 128 << 20;
 /** And the most modules it, or the page's unit cache, keeps: each module the
  *  main thread holds lengthens every collection there, and those hold up
  *  compiles on every Worker of the page. */
