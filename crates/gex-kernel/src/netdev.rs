@@ -23,7 +23,7 @@
 //! them; one that did would find them missing, not wrong.
 
 use crate::errno::Errno;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
@@ -264,6 +264,35 @@ struct Table {
 }
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
+static SYNC_HOOKS: OnceLock<(fn(), fn())> = OnceLock::new();
+
+/// Install cross-process synchronization hooks `(pull, push)` for hosts where
+/// each process has its own `gex-kernel` instance backed by a shared global
+/// kernel. `pull` updates `TABLE` via [`unsnap`] when a newer epoch exists;
+/// `push` publishes `TABLE` via [`snap`]. Neither `snap` nor `unsnap` invokes
+/// these hooks, avoiding re-entrancy.
+pub fn set_sync_hooks(pull: fn(), push: fn()) {
+    let _ = SYNC_HOOKS.set((pull, push));
+}
+
+#[inline]
+pub(crate) fn sync_if_stale() {
+    pull();
+}
+
+#[inline]
+fn pull() {
+    if let Some(&(f, _)) = SYNC_HOOKS.get() {
+        f();
+    }
+}
+
+#[inline]
+fn push() {
+    if let Some(&(_, f)) = SYNC_HOOKS.get() {
+        f();
+    }
+}
 
 fn boot_devices() -> Vec<NetDev> {
     vec![
@@ -448,20 +477,25 @@ pub fn unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
             operstate, qdisc, up_qdisc, netns_immutable, addr_gen_mode, tun, link_kind, stats,
         });
     }
+    let pairs: Vec<(String, u32)> = devs.iter().map(|d| (d.name.clone(), d.index)).collect();
     *TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Table { devs, last_index });
+    crate::vfs::sysfs::sync_net(&pairs);
     Ok(())
 }
 
 /// Every device, in the order they were registered.
 pub fn all() -> Vec<NetDev> {
+    pull();
     with(|t| t.devs.clone())
 }
 
 pub fn by_name(name: &str) -> Option<NetDev> {
+    pull();
     with(|t| t.devs.iter().find(|d| d.name == name).cloned())
 }
 
 pub fn by_index(index: u32) -> Option<NetDev> {
+    pull();
     with(|t| t.devs.iter().find(|d| d.index == index).cloned())
 }
 
@@ -513,6 +547,7 @@ pub fn register(dev: NetDev, fixed_index: Option<u32>) -> Result<NetDev, Errno> 
 /// [`register`] for a link `RTM_NEWLINK` makes (`rtnl_link_initializing`):
 /// no `RTM_NEWLINK` yet, which the request's end sends.
 fn register_quiet(mut dev: NetDev, fixed_index: Option<u32>) -> Result<NetDev, Errno> {
+    pull();
     let dev = with(|t| {
         dev.name = prep_name(t, &dev.name)?;
         dev.index = match fixed_index {
@@ -533,10 +568,11 @@ fn register_quiet(mut dev: NetDev, fixed_index: Option<u32>) -> Result<NetDev, E
         if fixed_index.is_none() {
             t.last_index = dev.index;
         }
-        Ok(dev.clone())
+        t.devs.push(dev.clone());
+        Ok(dev)
     })?;
+    push();
     crate::vfs::sysfs::add_net(&dev.name, dev.index);
-    with(|t| t.devs.push(dev.clone()));
     Ok(dev)
 }
 
@@ -552,10 +588,12 @@ pub fn unregister(index: u32) {
                 dev = d.clone();
             }
         });
+        push();
         notify(RTM_NEWLINK, &dev, IFF_UP | IFF_RUNNING);
         crate::routes::device_changed(index);
     }
     with(|t| t.devs.retain(|d| d.index != index));
+    push();
     notify(RTM_DELLINK, &dev, !0);
     // Its queueing disciplines and classifiers, unannounced.
     crate::tc::forget(index);
@@ -566,11 +604,16 @@ pub fn unregister(index: u32) {
 
 /// Changes a device's state through `f`, and says nothing.
 pub fn update(index: u32, f: impl FnOnce(&mut NetDev)) -> Option<NetDev> {
-    with(|t| {
+    pull();
+    let res = with(|t| {
         let d = t.devs.iter_mut().find(|d| d.index == index)?;
         f(d);
         Some(d.clone())
-    })
+    });
+    if res.is_some() {
+        push();
+    }
+    res
 }
 
 /// `netif_change_flags`: the flags a user may set taken from `new`
@@ -591,6 +634,7 @@ pub fn change_flags(index: u32, new: u32) -> Result<(), Errno> {
 
 /// [`change_flags`] without its notice: the device, and what changed.
 fn change_flags_quiet(index: u32, new: u32) -> Result<(NetDev, u32), Errno> {
+    pull();
     const USER: u32 = IFF_DEBUG | IFF_NOTRAILERS | IFF_NOARP | IFF_DYNAMIC | IFF_MULTICAST | IFF_PORTSEL | IFF_AUTOMEDIA;
     let (dev, changes) = with(|t| {
         let d = t.devs.iter_mut().find(|d| d.index == index).ok_or(Errno::ENODEV)?;
@@ -609,6 +653,9 @@ fn change_flags_quiet(index: u32, new: u32) -> Result<(NetDev, u32), Errno> {
         d.gflags = (d.gflags & !(IFF_PROMISC | IFF_ALLMULTI)) | (new & (IFF_PROMISC | IFF_ALLMULTI));
         Ok::<_, Errno>((d.clone(), (old ^ d.flags) | (old_g ^ d.gflags)))
     })?;
+    if changes != 0 {
+        push();
+    }
     Ok((dev, changes))
 }
 
@@ -616,6 +663,7 @@ fn change_flags_quiet(index: u32, new: u32) -> Result<(NetDev, u32), Errno> {
 /// range `EINVAL`; else set, and `RTM_NEWLINK` (nothing changed among the
 /// flags), up or down.
 pub fn set_mtu(index: u32, mtu: i32) -> Result<(), Errno> {
+    pull();
     let dev = with(|t| {
         let d = t.devs.iter_mut().find(|d| d.index == index).ok_or(Errno::ENODEV)?;
         if mtu >= 0 && mtu as u32 == d.mtu {
@@ -628,6 +676,7 @@ pub fn set_mtu(index: u32, mtu: i32) -> Result<(), Errno> {
         Ok(Some(d.clone()))
     })?;
     if let Some(dev) = dev {
+        push();
         notify(RTM_NEWLINK, &dev, 0);
     }
     Ok(())

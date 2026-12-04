@@ -130,6 +130,41 @@ impl TunFile {
         Ok(Arc::new(TunFile { st: Mutex::new(State { dev, ifindex, sndbuf, vnet_hdr_sz }), queue: crate::wait::Queue::new(), node }))
     }
 
+    /// Snapshot state for cross-process FD transfer (binder / SCM_RIGHTS / exec),
+    /// retaining an extra queue reference on the backing TUN device so it
+    /// stays registered until the receiver adopts (and eventually drops) it.
+    pub fn export_remote(&self) -> (Option<u32>, Option<u32>, i32, i32) {
+        let st = self.lock();
+        let (mut dev, ifindex, sndbuf, vnet_hdr_sz) = (st.dev, st.ifindex, st.sndbuf, st.vnet_hdr_sz);
+        drop(st);
+        if let Some(index) = dev {
+            let kept = netdev::update(index, |d| {
+                if let Some(t) = d.tun.as_mut() {
+                    t.queues = t.queues.saturating_add(1);
+                }
+            });
+            if kept.and_then(|d| d.tun).is_none() {
+                dev = None;
+            }
+        }
+        (dev, ifindex, sndbuf, vnet_hdr_sz)
+    }
+
+    /// Rebuild a `TunFile` transferred from another process via [`export_remote`].
+    pub fn from_remote(
+        dev: Option<u32>,
+        ifindex: Option<u32>,
+        sndbuf: i32,
+        vnet_hdr_sz: i32,
+        node: Option<crate::vfs::devices::NodeMeta>,
+    ) -> Arc<dyn FileHandle> {
+        Arc::new(TunFile {
+            st: Mutex::new(State { dev, ifindex, sndbuf, vnet_hdr_sz }),
+            queue: crate::wait::Queue::new(),
+            node,
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }

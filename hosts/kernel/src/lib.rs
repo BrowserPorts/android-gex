@@ -6188,6 +6188,12 @@ impl Drop for FdToken {
             k_inet_close(id);
         } else if let Some(id) = name.strip_prefix("binder:").and_then(|v| v.parse().ok()) {
             binder::k_binder_close(id);
+        } else if let Some(dev_idx) = name
+            .strip_prefix("tun:")
+            .and_then(|v| v.split(':').next()?.parse::<i64>().ok())
+            .filter(|&v| v >= 0)
+        {
+            netdev_release_tun_queue(dev_idx as u32);
         }
     }
 }
@@ -6554,4 +6560,119 @@ pub extern "C" fn k_progkey_put(path: gex_kmem::PAddr, path_len: u32, ino: u64, 
         k.clear();
     }
     k.insert(id, (a, c));
+}
+
+// ---------------------------------------------------------------------------
+// Shared network device table (`gex_kernel::netdev`) across processes so
+// TUN/TAP/dummy interfaces created by one process (e.g. `thread-wpan` made by
+// system_server via `/dev/tun`) are visible to other processes (`ot-daemon`,
+// `netd`) via `SIOCGIFINDEX`, netlink, and sysfs.
+
+struct NetdevState {
+    epoch: u32,
+    blob: Vec<u8>,
+}
+
+static NETDEV_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn netdev_state() -> &'static Mutex<NetdevState> {
+    static S: OnceLock<Mutex<NetdevState>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(NetdevState { epoch: 0, blob: Vec::new() }))
+}
+
+const NETDEV_BLOB_MAX: u32 = 256 * 1024;
+
+/// Release one in-flight TUN queue reference when an unclaimed `tun:` `FdToken`
+/// is dropped (e.g. failed `SCM_RIGHTS` send or aborted binder transaction).
+fn netdev_release_tun_queue(index: u32) {
+    let mut s = netdev_state().lock().unwrap_or_else(|e| e.into_inner());
+    if s.blob.is_empty() {
+        return;
+    }
+    let mut r = gex_kernel::snap::R::new(&s.blob);
+    if gex_kernel::netdev::unsnap(&mut r).is_err() {
+        return;
+    }
+    let Some(dev) = gex_kernel::netdev::update(index, |d| {
+        if let Some(t) = d.tun.as_mut() {
+            t.queues = t.queues.saturating_sub(1);
+        }
+    }) else {
+        return;
+    };
+    if let Some(tun) = dev.tun {
+        if tun.queues == 0 && tun.flags & gex_kernel::tun::IFF_PERSIST == 0 {
+            gex_kernel::netdev::unregister(index);
+        }
+    }
+    let mut w = gex_kernel::snap::W::new();
+    gex_kernel::netdev::snap(&mut w);
+    s.blob = w.into_bytes();
+    s.epoch = s.epoch.wrapping_add(1);
+    if s.epoch == 0 {
+        s.epoch = 1;
+    }
+    NETDEV_EPOCH.store(s.epoch, std::sync::atomic::Ordering::Release);
+}
+
+#[no_mangle]
+pub extern "C" fn k_netdev_epoch() -> u32 {
+    NETDEV_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[no_mangle]
+pub extern "C" fn k_netdev_store(at: gex_kmem::PAddr, len: u32) -> u32 {
+    if len == 0 || len > NETDEV_BLOB_MAX {
+        return 0;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if !unsafe { gex_kmem::pull_checked(buf.as_mut_ptr(), at, len) } {
+        return 0;
+    }
+    let mut s = netdev_state().lock().unwrap_or_else(|e| e.into_inner());
+    s.blob = buf;
+    s.epoch = s.epoch.wrapping_add(1);
+    if s.epoch == 0 {
+        s.epoch = 1;
+    }
+    let e = s.epoch;
+    NETDEV_EPOCH.store(e, std::sync::atomic::Ordering::Release);
+    e
+}
+
+/// Load the shared `netdev` blob into `out[..cap]`. Returns `>= 0` (byte count)
+/// on success, `-2` when `cap` is too small (writing the required length to
+/// `need_out`), or `-1` on fault.
+#[no_mangle]
+pub extern "C" fn k_netdev_load(
+    out: gex_kmem::PAddr,
+    cap: u32,
+    epoch_out: gex_kmem::PAddr,
+    need_out: gex_kmem::PAddr,
+) -> i32 {
+    let s = netdev_state().lock().unwrap_or_else(|e| e.into_inner());
+    let e = s.epoch;
+    if epoch_out != 0 {
+        let eb = e.to_le_bytes();
+        if !unsafe { gex_kmem::push_checked(epoch_out, eb.as_ptr(), 4) } {
+            return -1;
+        }
+    }
+    let n = s.blob.len();
+    if n == 0 {
+        return 0;
+    }
+    if n > cap as usize {
+        if need_out != 0 {
+            let nb = (n as u32).to_le_bytes();
+            if !unsafe { gex_kmem::push_checked(need_out, nb.as_ptr(), 4) } {
+                return -1;
+            }
+        }
+        return -2;
+    }
+    if !unsafe { gex_kmem::push_checked(out, s.blob.as_ptr(), n as u32) } {
+        return -1;
+    }
+    n as i32
 }

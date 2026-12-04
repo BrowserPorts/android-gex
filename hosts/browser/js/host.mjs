@@ -1334,9 +1334,11 @@ export class ProcessHost {
    */
   #takeWorker(exec = false) {
     // An exec'd child takes the Worker with a runtime made ahead, anything
-    // else one without (`#preattach`), whichever comes first otherwise.
+    // else one without (`#preattach`). Never hand a preattached Worker to a
+    // thread or fork: it would drop the preattached linear memory uncollected
+    // while parked in Atomics.wait.
     let i = this.#warm.findIndex((x) => (x[STACK_KEY] !== undefined) === exec);
-    if (i < 0 && this.#warm.length) i = 0;
+    if (i < 0 && exec && this.#warm.length) i = 0;
     const w = i < 0 ? null : this.#warm.splice(i, 1)[0];
     if (w) this.#warmUsed++;
     const got = w ?? this.#makeWorker();

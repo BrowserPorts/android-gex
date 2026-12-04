@@ -1107,6 +1107,9 @@ extern "C" {
     fn k_binderfs_rename(mount_id: i32, from: gex_kernel::PAddr, from_len: u32, to: gex_kernel::PAddr, to_len: u32) -> i32;
     fn k_binderfs_chmod(mount_id: i32, path: gex_kernel::PAddr, path_len: u32, mode: u32) -> i32;
     fn k_binderfs_ctl_add(mount_id: i32, name: gex_kernel::PAddr, name_len: u32, out: gex_kernel::PAddr) -> i32;
+    fn k_netdev_epoch() -> u32;
+    fn k_netdev_store(at: gex_kernel::PAddr, len: u32) -> u32;
+    fn k_netdev_load(out: gex_kernel::PAddr, cap: u32, epoch_out: gex_kernel::PAddr, need_out: gex_kernel::PAddr) -> i32;
 
 }
 
@@ -2686,6 +2689,62 @@ extern "C" fn rbfs_ctl_add(mount_id: i32, name: gex_kernel::PAddr, name_len: u32
     unsafe { k_binderfs_ctl_add(mount_id, name, name_len, out) }
 }
 
+static NETDEV_LOCAL_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NETDEV_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn netdev_pull() {
+    if unsafe { k_present() } == 0 {
+        return;
+    }
+    let remote = unsafe { k_netdev_epoch() };
+    if remote == 0 || remote == NETDEV_LOCAL_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let _g = NETDEV_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let remote = unsafe { k_netdev_epoch() };
+    if remote == 0 || remote == NETDEV_LOCAL_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..4 {
+        let mut epoch: u32 = 0;
+        let mut need: u32 = 0;
+        let n = unsafe {
+            k_netdev_load(
+                buf.as_mut_ptr() as gex_kernel::PAddr,
+                buf.len() as u32,
+                (&mut epoch as *mut u32) as gex_kernel::PAddr,
+                (&mut need as *mut u32) as gex_kernel::PAddr,
+            )
+        };
+        if n > 0 {
+            let mut r = gex_kernel::snap::R::new(&buf[..n as usize]);
+            if gex_kernel::netdev::unsnap(&mut r).is_ok() {
+                NETDEV_LOCAL_EPOCH.store(epoch, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        } else if n == -2 && need > 0 {
+            buf.resize(need as usize, 0);
+        } else {
+            return;
+        }
+    }
+}
+
+fn netdev_push() {
+    if unsafe { k_present() } == 0 {
+        return;
+    }
+    let _g = NETDEV_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = gex_kernel::snap::W::new();
+    gex_kernel::netdev::snap(&mut w);
+    let bytes = w.into_bytes();
+    let e = unsafe { k_netdev_store(bytes.as_ptr() as gex_kernel::PAddr, bytes.len() as u32) };
+    if e != 0 {
+        NETDEV_LOCAL_EPOCH.store(e, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Where a unix socket's two ends live, when there is a global kernel to put
 /// them in.
 fn global_sockets() -> Option<gex_kernel::unix::Remote> {
@@ -2724,6 +2783,8 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
     gex_kernel::locks::share_locks(gex_kernel::locks::LockRemote { call: gl_call, queue: gl_queue, seq: gl_seq });
     // And internet sockets that more than one process holds live there too.
     net::share_inet(net::InetRemote { adopt: gi_adopt, op: gi_op, write: gi_write, dup: gi_dup, close: gi_close });
+    // And network devices (TUN/TAP/dummy interfaces such as Android's thread-wpan).
+    gex_kernel::netdev::set_sync_hooks(netdev_pull, netdev_push);
     // The page's benchmark clocks (`?timescale=`, `?fixedtime=`), or Android
     // clock slowdown (`GEX_TIME_SCALE=N` on AArch64), if set.
     let gc = unsafe { k_guest_clock(0, 0) };
@@ -12366,6 +12427,12 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
     if let Some(sf) = Arc::clone(&file.handle).as_syncfile() {
         return Some(format!("syncfile:{}", sf.describe()));
     }
+    if let Some(tun) = Arc::clone(&file.handle).as_tun() {
+        let (dev, ifindex, sndbuf, vnet_hdr_sz) = tun.export_remote();
+        let d = dev.map_or(-1i64, |v| v as i64);
+        let i = ifindex.map_or(-1i64, |v| v as i64);
+        return Some(format!("tun:{d}:{i}:{sndbuf}:{vnet_hdr_sz}"));
+    }
     if let Some(set) = Arc::clone(&file.handle).as_epoll() {
         let key = Arc::as_ptr(&file.handle) as *const () as usize;
         return Some(format!("epoll:{key}:{}", set.describe()));
@@ -12607,6 +12674,30 @@ fn rebuild_carried(
             flags,
             true,
             true,
+        )
+    } else if let Some(rest) = path.strip_prefix("tun:") {
+        let mut it = rest.split(':');
+        let parse_opt = |s: Option<&str>| -> Result<Option<u32>, &'static str> {
+            let v = s.ok_or("bad tun descriptor")?.parse::<i64>().map_err(|_| "bad tun descriptor")?;
+            if v < -1 || v > u32::MAX as i64 {
+                return Err("bad tun descriptor");
+            }
+            Ok((v >= 0).then_some(v as u32))
+        };
+        let dev = parse_opt(it.next())?;
+        let ifindex = parse_opt(it.next())?;
+        let sndbuf = it.next().ok_or("bad tun descriptor")?.parse::<i32>().map_err(|_| "bad tun descriptor")?;
+        let vnet_hdr_sz = it.next().ok_or("bad tun descriptor")?.parse::<i32>().map_err(|_| "bad tun descriptor")?;
+        if it.next().is_some() {
+            return Err("bad tun descriptor".to_string());
+        }
+        let acc = flags & 3;
+        OpenFile::new(
+            gex_kernel::tun::TunFile::from_remote(dev, ifindex, sndbuf, vnet_hdr_sz, None),
+            "/dev/tun".to_string(),
+            flags,
+            acc != 1,
+            acc != 0,
         )
     } else if let Some(id) = path.strip_prefix("gas:").and_then(|v| v.parse::<u32>().ok()) {
         OpenFile::new(

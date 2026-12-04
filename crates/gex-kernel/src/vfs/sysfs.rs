@@ -289,8 +289,9 @@ pub fn add_net(name: &str, index: u32) {
 }
 
 /// The devices there are, in the order they came.
+static REGISTRY: OnceLock<Mutex<Vec<Arc<Device>>>> = OnceLock::new();
+
 fn registry() -> &'static Mutex<Vec<Arc<Device>>> {
-    static REGISTRY: OnceLock<Mutex<Vec<Arc<Device>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         // The character devices this kernel always has, with the modes
         // Linux's drivers give them (drivers/char/mem.c,
@@ -367,9 +368,28 @@ fn registry() -> &'static Mutex<Vec<Arc<Device>>> {
     })
 }
 
+/// Reconcile `"net"` entries in `REGISTRY` (if already initialized) with the
+/// current `netdev` table after a cross-process sync (`netdev::unsnap`).
+pub fn sync_net(devs: &[(String, u32)]) {
+    let Some(m) = REGISTRY.get() else { return };
+    let mut list = m.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|d| d.subsystem != "net");
+    for (name, index) in devs {
+        list.push(Arc::new(Device {
+            subsystem: "net".to_string(),
+            name: name.clone(),
+            major: 0,
+            minor: 0,
+            mode: None,
+            attrs: Some(Arc::new(NetAttrs { index: *index, name: name.clone() })),
+        }));
+    }
+}
+
 /// Every device, the disks a kernel starts with among them.
 fn devices() -> Vec<Arc<Device>> {
     crate::block::boot();
+    crate::netdev::sync_if_stale();
     registry().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -377,7 +397,12 @@ fn devices() -> Vec<Arc<Device>> {
 /// goes out (the devices there from the start are found by a walk).
 pub fn add(device: Device, announce: bool) {
     let device = Arc::new(device);
-    registry().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&device));
+    let mut list = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if device.subsystem == "net" {
+        list.retain(|d| !(d.subsystem == "net" && d.name == device.name));
+    }
+    list.push(Arc::clone(&device));
+    drop(list);
     if announce {
         crate::netlink::uevent("add", &device.devpath(), &device.subsystem, &device.vars());
     }
