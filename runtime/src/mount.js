@@ -115,6 +115,44 @@ export class PageFsHost {
     for (const [n, x] of this.#handles) if (x.id === id) this.#handles.delete(n);
   }
 
+  /** Snapshot every currently open PageFs handle (`{ nextHandle, handles }`) so
+   *  a restored global kernel's numeric `PageFile` handles keep resolving to
+   *  their backing host files. */
+  snapshotHandles() {
+    const handles = [];
+    for (const [n, entry] of this.#handles) {
+      handles.push({ n, id: entry.id, path: entry.path, opts: { ...entry.opts } });
+    }
+    handles.sort((a, b) => a.n - b.n);
+    return { nextHandle: this.#nextHandle, handles };
+  }
+
+  /** Reopen snapshotted PageFs handles at their exact original handle numbers
+   *  (without creating, truncating, or failing `O_EXCL` on existing files). */
+  async restoreHandles(state) {
+    if (!state) return { restored: 0, skipped: 0 };
+    for (const [, entry] of this.#handles) {
+      try { await this.#mounts.get(entry.id)?.close?.(entry.h); } catch {}
+    }
+    this.#handles.clear();
+    this.#nextHandle = Math.max(1, Number(state.nextHandle ?? 1));
+    let restored = 0, skipped = 0;
+    for (const item of state.handles ?? []) {
+      const fs = this.#mounts.get(item.id);
+      if (!fs) { skipped++; continue; }
+      const opts = { ...(item.opts ?? {}), create: false, truncate: false, exclusive: false };
+      try {
+        const h = await fs.open(item.path, opts);
+        this.#handles.set(item.n, { id: item.id, h, path: item.path, opts });
+        if (item.n >= this.#nextHandle) this.#nextHandle = item.n + 1;
+        restored++;
+      } catch {
+        skipped++;
+      }
+    }
+    return { restored, skipped };
+  }
+
   stop() {
     this.#stopped = true;
     if (this.#i32) {
@@ -321,7 +359,7 @@ export class PageFsHost {
       return [0, out];
     }
     const acc = flags & O.ACCMODE;
-    const h = await fs.open(path, {
+    const opts = {
       read: acc !== O.WRONLY,
       write: acc === O.WRONLY || acc === O.RDWR,
       create: !!(flags & O.CREAT),
@@ -329,12 +367,13 @@ export class PageFsHost {
       exclusive: !!(flags & O.EXCL),
       append: !!(flags & O.APPEND),
       mode: mode & 0o7777,
-    });
+    };
+    const h = await fs.open(path, opts);
     if (!st || flags & O.TRUNC) {
       try { st = await fs.stat(path); } catch { st = { type: 'file', size: 0, mode: mode & 0o7777, mtime: Date.now() }; }
     }
     const n = this.#nextHandle++;
-    this.#handles.set(n, { id, h });
+    this.#handles.set(n, { id, h, path, opts });
     putStat(dv, 0, st);
     dv.setInt32(STAT_BYTES, n, true);
     return [0, out];

@@ -17,190 +17,197 @@ use gex_gl::host::{read_header, Gl};
 use gex_gl::proto::{error, Header, MAGIC};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // --- Minimal Node-API (N-API v8) C ABI bindings ---
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct NapiEnv(*mut c_void);
+#[cfg(not(test))]
+mod napi {
+    use super::*;
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct NapiValue(*mut c_void);
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct NapiEnv(pub *mut c_void);
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct NapiCallbackInfo(*mut c_void);
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct NapiValue(pub *mut c_void);
 
-type NapiStatus = i32;
-const NAPI_OK: NapiStatus = 0;
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct NapiCallbackInfo(pub *mut c_void);
 
-type NapiCallback = unsafe extern "C" fn(NapiEnv, NapiCallbackInfo) -> NapiValue;
+    pub type NapiStatus = i32;
+    pub const NAPI_OK: NapiStatus = 0;
 
-extern "C" {
-    fn napi_get_cb_info(
-        env: NapiEnv,
-        cbinfo: NapiCallbackInfo,
-        argc: *mut usize,
-        argv: *mut NapiValue,
-        this_arg: *mut NapiValue,
-        data: *mut *mut c_void,
-    ) -> NapiStatus;
-    fn napi_is_typedarray(env: NapiEnv, value: NapiValue, result: *mut bool) -> NapiStatus;
-    fn napi_get_typedarray_info(
-        env: NapiEnv,
-        typedarray: NapiValue,
-        ty: *mut i32,
-        length: *mut usize,
-        data: *mut *mut c_void,
-        arraybuffer: *mut NapiValue,
-        byte_offset: *mut usize,
-    ) -> NapiStatus;
-    fn napi_is_arraybuffer(env: NapiEnv, value: NapiValue, result: *mut bool) -> NapiStatus;
-    fn napi_get_arraybuffer_info(
-        env: NapiEnv,
-        arraybuffer: NapiValue,
-        data: *mut *mut c_void,
-        byte_length: *mut usize,
-    ) -> NapiStatus;
-    fn napi_get_value_uint32(env: NapiEnv, value: NapiValue, result: *mut u32) -> NapiStatus;
-    fn napi_get_value_int32(env: NapiEnv, value: NapiValue, result: *mut i32) -> NapiStatus;
-    fn napi_get_value_string_utf8(
-        env: NapiEnv,
-        value: NapiValue,
-        buf: *mut c_char,
-        bufsize: usize,
-        result: *mut usize,
-    ) -> NapiStatus;
-    fn napi_create_int32(env: NapiEnv, value: i32, result: *mut NapiValue) -> NapiStatus;
-    fn napi_create_uint32(env: NapiEnv, value: u32, result: *mut NapiValue) -> NapiStatus;
-    fn napi_create_string_utf8(
-        env: NapiEnv,
-        str: *const c_char,
-        length: usize,
-        result: *mut NapiValue,
-    ) -> NapiStatus;
-    fn napi_create_function(
-        env: NapiEnv,
-        utf8name: *const c_char,
-        length: usize,
-        cb: NapiCallback,
-        data: *mut c_void,
-        result: *mut NapiValue,
-    ) -> NapiStatus;
-    fn napi_set_named_property(
-        env: NapiEnv,
-        object: NapiValue,
-        utf8name: *const c_char,
-        value: NapiValue,
-    ) -> NapiStatus;
-    fn napi_get_undefined(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
-    fn napi_throw_error(env: NapiEnv, code: *const c_char, msg: *const c_char) -> NapiStatus;
-}
+    pub type NapiCallback = unsafe extern "C" fn(NapiEnv, NapiCallbackInfo) -> NapiValue;
 
-unsafe fn js_undefined(env: NapiEnv) -> NapiValue {
-    let mut out = NapiValue(std::ptr::null_mut());
-    napi_get_undefined(env, &mut out);
-    out
-}
-
-unsafe fn js_i32(env: NapiEnv, v: i32) -> NapiValue {
-    let mut out = NapiValue(std::ptr::null_mut());
-    napi_create_int32(env, v, &mut out);
-    out
-}
-
-unsafe fn js_u32(env: NapiEnv, v: u32) -> NapiValue {
-    let mut out = NapiValue(std::ptr::null_mut());
-    napi_create_uint32(env, v, &mut out);
-    out
-}
-
-unsafe fn js_string(env: NapiEnv, s: &str) -> NapiValue {
-    let mut out = NapiValue(std::ptr::null_mut());
-    napi_create_string_utf8(env, s.as_ptr() as *const c_char, s.len(), &mut out);
-    out
-}
-
-unsafe fn throw_msg(env: NapiEnv, msg: &str) -> NapiValue {
-    let c = std::ffi::CString::new(msg).unwrap_or_else(|_| std::ffi::CString::new("error").unwrap());
-    napi_throw_error(env, std::ptr::null(), c.as_ptr());
-    js_undefined(env)
-}
-
-unsafe fn arg_u32(env: NapiEnv, v: NapiValue) -> Option<u32> {
-    let mut out = 0u32;
-    (napi_get_value_uint32(env, v, &mut out) == NAPI_OK).then_some(out)
-}
-
-unsafe fn arg_i32(env: NapiEnv, v: NapiValue) -> Option<i32> {
-    let mut out = 0i32;
-    (napi_get_value_int32(env, v, &mut out) == NAPI_OK).then_some(out)
-}
-
-unsafe fn arg_string(env: NapiEnv, v: NapiValue) -> Option<String> {
-    let mut len = 0usize;
-    if napi_get_value_string_utf8(env, v, std::ptr::null_mut(), 0, &mut len) != NAPI_OK {
-        return None;
+    extern "C" {
+        pub fn napi_get_cb_info(
+            env: NapiEnv,
+            cbinfo: NapiCallbackInfo,
+            argc: *mut usize,
+            argv: *mut NapiValue,
+            this_arg: *mut NapiValue,
+            data: *mut *mut c_void,
+        ) -> NapiStatus;
+        pub fn napi_is_typedarray(env: NapiEnv, value: NapiValue, result: *mut bool) -> NapiStatus;
+        pub fn napi_get_typedarray_info(
+            env: NapiEnv,
+            typedarray: NapiValue,
+            ty: *mut i32,
+            length: *mut usize,
+            data: *mut *mut c_void,
+            arraybuffer: *mut NapiValue,
+            byte_offset: *mut usize,
+        ) -> NapiStatus;
+        pub fn napi_is_arraybuffer(env: NapiEnv, value: NapiValue, result: *mut bool) -> NapiStatus;
+        pub fn napi_get_arraybuffer_info(
+            env: NapiEnv,
+            arraybuffer: NapiValue,
+            data: *mut *mut c_void,
+            byte_length: *mut usize,
+        ) -> NapiStatus;
+        pub fn napi_get_value_uint32(env: NapiEnv, value: NapiValue, result: *mut u32) -> NapiStatus;
+        pub fn napi_get_value_int32(env: NapiEnv, value: NapiValue, result: *mut i32) -> NapiStatus;
+        pub fn napi_get_value_string_utf8(
+            env: NapiEnv,
+            value: NapiValue,
+            buf: *mut c_char,
+            bufsize: usize,
+            result: *mut usize,
+        ) -> NapiStatus;
+        pub fn napi_create_int32(env: NapiEnv, value: i32, result: *mut NapiValue) -> NapiStatus;
+        pub fn napi_create_uint32(env: NapiEnv, value: u32, result: *mut NapiValue) -> NapiStatus;
+        pub fn napi_create_string_utf8(
+            env: NapiEnv,
+            str: *const c_char,
+            length: usize,
+            result: *mut NapiValue,
+        ) -> NapiStatus;
+        pub fn napi_create_function(
+            env: NapiEnv,
+            utf8name: *const c_char,
+            length: usize,
+            cb: NapiCallback,
+            data: *mut c_void,
+            result: *mut NapiValue,
+        ) -> NapiStatus;
+        pub fn napi_set_named_property(
+            env: NapiEnv,
+            object: NapiValue,
+            utf8name: *const c_char,
+            value: NapiValue,
+        ) -> NapiStatus;
+        pub fn napi_get_undefined(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
+        pub fn napi_throw_error(env: NapiEnv, code: *const c_char, msg: *const c_char) -> NapiStatus;
     }
-    let mut buf = vec![0u8; len + 1];
-    let mut copied = 0usize;
-    if napi_get_value_string_utf8(env, v, buf.as_mut_ptr() as *mut c_char, buf.len(), &mut copied) != NAPI_OK {
-        return None;
-    }
-    buf.truncate(copied);
-    String::from_utf8(buf).ok()
-}
 
-/// Extract raw mutable bytes from a TypedArray (works over both ArrayBuffer and
-/// SharedArrayBuffer) or an ArrayBuffer.
-unsafe fn arg_bytes_mut<'a>(env: NapiEnv, v: NapiValue) -> Option<&'a mut [u8]> {
-    let mut is_ta = false;
-    if napi_is_typedarray(env, v, &mut is_ta) == NAPI_OK && is_ta {
-        let mut ty = 0i32;
+    pub unsafe fn js_undefined(env: NapiEnv) -> NapiValue {
+        let mut out = NapiValue(std::ptr::null_mut());
+        napi_get_undefined(env, &mut out);
+        out
+    }
+
+    pub unsafe fn js_i32(env: NapiEnv, v: i32) -> NapiValue {
+        let mut out = NapiValue(std::ptr::null_mut());
+        napi_create_int32(env, v, &mut out);
+        out
+    }
+
+    pub unsafe fn js_u32(env: NapiEnv, v: u32) -> NapiValue {
+        let mut out = NapiValue(std::ptr::null_mut());
+        napi_create_uint32(env, v, &mut out);
+        out
+    }
+
+    pub unsafe fn js_string(env: NapiEnv, s: &str) -> NapiValue {
+        let mut out = NapiValue(std::ptr::null_mut());
+        napi_create_string_utf8(env, s.as_ptr() as *const c_char, s.len(), &mut out);
+        out
+    }
+
+    pub unsafe fn throw_msg(env: NapiEnv, msg: &str) -> NapiValue {
+        let c = std::ffi::CString::new(msg).unwrap_or_else(|_| std::ffi::CString::new("error").unwrap());
+        napi_throw_error(env, std::ptr::null(), c.as_ptr());
+        js_undefined(env)
+    }
+
+    pub unsafe fn arg_u32(env: NapiEnv, v: NapiValue) -> Option<u32> {
+        let mut out = 0u32;
+        (napi_get_value_uint32(env, v, &mut out) == NAPI_OK).then_some(out)
+    }
+
+    pub unsafe fn arg_i32(env: NapiEnv, v: NapiValue) -> Option<i32> {
+        let mut out = 0i32;
+        (napi_get_value_int32(env, v, &mut out) == NAPI_OK).then_some(out)
+    }
+
+    pub unsafe fn arg_string(env: NapiEnv, v: NapiValue) -> Option<String> {
         let mut len = 0usize;
-        let mut data = std::ptr::null_mut();
-        let mut ab = NapiValue(std::ptr::null_mut());
-        let mut byte_off = 0usize;
-        if napi_get_typedarray_info(env, v, &mut ty, &mut len, &mut data, &mut ab, &mut byte_off) != NAPI_OK {
+        if napi_get_value_string_utf8(env, v, std::ptr::null_mut(), 0, &mut len) != NAPI_OK {
             return None;
         }
-        // Only byte-sized typed arrays (Int8=0, Uint8=1, Uint8Clamped=2) have byte_len == len.
-        let elem = match ty {
-            0 | 1 | 2 => 1usize,
-            3 | 4 => 2,
-            5 | 6 | 7 => 4,
-            8 | 9 | 10 => 8,
-            _ => return None,
-        };
-        let byte_len = len.checked_mul(elem)?;
-        if byte_len == 0 {
-            return Some(&mut []);
-        }
-        if data.is_null() {
+        let mut buf = vec![0u8; len + 1];
+        let mut copied = 0usize;
+        if napi_get_value_string_utf8(env, v, buf.as_mut_ptr() as *mut c_char, buf.len(), &mut copied) != NAPI_OK {
             return None;
         }
-        return Some(std::slice::from_raw_parts_mut(data as *mut u8, byte_len));
+        buf.truncate(copied);
+        String::from_utf8(buf).ok()
     }
-    let mut is_ab = false;
-    if napi_is_arraybuffer(env, v, &mut is_ab) == NAPI_OK && is_ab {
-        let mut data = std::ptr::null_mut();
-        let mut byte_len = 0usize;
-        if napi_get_arraybuffer_info(env, v, &mut data, &mut byte_len) != NAPI_OK {
-            return None;
+
+    /// Extract raw mutable bytes from a TypedArray (works over both ArrayBuffer and
+    /// SharedArrayBuffer) or an ArrayBuffer.
+    pub unsafe fn arg_bytes_mut<'a>(env: NapiEnv, v: NapiValue) -> Option<&'a mut [u8]> {
+        let mut is_ta = false;
+        if napi_is_typedarray(env, v, &mut is_ta) == NAPI_OK && is_ta {
+            let mut ty = 0i32;
+            let mut len = 0usize;
+            let mut data = std::ptr::null_mut();
+            let mut ab = NapiValue(std::ptr::null_mut());
+            let mut byte_off = 0usize;
+            if napi_get_typedarray_info(env, v, &mut ty, &mut len, &mut data, &mut ab, &mut byte_off) != NAPI_OK {
+                return None;
+            }
+            let elem = match ty {
+                0 | 1 | 2 => 1usize,
+                3 | 4 => 2,
+                5 | 6 | 7 => 4,
+                8 | 9 | 10 => 8,
+                _ => return None,
+            };
+            let byte_len = len.checked_mul(elem)?;
+            if byte_len == 0 {
+                return Some(&mut []);
+            }
+            if data.is_null() {
+                return None;
+            }
+            return Some(std::slice::from_raw_parts_mut(data as *mut u8, byte_len));
         }
-        if byte_len == 0 {
-            return Some(&mut []);
+        let mut is_ab = false;
+        if napi_is_arraybuffer(env, v, &mut is_ab) == NAPI_OK && is_ab {
+            let mut data = std::ptr::null_mut();
+            let mut byte_len = 0usize;
+            if napi_get_arraybuffer_info(env, v, &mut data, &mut byte_len) != NAPI_OK {
+                return None;
+            }
+            if byte_len == 0 {
+                return Some(&mut []);
+            }
+            if data.is_null() {
+                return None;
+            }
+            return Some(std::slice::from_raw_parts_mut(data as *mut u8, byte_len));
         }
-        if data.is_null() {
-            return None;
-        }
-        return Some(std::slice::from_raw_parts_mut(data as *mut u8, byte_len));
+        None
     }
-    None
 }
+
+#[cfg(not(test))]
+use napi::*;
 
 // --- Part 1: /dev/gex-gl ring bridge ---
 
@@ -228,6 +235,7 @@ fn write_u32_le(buf: &mut [u8], at: usize, v: u32) {
     buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+#[cfg(not(test))]
 /// `glSubmit(ringView: Uint8Array, offset: number, clientId: number) -> number`
 /// Compatible with `hosts/browser/js/gl-bridge.mjs`'s `serveGl`.
 unsafe extern "C" fn napi_gl_submit(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
@@ -294,6 +302,7 @@ unsafe extern "C" fn napi_gl_submit(env: NapiEnv, info: NapiCallbackInfo) -> Nap
     js_i32(env, 0)
 }
 
+#[cfg(not(test))]
 /// `glDescribe(clientId: number) -> string`
 unsafe extern "C" fn napi_gl_describe(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 1usize;
@@ -312,6 +321,7 @@ unsafe extern "C" fn napi_gl_describe(env: NapiEnv, info: NapiCallbackInfo) -> N
     js_string(env, &desc)
 }
 
+#[cfg(not(test))]
 /// `glDestroy(clientId: number)`
 unsafe extern "C" fn napi_gl_destroy(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 1usize;
@@ -364,12 +374,107 @@ impl Drop for GfxPipe {
 
 struct GfxState {
     renderer: Option<Arc<Mutex<Renderer>>>,
+    display: Option<(u32, u32, u32)>,
     pipes: HashMap<u32, GfxPipe>,
 }
 
 fn gfx_state() -> &'static Mutex<GfxState> {
     static STATE: OnceLock<Mutex<GfxState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(GfxState { renderer: None, pipes: HashMap::new() }))
+    STATE.get_or_init(|| Mutex::new(GfxState { renderer: None, display: None, pipes: HashMap::new() }))
+}
+
+static PIPE_ID: AtomicU32 = AtomicU32::new(1);
+static PROC_ID: AtomicU64 = AtomicU64::new(0);
+
+// --- Gfxstream / DMA snapshot journal ---
+
+const GFX_SNAP_MAGIC: &[u8; 8] = b"GXGX1\0\0\0";
+const JOP_INIT: u8 = 1;
+const JOP_OPEN: u8 = 2;
+const JOP_WRITE: u8 = 3;
+const JOP_CLOSE: u8 = 4;
+const JOP_DMA_ALLOC: u8 = 5;
+const JOP_DMA_FREE: u8 = 6;
+const JOP_DMA_WRITE: u8 = 7;
+
+static JOURNAL_ON: AtomicBool = AtomicBool::new(false);
+
+fn journal() -> &'static Mutex<Vec<u8>> {
+    static J: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+    J.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn j_record_init(w: u32, h: u32, dpi: u32) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_INIT);
+    j.extend_from_slice(&w.to_le_bytes());
+    j.extend_from_slice(&h.to_le_bytes());
+    j.extend_from_slice(&dpi.to_le_bytes());
+}
+
+fn j_record_open(handle: u32, proc_id: u64, name: &str) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_OPEN);
+    j.extend_from_slice(&handle.to_le_bytes());
+    j.extend_from_slice(&proc_id.to_le_bytes());
+    j.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    j.extend_from_slice(name.as_bytes());
+}
+
+fn j_record_write(handle: u32, data: &[u8]) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_WRITE);
+    j.extend_from_slice(&handle.to_le_bytes());
+    j.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    j.extend_from_slice(data);
+}
+
+fn j_record_close(handle: u32) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_CLOSE);
+    j.extend_from_slice(&handle.to_le_bytes());
+}
+
+fn j_record_dma_alloc(offset: u64, size: u64) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_DMA_ALLOC);
+    j.extend_from_slice(&offset.to_le_bytes());
+    j.extend_from_slice(&size.to_le_bytes());
+}
+
+fn j_record_dma_free(offset: u64) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_DMA_FREE);
+    j.extend_from_slice(&offset.to_le_bytes());
+}
+
+fn j_record_dma_write(offset: u64, data: &[u8]) {
+    if !JOURNAL_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    j.push(JOP_DMA_WRITE);
+    j.extend_from_slice(&offset.to_le_bytes());
+    j.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    j.extend_from_slice(data);
 }
 
 const DMA_AREA_BASE: u64 = 0x40_0000_0000;
@@ -468,41 +573,18 @@ fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<Str
     }
     let arc = Arc::new(Mutex::new(r));
     st.renderer = Some(Arc::clone(&arc));
+    st.display = Some((width, height, dpi));
+    j_record_init(width, height, dpi);
     Ok(arc)
 }
 
-/// `gfxstreamInit(width, height, dpi, framePath?) -> string`
-unsafe extern "C" fn napi_gfxstream_init(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
-    let mut argc = 4usize;
-    let mut argv = [NapiValue(std::ptr::null_mut()); 4];
-    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK {
-        return throw_msg(env, "gfxstreamInit: invalid arguments");
-    }
-    let width = if argc >= 1 { arg_u32(env, argv[0]).unwrap_or(1080) } else { 1080 };
-    let height = if argc >= 2 { arg_u32(env, argv[1]).unwrap_or(1920) } else { 1920 };
-    let dpi = if argc >= 3 { arg_u32(env, argv[2]).unwrap_or(480) } else { 480 };
-    let frame_path = if argc >= 4 { arg_string(env, argv[3]) } else { None };
-    match ensure_gfx_renderer(width, height, dpi, frame_path) {
-        Ok(_) => js_string(env, "ok"),
-        Err(e) => throw_msg(env, &format!("gfxstreamInit: {e}")),
-    }
-}
-
-/// `gfxstreamOpen(name: string) -> number` (pipe handle, or 0 on error)
-unsafe extern "C" fn napi_gfxstream_open(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
-    let mut argc = 1usize;
-    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
-    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
-        return js_u32(env, 0);
-    }
-    let Some(name) = arg_string(env, argv[0]) else { return js_u32(env, 0) };
-    let Ok(r) = ensure_gfx_renderer(1080, 1920, 480, None) else { return js_u32(env, 0) };
-    let pipe = match name.as_str() {
+fn make_gfx_pipe(r: Arc<Mutex<Renderer>>, name: &str, proc_id: Option<u64>) -> Option<(GfxPipe, u64)> {
+    match name {
         "opengles" => {
             let (to, input) = std::sync::mpsc::channel::<Vec<u8>>();
             let (answers, from) = std::sync::mpsc::channel();
             let rr = Arc::clone(&r);
-            let Ok(_) = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("gex-node-render".into())
                 .stack_size(8 << 20)
                 .spawn(move || {
@@ -515,44 +597,27 @@ unsafe extern "C" fn napi_gfxstream_open(env: NapiEnv, info: NapiCallbackInfo) -
                         }
                     }
                 })
-            else {
-                return js_u32(env, 0);
-            };
-            GfxPipe::OpenGles { to: Some(to), from, out: VecDeque::new(), broken: None }
+                .ok()?;
+            Some((GfxPipe::OpenGles { to: Some(to), from, out: VecDeque::new(), broken: None }, 0))
         }
         "GLProcessPipe" => {
-            static PROC_ID: AtomicU64 = AtomicU64::new(0);
-            let id = PROC_ID.fetch_add(1, Ordering::SeqCst) + 1;
-            GfxPipe::ProcessPipe { renderer: r, id, has_data: false }
+            let id = proc_id.unwrap_or_else(|| PROC_ID.fetch_add(1, Ordering::SeqCst) + 1);
+            Some((GfxPipe::ProcessPipe { renderer: r, id, has_data: false }, id))
         }
-        "refcount" => GfxPipe::Refcount { renderer: r, handle: 0 },
-        _ => return js_u32(env, 0),
-    };
-    static PIPE_ID: AtomicU32 = AtomicU32::new(1);
-    let handle = PIPE_ID.fetch_add(1, Ordering::SeqCst);
-    gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.insert(handle, pipe);
-    js_u32(env, handle)
+        "refcount" => Some((GfxPipe::Refcount { renderer: r, handle: 0 }, 0)),
+        _ => None,
+    }
 }
 
-/// `gfxstreamWrite(handle: number, data: Uint8Array) -> number`
-/// Returns bytes written (>= 0), or -5 (EIO) on error.
-unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
-    let mut argc = 2usize;
-    let mut argv = [NapiValue(std::ptr::null_mut()); 2];
-    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 2 {
-        return js_i32(env, -5);
-    }
-    let Some(handle) = arg_u32(env, argv[0]) else { return js_i32(env, -5) };
-    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, -5) };
-    let data = buf.to_vec();
-    let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -5) };
-    let r = match pipe {
+fn pipe_write(pipe: &mut GfxPipe, data: &[u8], keep_reply: bool) -> i32 {
+    match pipe {
         GfxPipe::OpenGles { to, from, out, broken } => {
             if broken.is_some() {
                 -5
-            } else if let Some((answer, err)) = to.as_ref().and_then(|t| t.send(data.clone()).ok()).and_then(|()| from.recv().ok()) {
-                out.extend(answer);
+            } else if let Some((answer, err)) = to.as_ref().and_then(|t| t.send(data.to_vec()).ok()).and_then(|()| from.recv().ok()) {
+                if keep_reply {
+                    out.extend(answer);
+                }
                 if let Some(e) = err {
                     *broken = Some(e);
                 }
@@ -576,10 +641,356 @@ unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) 
                 data.len() as i32
             }
         }
+    }
+}
+
+fn gfxstream_snapshot_bytes() -> Vec<u8> {
+    let st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+    let dma = dma_area().lock().unwrap_or_else(|e| e.into_inner());
+    let j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(128 + j.len());
+    out.extend_from_slice(GFX_SNAP_MAGIC);
+    match st.display {
+        Some((w, h, dpi)) => {
+            out.push(1);
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&dpi.to_le_bytes());
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&[0u8; 12]);
+        }
+    }
+    out.extend_from_slice(&PIPE_ID.load(Ordering::SeqCst).to_le_bytes());
+    out.extend_from_slice(&PROC_ID.load(Ordering::SeqCst).to_le_bytes());
+    out.extend_from_slice(&DMA_CHANGES.load(Ordering::Relaxed).to_le_bytes());
+    out.extend_from_slice(&(j.len() as u64).to_le_bytes());
+    out.extend_from_slice(&j);
+    out.extend_from_slice(&(dma.blocks.len() as u32).to_le_bytes());
+    for (&off, bytes) in &dma.blocks {
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut handles: Vec<u32> = st.pipes.keys().copied().collect();
+    handles.sort_unstable();
+    out.extend_from_slice(&(handles.len() as u32).to_le_bytes());
+    for h in handles {
+        out.extend_from_slice(&h.to_le_bytes());
+        match &st.pipes[&h] {
+            GfxPipe::OpenGles { out: unread, broken, .. } => {
+                out.push(1);
+                out.extend_from_slice(&(unread.len() as u32).to_le_bytes());
+                let (a, b) = unread.as_slices();
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                match broken {
+                    Some(msg) => {
+                        out.push(1);
+                        out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+                        out.extend_from_slice(msg.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+            }
+            GfxPipe::ProcessPipe { id, has_data, .. } => {
+                out.push(2);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.push(*has_data as u8);
+            }
+            GfxPipe::Refcount { handle, .. } => {
+                out.push(3);
+                out.extend_from_slice(&handle.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn read_u8(b: &[u8], at: &mut usize) -> Result<u8, String> {
+    let v = *b.get(*at).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
+    *at += 1;
+    Ok(v)
+}
+
+fn read_u32(b: &[u8], at: &mut usize) -> Result<u32, String> {
+    let s = b.get(*at..*at + 4).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
+    *at += 4;
+    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn read_u64(b: &[u8], at: &mut usize) -> Result<u64, String> {
+    let s = b.get(*at..*at + 8).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
+    *at += 8;
+    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn read_slice<'a>(b: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8], String> {
+    let end = at.checked_add(len).ok_or_else(|| "gfxstream snapshot length overflow".to_string())?;
+    let s = b.get(*at..end).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
+    *at = end;
+    Ok(s)
+}
+
+fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
+    let mut at = 0usize;
+    let magic = read_slice(raw, &mut at, 8)?;
+    if magic != GFX_SNAP_MAGIC {
+        return Err("invalid gfxstream snapshot magic".into());
+    }
+    let has_renderer = read_u8(raw, &mut at)? != 0;
+    let width = read_u32(raw, &mut at)?;
+    let height = read_u32(raw, &mut at)?;
+    let dpi = read_u32(raw, &mut at)?;
+    let pipe_id_next = read_u32(raw, &mut at)?;
+    let proc_id_next = read_u64(raw, &mut at)?;
+    let dma_changes = read_u64(raw, &mut at)?;
+    let jlen = read_u64(raw, &mut at)? as usize;
+    let jbytes = read_slice(raw, &mut at, jlen)?;
+
+    // Reset live host state before replaying.
+    let was_recording = JOURNAL_ON.swap(false, Ordering::SeqCst);
+    {
+        let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.pipes.clear();
+        st.renderer = None;
+        st.display = None;
+    }
+    dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.clear();
+
+    let res = (|| -> Result<(), String> {
+        if has_renderer {
+            ensure_gfx_renderer(width, height, dpi, None)?;
+        }
+        // Replay every journaled op in exact serial order so host EGL/GLES
+        // contexts, surfaces, color buffers, shaders, textures, and handle IDs
+        // match the snapshotted guest state.
+        let mut jp = 0usize;
+        while jp < jbytes.len() {
+            match read_u8(jbytes, &mut jp)? {
+                JOP_INIT => {
+                    let w = read_u32(jbytes, &mut jp)?;
+                    let h = read_u32(jbytes, &mut jp)?;
+                    let d = read_u32(jbytes, &mut jp)?;
+                    ensure_gfx_renderer(w, h, d, None)?;
+                }
+                JOP_OPEN => {
+                    let handle = read_u32(jbytes, &mut jp)?;
+                    let pid = read_u64(jbytes, &mut jp)?;
+                    let nlen = read_u32(jbytes, &mut jp)? as usize;
+                    let name = std::str::from_utf8(read_slice(jbytes, &mut jp, nlen)?)
+                        .map_err(|_| "invalid utf-8 pipe name".to_string())?;
+                    let r = ensure_gfx_renderer(if width > 0 { width } else { 1080 }, if height > 0 { height } else { 1920 }, if dpi > 0 { dpi } else { 480 }, None)?;
+                    let (pipe, _) = make_gfx_pipe(r, name, Some(pid))
+                        .ok_or_else(|| format!("gfxstream restore: cannot reopen pipe {name}"))?;
+                    gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.insert(handle, pipe);
+                }
+                JOP_WRITE => {
+                    let handle = read_u32(jbytes, &mut jp)?;
+                    let dlen = read_u32(jbytes, &mut jp)? as usize;
+                    let data = read_slice(jbytes, &mut jp, dlen)?;
+                    let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pipe) = st.pipes.get_mut(&handle) {
+                        pipe_write(pipe, data, false);
+                    }
+                }
+                JOP_CLOSE => {
+                    let handle = read_u32(jbytes, &mut jp)?;
+                    gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.remove(&handle);
+                }
+                JOP_DMA_ALLOC => {
+                    let off = read_u64(jbytes, &mut jp)?;
+                    let size = read_u64(jbytes, &mut jp)? as usize;
+                    dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.insert(off, vec![0u8; size]);
+                }
+                JOP_DMA_FREE => {
+                    let off = read_u64(jbytes, &mut jp)?;
+                    dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.remove(&off);
+                }
+                JOP_DMA_WRITE => {
+                    let off = read_u64(jbytes, &mut jp)?;
+                    let dlen = read_u32(jbytes, &mut jp)? as usize;
+                    let data = read_slice(jbytes, &mut jp, dlen)?;
+                    dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, data);
+                }
+                other => return Err(format!("unknown gfxstream journal op {other}")),
+            }
+        }
+
+        // Restore exact final DMA blocks and change counter.
+        let nblocks = read_u32(raw, &mut at)?;
+        {
+            let mut dma = dma_area().lock().unwrap_or_else(|e| e.into_inner());
+            dma.blocks.clear();
+            for _ in 0..nblocks {
+                let off = read_u64(raw, &mut at)?;
+                let len = read_u64(raw, &mut at)? as usize;
+                let data = read_slice(raw, &mut at, len)?;
+                dma.blocks.insert(off, data.to_vec());
+            }
+        }
+        DMA_CHANGES.store(dma_changes, Ordering::Relaxed);
+        PIPE_ID.store(pipe_id_next, Ordering::SeqCst);
+        PROC_ID.store(proc_id_next, Ordering::SeqCst);
+
+        // Restore exact unread output tails / pipe state for every live pipe.
+        let npipes = read_u32(raw, &mut at)?;
+        let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..npipes {
+            let handle = read_u32(raw, &mut at)?;
+            let kind = read_u8(raw, &mut at)?;
+            match kind {
+                1 => {
+                    let ulen = read_u32(raw, &mut at)? as usize;
+                    let unread = read_slice(raw, &mut at, ulen)?;
+                    let has_broken = read_u8(raw, &mut at)? != 0;
+                    let bmsg = if has_broken {
+                        let blen = read_u32(raw, &mut at)? as usize;
+                        Some(String::from_utf8_lossy(read_slice(raw, &mut at, blen)?).into_owned())
+                    } else {
+                        None
+                    };
+                    if let Some(GfxPipe::OpenGles { out, broken, .. }) = st.pipes.get_mut(&handle) {
+                        out.clear();
+                        out.extend(unread);
+                        *broken = bmsg;
+                    }
+                }
+                2 => {
+                    let id = read_u64(raw, &mut at)?;
+                    let has_data = read_u8(raw, &mut at)? != 0;
+                    if let Some(GfxPipe::ProcessPipe { id: pid, has_data: hd, .. }) = st.pipes.get_mut(&handle) {
+                        *pid = id;
+                        *hd = has_data;
+                    }
+                }
+                3 => {
+                    let cb = read_u32(raw, &mut at)?;
+                    if let Some(GfxPipe::Refcount { handle: h, .. }) = st.pipes.get_mut(&handle) {
+                        *h = cb;
+                    }
+                }
+                other => return Err(format!("unknown gfxstream pipe kind {other}")),
+            }
+        }
+        Ok(())
+    })();
+
+    if res.is_ok() {
+        let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+        j.clear();
+        if was_recording {
+            j.extend_from_slice(jbytes);
+        }
+    }
+    JOURNAL_ON.store(was_recording, Ordering::SeqCst);
+    res
+}
+
+#[cfg(not(test))]
+/// `gfxstreamRecordStart()` — enable journaling for snapshot/restore.
+unsafe extern "C" fn napi_gfxstream_record_start(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    JOURNAL_ON.store(true, Ordering::SeqCst);
+    js_undefined(env)
+}
+
+#[cfg(not(test))]
+/// `gfxstreamSnapshot(path: string) -> number` (bytes written, or throws on I/O error)
+unsafe extern "C" fn napi_gfxstream_snapshot(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
+        return throw_msg(env, "gfxstreamSnapshot: missing path");
+    }
+    let Some(path) = arg_string(env, argv[0]) else {
+        return throw_msg(env, "gfxstreamSnapshot: invalid path");
     };
+    let bytes = gfxstream_snapshot_bytes();
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => js_u32(env, bytes.len() as u32),
+        Err(e) => throw_msg(env, &format!("gfxstreamSnapshot: {path}: {e}")),
+    }
+}
+
+#[cfg(not(test))]
+/// `gfxstreamRestore(path: string) -> number` (0 on success, throws on error)
+unsafe extern "C" fn napi_gfxstream_restore(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
+        return throw_msg(env, "gfxstreamRestore: missing path");
+    }
+    let Some(path) = arg_string(env, argv[0]) else {
+        return throw_msg(env, "gfxstreamRestore: invalid path");
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return throw_msg(env, &format!("gfxstreamRestore: {path}: {e}")),
+    };
+    match gfxstream_restore_bytes(&bytes) {
+        Ok(()) => js_i32(env, 0),
+        Err(e) => throw_msg(env, &format!("gfxstreamRestore: {e}")),
+    }
+}
+
+#[cfg(not(test))]
+/// `gfxstreamInit(width, height, dpi, framePath?) -> string`
+unsafe extern "C" fn napi_gfxstream_init(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 4usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 4];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK {
+        return throw_msg(env, "gfxstreamInit: invalid arguments");
+    }
+    let width = if argc >= 1 { arg_u32(env, argv[0]).unwrap_or(1080) } else { 1080 };
+    let height = if argc >= 2 { arg_u32(env, argv[1]).unwrap_or(1920) } else { 1920 };
+    let dpi = if argc >= 3 { arg_u32(env, argv[2]).unwrap_or(480) } else { 480 };
+    let frame_path = if argc >= 4 { arg_string(env, argv[3]) } else { None };
+    match ensure_gfx_renderer(width, height, dpi, frame_path) {
+        Ok(_) => js_string(env, "ok"),
+        Err(e) => throw_msg(env, &format!("gfxstreamInit: {e}")),
+    }
+}
+
+#[cfg(not(test))]
+/// `gfxstreamOpen(name: string) -> number` (pipe handle, or 0 on error)
+unsafe extern "C" fn napi_gfxstream_open(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
+        return js_u32(env, 0);
+    }
+    let Some(name) = arg_string(env, argv[0]) else { return js_u32(env, 0) };
+    let Ok(r) = ensure_gfx_renderer(1080, 1920, 480, None) else { return js_u32(env, 0) };
+    let Some((pipe, proc_id)) = make_gfx_pipe(r, &name, None) else { return js_u32(env, 0) };
+    let handle = PIPE_ID.fetch_add(1, Ordering::SeqCst);
+    j_record_open(handle, proc_id, &name);
+    gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.insert(handle, pipe);
+    js_u32(env, handle)
+}
+
+#[cfg(not(test))]
+/// `gfxstreamWrite(handle: number, data: Uint8Array) -> number`
+/// Returns bytes written (>= 0), or -5 (EIO) on error.
+unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 2usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 2];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 2 {
+        return js_i32(env, -5);
+    }
+    let Some(handle) = arg_u32(env, argv[0]) else { return js_i32(env, -5) };
+    let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, -5) };
+    let data = buf.to_vec();
+    let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -5) };
+    let r = pipe_write(pipe, &data, true);
+    if r >= 0 {
+        j_record_write(handle, &data);
+    }
     js_i32(env, r)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamRead(handle: number, out: Uint8Array) -> number`
 /// Returns bytes read (> 0), 0 on EOF, -11 on EAGAIN, or -5 on EIO.
 unsafe extern "C" fn napi_gfxstream_read(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
@@ -618,6 +1029,7 @@ unsafe extern "C" fn napi_gfxstream_read(env: NapiEnv, info: NapiCallbackInfo) -
     js_i32(env, r)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamPoll(handle: number) -> number`
 /// Bit 0: readable, bit 1: hung_up, bit 2: recv_waits.
 unsafe extern "C" fn napi_gfxstream_poll(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
@@ -642,18 +1054,22 @@ unsafe extern "C" fn napi_gfxstream_poll(env: NapiEnv, info: NapiCallbackInfo) -
     js_u32(env, bits)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamClose(handle: number)`
 unsafe extern "C" fn napi_gfxstream_close(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 1usize;
     let mut argv = [NapiValue(std::ptr::null_mut()); 1];
     if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 1 {
         if let Some(handle) = arg_u32(env, argv[0]) {
-            gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.remove(&handle);
+            if gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.remove(&handle).is_some() {
+                j_record_close(handle);
+            }
         }
     }
     js_undefined(env)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamWaitFence(glsyncLo: number, glsyncHi: number)`
 unsafe extern "C" fn napi_gfxstream_wait_fence(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 2usize;
@@ -670,6 +1086,7 @@ unsafe extern "C" fn napi_gfxstream_wait_fence(env: NapiEnv, info: NapiCallbackI
     js_undefined(env)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamDmaAlloc(size: number) -> number` (offset in DMA area, or -1)
 unsafe extern "C" fn napi_gfxstream_dma_alloc(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 1usize;
@@ -687,21 +1104,26 @@ unsafe extern "C" fn napi_gfxstream_dma_alloc(env: NapiEnv, info: NapiCallbackIn
         return js_i32(env, -1);
     }
     a.blocks.insert(off, vec![0u8; size as usize]);
+    j_record_dma_alloc(off, size);
     js_i32(env, off as i32)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamDmaFree(offset: number)`
 unsafe extern "C" fn napi_gfxstream_dma_free(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 1usize;
     let mut argv = [NapiValue(std::ptr::null_mut()); 1];
     if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 1 {
         if let Some(off) = arg_u32(env, argv[0]) {
-            dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.remove(&(off as u64));
+            if dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.remove(&(off as u64)).is_some() {
+                j_record_dma_free(off as u64);
+            }
         }
     }
     js_undefined(env)
 }
 
+#[cfg(not(test))]
 /// `gfxstreamDmaRead(offset: number, out: Uint8Array) -> number` (1 if ok, 0 if unmapped)
 unsafe extern "C" fn napi_gfxstream_dma_read(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 2usize;
@@ -715,6 +1137,7 @@ unsafe extern "C" fn napi_gfxstream_dma_read(env: NapiEnv, info: NapiCallbackInf
     js_i32(env, if ok { 1 } else { 0 })
 }
 
+#[cfg(not(test))]
 /// `gfxstreamDmaWrite(offset: number, data: Uint8Array) -> number` (1 if ok, 0 if unmapped)
 unsafe extern "C" fn napi_gfxstream_dma_write(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let mut argc = 2usize;
@@ -725,9 +1148,13 @@ unsafe extern "C" fn napi_gfxstream_dma_write(env: NapiEnv, info: NapiCallbackIn
     let Some(off) = arg_u32(env, argv[0]) else { return js_i32(env, 0) };
     let Some(buf) = arg_bytes_mut(env, argv[1]) else { return js_i32(env, 0) };
     let ok = dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off as u64, buf);
+    if ok {
+        j_record_dma_write(off as u64, buf);
+    }
     js_i32(env, if ok { 1 } else { 0 })
 }
 
+#[cfg(not(test))]
 /// `gfxstreamDmaChanges() -> number`
 unsafe extern "C" fn napi_gfxstream_dma_changes(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     js_u32(env, DMA_CHANGES.load(Ordering::Relaxed) as u32)
@@ -750,6 +1177,7 @@ extern "C" {
     ) -> isize;
 }
 
+#[cfg(not(test))]
 /// `fsLgetxattr(path: string, name: string, out: Uint8Array) -> i32`
 /// Returns bytes read (>= 0) or negated Linux errno (-61 ENODATA, -2 ENOENT, -34 ERANGE).
 unsafe extern "C" fn napi_fs_lgetxattr(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
@@ -793,12 +1221,14 @@ unsafe extern "C" fn napi_fs_lgetxattr(env: NapiEnv, info: NapiCallbackInfo) -> 
     }
 }
 
+#[cfg(not(test))]
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)
 unsafe extern "C" fn napi_gfxstream_pipe_count(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     let n = gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.len() as i32;
     js_i32(env, n)
 }
 
+#[cfg(not(test))]
 unsafe fn export_fn(env: NapiEnv, exports: NapiValue, name: &std::ffi::CStr, cb: NapiCallback) {
     let mut f = NapiValue(std::ptr::null_mut());
     if napi_create_function(env, name.as_ptr(), usize::MAX, cb, std::ptr::null_mut(), &mut f) == NAPI_OK {
@@ -806,6 +1236,7 @@ unsafe fn export_fn(env: NapiEnv, exports: NapiValue, name: &std::ffi::CStr, cb:
     }
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValue) -> NapiValue {
     // Verify ABI int32 helper unused warning free
@@ -826,6 +1257,69 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"gfxstreamDmaWrite", napi_gfxstream_dma_write);
     export_fn(env, exports, c"gfxstreamDmaChanges", napi_gfxstream_dma_changes);
     export_fn(env, exports, c"gfxstreamPipeCount", napi_gfxstream_pipe_count);
+    export_fn(env, exports, c"gfxstreamRecordStart", napi_gfxstream_record_start);
+    export_fn(env, exports, c"gfxstreamSnapshot", napi_gfxstream_snapshot);
+    export_fn(env, exports, c"gfxstreamRestore", napi_gfxstream_restore);
     export_fn(env, exports, c"fsLgetxattr", napi_fs_lgetxattr);
     exports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dma_and_journal_snapshot_roundtrip() {
+        JOURNAL_ON.store(true, Ordering::SeqCst);
+        journal().lock().unwrap().clear();
+        {
+            let mut st = gfx_state().lock().unwrap();
+            st.pipes.clear();
+            st.renderer = None;
+            st.display = None;
+        }
+        {
+            let mut a = dma_area().lock().unwrap();
+            a.blocks.clear();
+            let off0 = a.place(4096).unwrap();
+            a.blocks.insert(off0, vec![0u8; 4096]);
+            j_record_dma_alloc(off0, 4096);
+            assert!(a.write_off(off0 + 16, b"hello-dma"));
+            j_record_dma_write(off0 + 16, b"hello-dma");
+            let off1 = a.place(8192).unwrap();
+            a.blocks.insert(off1, vec![0u8; 8192]);
+            j_record_dma_alloc(off1, 8192);
+            assert!(a.write_off(off1 + 100, &[0xde, 0xad, 0xbe, 0xef]));
+            j_record_dma_write(off1 + 100, &[0xde, 0xad, 0xbe, 0xef]);
+        }
+        PIPE_ID.store(7, Ordering::SeqCst);
+        PROC_ID.store(3, Ordering::SeqCst);
+        let changes_before = DMA_CHANGES.load(Ordering::Relaxed);
+
+        let snap = gfxstream_snapshot_bytes();
+        assert_eq!(&snap[..8], GFX_SNAP_MAGIC);
+
+        // Wipe and mutate state before restore.
+        dma_area().lock().unwrap().blocks.clear();
+        PIPE_ID.store(1, Ordering::SeqCst);
+        PROC_ID.store(0, Ordering::SeqCst);
+        DMA_CHANGES.store(999, Ordering::Relaxed);
+
+        gfxstream_restore_bytes(&snap).expect("restore dma snapshot");
+        assert_eq!(PIPE_ID.load(Ordering::SeqCst), 7);
+        assert_eq!(PROC_ID.load(Ordering::SeqCst), 3);
+        assert_eq!(DMA_CHANGES.load(Ordering::Relaxed), changes_before);
+        let mut buf = [0u8; 9];
+        assert!(dma_area().lock().unwrap().read_off(16, &mut buf));
+        assert_eq!(&buf, b"hello-dma");
+        let mut buf2 = [0u8; 4];
+        assert!(dma_area().lock().unwrap().read_off(4096 + 100, &mut buf2));
+        assert_eq!(&buf2, &[0xde, 0xad, 0xbe, 0xef]);
+        JOURNAL_ON.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn reject_bad_snapshot_magic() {
+        assert!(gfxstream_restore_bytes(b"NOTVALID").is_err());
+    }
 }

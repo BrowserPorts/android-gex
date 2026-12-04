@@ -1085,7 +1085,7 @@ export class ProcessHost {
    * stopMs, copyMs }` (a memory as its nonzero runs, `snapTake`), or
    * `{ refused, stopMs }`.
    */
-  async snapshot({ timeout = 10000, resume = true, sources = null } = {}) {
+  async snapshot({ timeout = 10000, resume = true, sources = null, onParked = null } = {}) {
     if (this.#restored) return { refused: SNAP_RESTORED, stopMs: 0 };
     const st = this.#stacks;
     if (!this.#kernel?.memory || !st?.snapWord) throw new Error('snapshot: no global kernel with a snapshot word');
@@ -1213,6 +1213,9 @@ export class ProcessHost {
       door: this.#door ? { ...this.#door, memory: undefined, module: undefined } : null,
     };
     const copyMs = performance.now() - t0 - stopMs;
+    // Capture host-side resources (gfxstream, DMA, PageFs handles, /gexdata)
+    // while every Worker is still parked so host and guest state stay atomic.
+    if (onParked) await onParked();
     if (resume) release();
     else this.stop();
     return { kernel, memories, stores, meta, stopMs, copyMs };

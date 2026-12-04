@@ -42,7 +42,7 @@
 // GEX_WEB_DIR: the directory holding the shim, kernel and seed (default
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
-import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -479,7 +479,41 @@ if (SNAP_OUT && !SNAP_AT && SNAP_AFTER_MS !== null && Number.isFinite(SNAP_AFTER
 }
 async function snapTake() {
   const resume = process.env.GEX_SNAP_RESUME === '1';
-  const r = await host.snapshot({ timeout: Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000), resume, sources: await snapSourcesMake() });
+  let gfxBytes = 0, pfHandles = 0, bindCount = 0;
+  const r = await host.snapshot({
+    timeout: Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000),
+    resume,
+    sources: await snapSourcesMake(),
+    onParked: () => {
+      mkdirSync(SNAP_OUT, { recursive: true });
+      if (glAddon?.gfxstreamSnapshot) {
+        gfxBytes = glAddon.gfxstreamSnapshot(join(SNAP_OUT, 'gfxstream.bin')) | 0;
+      }
+      if (pageFsHost) {
+        const snapHandles = pageFsHost.snapshotHandles();
+        pfHandles = snapHandles.handles.length;
+        const savedBinds = [];
+        if (process.env.GEX_SNAP_NO_BIND !== '1') {
+          for (let i = 0; i < bindDirs.length; i++) {
+            const [gpath, hdir] = bindDirs[i];
+            const dst = join(SNAP_OUT, 'bind', String(i));
+            rmSync(dst, { recursive: true, force: true });
+            mkdirSync(dst, { recursive: true });
+            if (existsSync(hdir)) {
+              cpSync(hdir, dst, { recursive: true, force: true, verbatimSymlinks: true });
+            }
+            savedBinds.push({ idx: i, gpath });
+            bindCount++;
+          }
+        }
+        writeFileSync(join(SNAP_OUT, 'pagefs.json'), JSON.stringify({
+          mounts: pageFsMounts,
+          bindDirs: savedBinds,
+          handles: snapHandles,
+        }));
+      }
+    },
+  });
   if (r.refused) {
     process.stderr.write(`[gex] snapshot refused after ${r.stopMs.toFixed(1)} ms: ${r.refused}\n`);
     process.exit(3);
@@ -492,9 +526,12 @@ async function snapTake() {
   for (const [pid, b] of r.memories) bytes += snapWrite(join(SNAP_OUT, `mem-${pid}`), b);
   for (const [pid, b] of r.stores) { writeFileSync(join(SNAP_OUT, `store-${pid}.bin`), b); bytes += b.length; }
   writeFileSync(join(SNAP_OUT, 'meta.json'), JSON.stringify(r.meta, (k, v) => (typeof v === 'bigint' ? `${v}n` : v)));
+  bytes += gfxBytes;
   process.stderr.write(`[gex] snapshot: ${r.meta.threads.length} threads of ${r.memories.size} processes, `
     + `stop ${r.stopMs.toFixed(1)} ms, copy ${r.copyMs.toFixed(1)} ms, write ${(performance.now() - t0).toFixed(1)} ms, ${(bytes / 1048576).toFixed(1)} MiB`
-    + ` (and ${(byRef / 1048576).toFixed(1)} MiB of the kernel's by reference)\n`);
+    + ` (and ${(byRef / 1048576).toFixed(1)} MiB of the kernel's by reference`
+    + `${gfxBytes ? `, gfxstream ${(gfxBytes / 1048576).toFixed(1)} MiB` : ''}`
+    + `${pfHandles || bindCount ? `, pagefs ${pfHandles} handles / ${bindCount} bind dirs` : ''})\n`);
   if (!resume) process.exit(0);
 }
 // A memory as the snapshot holds it (its nonzero runs): NAME.bin the runs'
@@ -610,6 +647,9 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   }, glChannel);
   gfxstreamChannel = makeGfxstreamChannel();
   gfxstreamServer = serveGfxstream(glAddon, gfxstreamChannel);
+  if (SNAP_OUT && glAddon.gfxstreamRecordStart) {
+    glAddon.gfxstreamRecordStart();
+  }
 } else if (process.env.GEX_GL_CHANNEL === '1') {
   glChannel = makeGlChannel();
 }
@@ -1472,6 +1512,35 @@ try {
   if (SNAP_IN) {
     const t0 = performance.now();
     const snap = snapRead(SNAP_IN);
+    // Restore host-side PageFs bind-dir contents, open file handles, and
+    // gfxstream/DMA renderer state before guest threads resume.
+    const pfPath = join(SNAP_IN, 'pagefs.json');
+    if (pageFsHost && existsSync(pfPath)) {
+      const pf = JSON.parse(readFileSync(pfPath, 'utf8'));
+      if (process.env.GEX_SNAP_KEEP_BIND !== '1') {
+        const byGuest = new Map(bindDirs);
+        for (const b of pf.bindDirs ?? []) {
+          const src = join(SNAP_IN, 'bind', String(b.idx));
+          const dst = byGuest.get(b.gpath);
+          if (!dst || !existsSync(src)) continue;
+          // Clear destination contents in place (keeping the directory itself)
+          // and copy snapshotted /gexdata tree back.
+          mkdirSync(dst, { recursive: true });
+          for (const entry of readdirSync(dst)) {
+            rmSync(join(dst, entry), { recursive: true, force: true });
+          }
+          cpSync(src, dst, { recursive: true, force: true, verbatimSymlinks: true });
+        }
+      }
+      const res = await pageFsHost.restoreHandles(pf.handles);
+      process.stderr.write(`[gex] restore: pagefs ${res.restored} open handles restored${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
+    }
+    const gfxPath = join(SNAP_IN, 'gfxstream.bin');
+    if (glAddon?.gfxstreamRestore && existsSync(gfxPath)) {
+      const g0 = performance.now();
+      glAddon.gfxstreamRestore(gfxPath);
+      process.stderr.write(`[gex] restore: gfxstream replayed in ${(performance.now() - g0).toFixed(1)} ms\n`);
+    }
     process.stderr.write(`[gex] restore: read in ${(performance.now() - t0).toFixed(1)} ms\n`);
     status = await host.restore(snap, {
       sources: snap.kernel.refs?.length ? await snapSourcesMake() : null,
