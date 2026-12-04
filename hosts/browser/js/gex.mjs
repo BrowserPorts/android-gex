@@ -7405,34 +7405,54 @@ export class Gex {
 
   /** Scan all dirty nonzero ranges of a `memory64` process using the shim's
    *  `gex_image_runs64` while all sibling Workers are parked, skipping clean
-   *  `PROT_NONE` high-arena reservations. Returns `[[at, len], ...]`. */
+   *  `PROT_NONE` high-arena reservations and (when `gex_arena_top` is
+   *  available) unallocated low address space below `DISPATCH_DIR64`.
+   *  Returns `[[at, len], ...]`. */
   #scanDirtyRuns64() {
     const e = this.#shim.exports;
     if (!this.#wide || !e.gex_image_runs64) return null;
     try { this.#memory.grow(0n); } catch {}
+    const out = [];
+    const regions = [];
+    if (e.gex_arena_top) {
+      const top = Number(e.gex_arena_top());
+      if (top > 0) regions.push([0, top]);
+      if (HIGH_TABLES_END > DISPATCH_DIR64) regions.push([DISPATCH_DIR64, HIGH_TABLES_END]);
+      const blob = this.#vmaBlob();
+      const vmas = blob ? vmaRegions(blob) : this.#vmaRegionsEach();
+      for (const { start, end } of vmas) {
+        if (end > start && end > top) regions.push([Math.max(start, top), end]);
+      }
+    } else {
+      regions.push([0, this.#memory.buffer.byteLength]);
+    }
     let runsCap = 1024;
     let runsAt = e.gex_alloc(runsCap * 16) >>> 0;
     const scratch = [[runsAt, runsCap * 16]];
     try {
-      for (;;) {
-        const live = this.#memory.buffer.byteLength;
-        const n = e.gex_image_runs64(0n, BigInt(live), runsAt, runsCap);
-        if (n >= 0) {
-          const dv = new DataView(this.#memory.buffer, runsAt, n * 16);
-          const out = new Array(n + scratch.length);
-          for (let j = 0; j < n; j++) {
-            out[j] = [Number(dv.getBigUint64(j * 16, true)), Number(dv.getBigUint64(j * 16 + 8, true))];
+      for (const [start, end] of regions) {
+        for (;;) {
+          const live = this.#memory.buffer.byteLength;
+          const hi = Math.min(end, live);
+          if (start >= hi) break;
+          const n = e.gex_image_runs64(BigInt(start), BigInt(hi), runsAt, runsCap);
+          if (n >= 0) {
+            const dv = new DataView(this.#memory.buffer, runsAt, n * 16);
+            for (let j = 0; j < n; j++) {
+              out.push([Number(dv.getBigUint64(j * 16, true)), Number(dv.getBigUint64(j * 16 + 8, true))]);
+            }
+            break;
           }
-          // Include every scratch allocation range so allocator metadata
-          // written by `gex_free` below is always captured by `snapTake`.
-          for (let j = 0; j < scratch.length; j++) out[n + j] = scratch[j];
-          return out;
+          e.gex_free?.(runsAt, runsCap * 16);
+          runsCap *= 4;
+          runsAt = e.gex_alloc(runsCap * 16) >>> 0;
+          scratch.push([runsAt, runsCap * 16]);
         }
-        e.gex_free?.(runsAt, runsCap * 16);
-        runsCap *= 4;
-        runsAt = e.gex_alloc(runsCap * 16) >>> 0;
-        scratch.push([runsAt, runsCap * 16]);
       }
+      // Include every scratch allocation range so allocator metadata
+      // written by `gex_free` below is always captured by `snapTake`.
+      for (const s of scratch) out.push(s);
+      return out;
     } finally {
       e.gex_free?.(runsAt, runsCap * 16);
     }

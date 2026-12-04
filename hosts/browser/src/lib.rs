@@ -7927,6 +7927,19 @@ pub extern "C" fn gex_image_runs64(start: u64, end: u64, out: u32, cap: u32) -> 
     n as i32
 }
 
+/// Upper bound of all non-VMA runtime allocations (low metadata, shim heap,
+/// Worker stacks, placement window) below `DISPATCH_DIR64`. Used by memory64
+/// snapshot scanning so unallocated low address space `[arena_top, IMAGE_ZONE64)`
+/// is never read or faulted.
+#[no_mangle]
+pub extern "C" fn gex_arena_top() -> u64 {
+    ARENA_NEXT
+        .load(std::sync::atomic::Ordering::Acquire)
+        .max(HEAP_REACH.load(std::sync::atomic::Ordering::Acquire))
+        .max(used_top())
+        .max(LOW_END)
+}
+
 /// Mark `[start, end)` clean in the process's [`MemoryMap`]. Used after fork
 /// adoption for inherited `PROT_NONE` reservations that had zero non-zero bytes
 /// in the parent and therefore remain untouched zeros in the fresh child memory.
@@ -14027,10 +14040,10 @@ pub extern "C" fn gex_snap_thread_ex(tid: i32, pc: i64, sp: i64, flags: u32) -> 
     {
         let mut r = table[i].run();
         if blocked {
-            // Preserve `waiting`, `blocked_on`, `owed`, and `pc` across restore.
-            if entry_pc == 0 {
-                entry_pc = r.pc;
-            }
+            // Preserve `waiting`, `blocked_on`, `owed`, and `pc` across restore;
+            // `r.pc` is the exact post-`svc` return address (whereas JS's loop
+            // `pc` may still hold the enclosing block's start address).
+            entry_pc = r.pc;
         } else {
             r.waiting = Waiting::Runnable;
             r.blocked_on = None;
