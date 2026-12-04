@@ -2776,6 +2776,10 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
         ctl_add: rbfs_ctl_add,
     });
     gex_kernel::share_monotonic_held(|add| unsafe { k_mono_held(add) });
+    // Sync the global kernel's accumulated monotonic hold immediately so
+    // processes spawned or exec'd after a snapshot restore start with the
+    // right clock offset before their first clock_gettime or now_ns().
+    gex_kernel::set_monotonic_held(unsafe { k_mono_held(0) });
     // And one table of DNS answers: a name one process resolved means the
     // same address in the process that connects to it.
     gex_kernel::net::share_names(gex_kernel::net::SharedNames { address_for: shared_dns_addr, name_for: shared_dns_name });
@@ -3359,6 +3363,18 @@ pub(crate) fn check_cgroup_freeze() -> bool {
     }
     unsafe { k_cgroup_set_quiescent(pid, 0) };
     true
+}
+
+/// Block while this process is cgroup-frozen or SIGSTOPped; returns 1 if the
+/// wait yielded for a pending session snapshot (the caller must park and call
+/// again before entering guest code), 0 once runnable.
+#[no_mangle]
+pub extern "C" fn gex_check_freeze() -> i32 {
+    if unsafe { k_present() } == 0 {
+        return 0;
+    }
+    check_cgroup_freeze();
+    (unsafe { k_snap_pending() } != 0) as i32
 }
 
 fn global_root() -> Option<Arc<gex_kernel::vfs::RemoteFs>> {
@@ -7928,16 +7944,23 @@ pub extern "C" fn gex_image_runs64(start: u64, end: u64, out: u32, cap: u32) -> 
 }
 
 /// Upper bound of all non-VMA runtime allocations (low metadata, shim heap,
-/// Worker stacks, placement window) below `DISPATCH_DIR64`. Used by memory64
-/// snapshot scanning so unallocated low address space `[arena_top, IMAGE_ZONE64)`
-/// is never read or faulted.
+/// Worker stacks, placement window, image island, inherited low image) below
+/// `DISPATCH_DIR64`. Used by memory64 snapshot scanning so unallocated low
+/// address space `[arena_top, IMAGE_ZONE64)` is never read or faulted.
 #[no_mangle]
 pub extern "C" fn gex_arena_top() -> u64 {
-    ARENA_NEXT
+    let base = ARENA_NEXT
         .load(std::sync::atomic::Ordering::Acquire)
         .max(HEAP_REACH.load(std::sync::atomic::Ordering::Acquire))
-        .max(used_top())
-        .max(LOW_END)
+        .max(IMAGE_ISLAND[1].load(std::sync::atomic::Ordering::Relaxed))
+        .max(ADOPTED_TOP.load(std::sync::atomic::Ordering::Acquire))
+        .max(gex_kernel::mem::arena_bottom())
+        .max(LOW_END);
+    if gex_abi::mem64() {
+        base.min(gex_abi::DISPATCH_DIR64)
+    } else {
+        base.max(used_top())
+    }
 }
 
 /// Mark `[start, end)` clean in the process's [`MemoryMap`]. Used after fork
@@ -10419,6 +10442,15 @@ pub extern "C" fn gex_syscall(ctx: i32, pc: i64) {
                     grow_settle();
                 }
                 enter_guest();
+                if !frames_stay() && unsafe { k_present() != 0 && k_snap_pending() != 0 } {
+                    leave_guest();
+                    let ctx_addr = my_ctx();
+                    let ret_pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
+                    let _ = guest().write_u64(ctx_addr + ctx::PC as u64, ret_pc);
+                    set_resume(ret_pc);
+                    set_resume_ctx(ctx_addr);
+                    trap();
+                }
                 return;
             }
         }
@@ -11443,6 +11475,39 @@ fn syscall_entry(ctx: i32, pc: i64) {
         stop
     };
     let stop = if stop == 0
+        && (gex_kernel::signal::stops_asked()
+            || cgroup_any_freezing()
+            || unsafe { k_present() != 0 && k_proc_any_stopped() != 0 })
+        && check_cgroup_freeze()
+    {
+        if !frames_stay() && unsafe { k_present() != 0 && k_snap_pending() != 0 } {
+            let ctx_addr = my_ctx();
+            let ret_pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
+            let _ = guest().write_u64(ctx_addr + ctx::PC as u64, ret_pc);
+            set_resume(ret_pc);
+            set_resume_ctx(ctx_addr);
+            1
+        } else {
+            let mut gm = guest();
+            let ctx_addr = my_ctx();
+            let ret_pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
+            let _ = gm.write_u64(ctx_addr + ctx::PC as u64, ret_pc);
+            match sigs::finish(&mut gm, ctx_addr, None, false) {
+                gex_kernel::signal::Delivery::None => 0,
+                gex_kernel::signal::Delivery::Resume(target) => {
+                    set_resume(target);
+                    set_resume_ctx(ctx_addr);
+                    1
+                }
+                gex_kernel::signal::Delivery::Terminate { signal, .. } => {
+                    exit_here(-(signal as i32), Some(ret_pc))
+                }
+            }
+        }
+    } else {
+        stop
+    };
+    let stop = if stop == 0
         && !frames_stay()
         && unsafe { k_present() != 0 && k_snap_pending() != 0 }
     {
@@ -11452,29 +11517,6 @@ fn syscall_entry(ctx: i32, pc: i64) {
         set_resume(ret_pc);
         set_resume_ctx(ctx_addr);
         1
-    } else {
-        stop
-    };
-    let stop = if stop == 0
-        && (gex_kernel::signal::stops_asked()
-            || unsafe { k_present() != 0 && k_proc_any_stopped() != 0 })
-        && check_cgroup_freeze()
-    {
-        let mut gm = guest();
-        let ctx_addr = my_ctx();
-        let ret_pc = pc as u64 + gex_abi::SYSCALL_INST_BYTES;
-        let _ = gm.write_u64(ctx_addr + ctx::PC as u64, ret_pc);
-        match sigs::finish(&mut gm, ctx_addr, None, false) {
-            gex_kernel::signal::Delivery::None => 0,
-            gex_kernel::signal::Delivery::Resume(target) => {
-                set_resume(target);
-                set_resume_ctx(ctx_addr);
-                1
-            }
-            gex_kernel::signal::Delivery::Terminate { signal, .. } => {
-                exit_here(-(signal as i32), Some(ret_pc))
-            }
-        }
     } else {
         stop
     };
@@ -19799,6 +19841,14 @@ pub extern "C" fn gex_safepoint(ctx: i32, pc: i64) {
     leave_guest();
     safepoint(ctx, pc);
     enter_guest();
+    if !frames_stay() && unsafe { k_present() != 0 && k_snap_pending() != 0 } {
+        leave_guest();
+        let ctx_addr = ctx as u32 as u64;
+        let _ = guest().write_u64(ctx_addr + ctx::PC as u64, pc as u64);
+        set_resume(pc as u64);
+        set_resume_ctx(ctx_addr);
+        trap();
+    }
 }
 
 fn safepoint(ctx: i32, pc: i64) {
@@ -20295,6 +20345,14 @@ pub extern "C" fn gex_dispatch_miss(ctx: i32, pc: i64) -> i32 {
     leave_guest();
     let r = dispatch_miss(ctx, pc);
     enter_guest();
+    if !frames_stay() && unsafe { k_present() != 0 && k_snap_pending() != 0 } {
+        leave_guest();
+        let ctx_addr = ctx as u32 as u64;
+        let _ = guest().write_u64(ctx_addr + ctx::PC as u64, pc as u64);
+        set_resume(pc as u64);
+        set_resume_ctx(ctx_addr);
+        trap();
+    }
     r
 }
 

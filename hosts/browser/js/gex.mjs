@@ -6555,7 +6555,8 @@ export class Gex {
       while (live()) {
         if (snapWords && Atomics.load(snapWords, snapAt) !== 0) {
           this.#env.snapParked?.({ pid: e.gex_my_pid?.() ?? 0, fjitHelper: true });
-          await this.#snapWaitWordAsync(false);
+          if (SP_CODE && single.on) await this.#snapWaitWordAsync(false);
+          else this.#snapWaitWordSync(false);
           continue;
         }
         const word = new Int32Array(this.#memory.buffer, at, 1);
@@ -6570,12 +6571,9 @@ export class Gex {
           // while to look at the process again).
           const w = Atomics.waitAsync ? Atomics.waitAsync(word, 0, seq, 500) : null;
           if (w?.async) {
-            if (snapWords) {
-              const sw = Atomics.waitAsync(snapWords, snapAt, 0, 500);
-              if (sw.async) await Promise.race([w.value, sw.value]);
-            } else {
-              await w.value;
-            }
+            const sw = snapWords ? this.#snapWakePromise(true) : null;
+            if (sw) await Promise.race([w.value, sw]);
+            else await w.value;
           } else if (!w) await new Promise((r) => setTimeout(r, 20));
           continue;
         }
@@ -7398,39 +7396,66 @@ export class Gex {
       snap_park: (rec) => this.#snapPark(rec),
     };
   }
-  /** Whether this Worker is its process's main Worker (owns Phase-2 dirty-run
-   *  scanning for `memory64` snapshots). */
+  /** Whether this Worker is its process's main Worker (fallback scanner
+   *  selection when `#snapScanTable` is absent). */
   #snapMainWorker = true;
   setSnapMain(on) { this.#snapMainWorker = !!on; }
+  /** Shared Phase-2 scanner election table from `ProcessHost` (`[count, pid, tid, ...]`). */
+  #snapScanTable = null;
+  setSnapScanTable(buf) { this.#snapScanTable = buf ? new Int32Array(buf) : null; }
+  /** Single cached `Atomics.waitAsync` promise on `k_snap_word` so live runs
+   *  never leak waiters into V8's `FutexEmulation` list. */
+  #snapWaiter = null;
+
+  /** Whether this Worker was elected by `ProcessHost` to run Phase-2
+   *  `#scanDirtyRuns64()` for its process. */
+  #isSelectedScanner(pid, tid) {
+    const t = this.#snapScanTable;
+    if (!t) return this.#snapMainWorker;
+    const n = Atomics.load(t, 0);
+    const maxPairs = (t.length - 1) >>> 1;
+    const lim = Math.min(n, maxPairs);
+    for (let i = 0; i < lim; i++) {
+      if (Atomics.load(t, 1 + i * 2) === (pid | 0) && Atomics.load(t, 2 + i * 2) === (tid | 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /** Scan all dirty nonzero ranges of a `memory64` process using the shim's
    *  `gex_image_runs64` while all sibling Workers are parked, skipping clean
    *  `PROT_NONE` high-arena reservations and (when `gex_arena_top` is
    *  available) unallocated low address space below `DISPATCH_DIR64`.
-   *  Returns `[[at, len], ...]`. */
+   *
+   *  High regions (`[DISPATCH_DIR64, HIGH_TABLES_END)` and VMAs above `top0`)
+   *  are scanned FIRST and all temporary shim allocations (`#vmaBlob`,
+   *  `runsAt`) are freed BEFORE reading `finalTop = gex_arena_top()` and
+   *  appending `[0, finalTop)` last, so `snapTake` always sees consistent
+   *  post-`gex_free` `talc` heap metadata. */
   #scanDirtyRuns64() {
     const e = this.#shim.exports;
     if (!this.#wide || !e.gex_image_runs64) return null;
     try { this.#memory.grow(0n); } catch {}
     const out = [];
-    const regions = [];
-    if (e.gex_arena_top) {
-      const top = Number(e.gex_arena_top());
-      if (top > 0) regions.push([0, top]);
-      if (HIGH_TABLES_END > DISPATCH_DIR64) regions.push([DISPATCH_DIR64, HIGH_TABLES_END]);
+    const hasArenaTop = !!e.gex_arena_top;
+    const hiRegions = [];
+    if (hasArenaTop) {
+      const top0 = Number(e.gex_arena_top());
+      if (HIGH_TABLES_END > DISPATCH_DIR64) hiRegions.push([DISPATCH_DIR64, HIGH_TABLES_END]);
       const blob = this.#vmaBlob();
       const vmas = blob ? vmaRegions(blob) : this.#vmaRegionsEach();
       for (const { start, end } of vmas) {
-        if (end > start && end > top) regions.push([Math.max(start, top), end]);
+        if (end > start && end > top0) hiRegions.push([Math.max(start, top0), end]);
       }
     } else {
-      regions.push([0, this.#memory.buffer.byteLength]);
+      hiRegions.push([0, this.#memory.buffer.byteLength]);
     }
     let runsCap = 1024;
     let runsAt = e.gex_alloc(runsCap * 16) >>> 0;
     const scratch = [[runsAt, runsCap * 16]];
     try {
-      for (const [start, end] of regions) {
+      for (const [start, end] of hiRegions) {
         for (;;) {
           const live = this.#memory.buffer.byteLength;
           const hi = Math.min(end, live);
@@ -7449,19 +7474,31 @@ export class Gex {
           scratch.push([runsAt, runsCap * 16]);
         }
       }
-      // Include every scratch allocation range so allocator metadata
-      // written by `gex_free` below is always captured by `snapTake`.
-      for (const s of scratch) out.push(s);
-      return out;
     } finally {
       e.gex_free?.(runsAt, runsCap * 16);
     }
+    // After every shim allocation and free has settled, capture the entire
+    // low runtime/heap/stack arena `[0, finalTop)` cleanly without doing any
+    // further shim allocations.
+    if (hasArenaTop) {
+      const finalTop = Math.min(Number(e.gex_arena_top()), this.#memory.buffer.byteLength);
+      if (finalTop > 0) out.push([0, finalTop]);
+    } else {
+      out.push([0, Math.min(LOW_END, this.#memory.buffer.byteLength)]);
+      for (const [at, len] of scratch) {
+        const lo = Math.max(0, at - 4096);
+        const hi = Math.min(this.#memory.buffer.byteLength, at + len + 4096);
+        if (hi > lo) out.push([lo, hi - lo]);
+      }
+    }
+    return out;
   }
 
   /** Wait on the kernel's snapshot word through Phase 1 (park = 1), Phase 2
-   *  (quiescent dirty-run scan = 2), and release (= 0). Synchronous variant
-   *  for wasm imports (`#snapPark`). */
-  #snapWaitWordSync(isScanner) {
+   *  (quiescent dirty-run scan = 2), and release (= 0). Blocking `Atomics.wait`
+   *  prevents Worker `onmessage` handlers (`stdin`, `sharedModule`, etc.) from
+   *  mutating guest memory while `ProcessHost.snapshot` runs `snapTake`. */
+  #snapWaitWordSync(canScan, pid = 0, tid = 0) {
     const kern = this.#kernelSpec?.memory, k = this.#kernel;
     const words = new Int32Array(kern.buffer);
     const at = (k.k_snap_word() >>> 0) >>> 2;
@@ -7469,7 +7506,7 @@ export class Gex {
     for (;;) {
       const v = Atomics.load(words, at);
       if (v === 0) break;
-      if (v === 2 && isScanner && !scanned) {
+      if (v === 2 && canScan && !scanned && this.#isSelectedScanner(pid, tid)) {
         scanned = true;
         this.#env.snapRuns?.(this.#scanDirtyRuns64());
       }
@@ -7477,8 +7514,9 @@ export class Gex {
     }
   }
 
-  /** Async counterpart of `#snapWaitWordSync` for `#runLoop` and `#fjitServe`. */
-  async #snapWaitWordAsync(isScanner) {
+  /** Async counterpart of `#snapWaitWordSync` (used only in single-thread fiber
+   *  mode where blocking `Atomics.wait` is illegal). */
+  async #snapWaitWordAsync(canScan, pid = 0, tid = 0) {
     const kern = this.#kernelSpec?.memory, k = this.#kernel;
     const words = new Int32Array(kern.buffer);
     const at = (k.k_snap_word() >>> 0) >>> 2;
@@ -7486,7 +7524,7 @@ export class Gex {
     for (;;) {
       const v = Atomics.load(words, at);
       if (v === 0) break;
-      if (v === 2 && isScanner && !scanned) {
+      if (v === 2 && canScan && !scanned && this.#isSelectedScanner(pid, tid)) {
         scanned = true;
         this.#env.snapRuns?.(this.#scanDirtyRuns64());
       }
@@ -7522,12 +7560,14 @@ export class Gex {
     if (!kern || !this.#kernel?.k_snap_word) return;
     if (mode === 'blocked') e.gex_snap_leave_wait?.();
     this.#snapNoteExtents();
-    const canScan64 = !!(this.#wide && this.#snapMainWorker && e.gex_image_runs64);
+    const canScan64 = !!(this.#wide && e.gex_image_runs64);
+    const pid = e.gex_my_pid?.() ?? 0;
+    const tid = e.gex_snap_tid?.() ?? this.#threadTid;
     let sp = 0n;
     try { sp = new DataView(this.#memory.buffer).getBigUint64(Number(ctx) + this.#ctxSp(), true); } catch {}
     this.#env.snapParked?.({
-      pid: e.gex_my_pid?.() ?? 0,
-      tid: e.gex_snap_tid?.() ?? this.#threadTid,
+      pid,
+      tid,
       entry: BigInt(pc ?? 0n),
       start: sp,
       ctx: BigInt(ctx ?? 0),
@@ -7537,20 +7577,26 @@ export class Gex {
       maxPages: this.#snapMaxPages(),
       moduleStore: this.#moduleStore ?? undefined,
     });
-    await this.#snapWaitWordAsync(canScan64);
+    if (SP_CODE && single.on) await this.#snapWaitWordAsync(canScan64, pid, tid);
+    else this.#snapWaitWordSync(canScan64, pid, tid);
   }
 
   /** A promise that resolves to `sentinel` once `k_snap_word` becomes nonzero
-   *  (or immediately if already nonzero), for racing blocking host waits such
-   *  as stdin reads. Returns null if no shared snapshot word is available. */
+   *  (or immediately if already nonzero), reusing a single cached
+   *  `Atomics.waitAsync` waiter per `Gex` instance so live runs never leak
+   *  waiters into V8's `FutexEmulation` list. */
   #snapWakePromise(sentinel) {
     const kern = this.#kernelSpec?.memory, k = this.#kernel;
     if (!kern || !k?.k_snap_word || typeof Atomics.waitAsync !== 'function') return null;
     const words = new Int32Array(kern.buffer);
     const at = (k.k_snap_word() >>> 0) >>> 2;
     if (Atomics.load(words, at) !== 0) return Promise.resolve(sentinel);
-    const w = Atomics.waitAsync(words, at, 0);
-    return w.async ? w.value.then(() => sentinel) : Promise.resolve(sentinel);
+    if (!this.#snapWaiter) {
+      const w = Atomics.waitAsync(words, at, 0);
+      if (!w.async) return Promise.resolve(sentinel);
+      this.#snapWaiter = w.value.finally(() => { this.#snapWaiter = null; });
+    }
+    return this.#snapWaiter.then(() => sentinel);
   }
 
   /** Park this Worker's thread for the session snapshot, its record `rec`
@@ -7563,10 +7609,12 @@ export class Gex {
     if (!kern || !k()) throw new Error('gex.snap_park: no global kernel');
     const r = Number(rec) >>> 0, d = dv();
     this.#snapNoteExtents();
-    const canScan64 = !!(this.#wide && this.#snapMainWorker && e.gex_image_runs64);
+    const canScan64 = !!(this.#wide && e.gex_image_runs64);
+    const pid = e.gex_my_pid?.() ?? 0;
+    const tid = e.gex_snap_tid?.() ?? this.#threadTid;
     this.#env.snapParked?.({
-      pid: e.gex_my_pid?.() ?? 0,
-      tid: e.gex_snap_tid?.() ?? this.#threadTid,
+      pid,
+      tid,
       rec: r,
       entry: d.getUint32(r + 8, true),
       start: d.getUint32(r + 12, true),
@@ -7577,7 +7625,7 @@ export class Gex {
       maxPages: this.#snapMaxPages(),
       moduleStore: this.#moduleStore ?? undefined,
     });
-    this.#snapWaitWordSync(canScan64);
+    this.#snapWaitWordSync(canScan64, pid, tid);
   }
   /** A snapshot's stop where the program's handler came back unwinding,
    *  called by the snapshot entry function (`entryFnSnapModule`, `route`
@@ -9250,10 +9298,20 @@ export class Gex {
         this.covFlush();
       }
       // Park runnable translated threads cleanly between blocks / after
-      // syscalls / at safepoints when a session snapshot is requested.
-      if (!this.#vfork.length && !this.#snapRec && !hook && this.#kernel?.k_snap_pending?.()) {
-        await this.#snapParkTranslated('runnable', ctx, pc);
-        if (this.#shim.exports.gex_exited?.()) return this.#shim.exports.gex_exit_code();
+      // syscalls / at safepoints when a session snapshot is requested, and
+      // re-enforce cgroup freeze / SIGSTOP before entering guest code so a
+      // frozen process never escapes freeze across a snapshot or restore.
+      if (!this.#vfork.length && !this.#snapRec && !hook) {
+        for (;;) {
+          if (this.#kernel?.k_snap_pending?.()) {
+            await this.#snapParkTranslated('runnable', ctx, pc);
+            if (this.#shim.exports.gex_exited?.()) return this.#shim.exports.gex_exit_code();
+            continue;
+          }
+          if (this.#shim.exports.gex_check_freeze?.() === 1) continue;
+          if (this.#shim.exports.gex_exited?.()) return this.#shim.exports.gex_exit_code();
+          break;
+        }
       }
       try {
         // Address zero is never a guest instruction: entering there is how a

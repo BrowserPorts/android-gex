@@ -1062,6 +1062,7 @@ async function handle(msg) {
   // handler's run/adopt/thread path) can reach this Worker's runtime.
   workerGex = gex;
   gex.setSnapMain(msg.kind !== 'thread' || !!msg.snapMain);
+  if (msg.snapScanTable) gex.setSnapScanTable(msg.snapScanTable);
   gex.setDoorWord(msg.doorWord);
   if (msg.door) gex.setDoor(msg.door);
   if (msg.cgen?.mode) gex.useCgen(msg.cgen.mode);

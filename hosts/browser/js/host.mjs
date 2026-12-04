@@ -286,6 +286,7 @@ const SNAP_RESTORED = 'a restored session takes no snapshot: a new one comes fro
  *  from `gex_image_runs64`) is given, only those ranges are scanned (in 4 KiB
  *  pages) so untouched `PROT_NONE` high-arena reservations in a 64 GiB
  *  memory64 are never read or faulted. */
+const SNAP_MAX_RUN = 256 << 20;
 export function snapTake(buffer, skip = null, dirtyRuns = null) {
   const length = buffer.byteLength;
   const spans = [];
@@ -313,7 +314,7 @@ export function snapTake(buffer, skip = null, dirtyRuns = null) {
         for (let i = 0; i < words.length; i++) if (words[i] !== 0) { z = false; break; }
         if (z) continue;
         const last = spans.at(-1);
-        if (last && last[0] + last[1] === p) last[1] += n;
+        if (last && last[0] + last[1] === p && last[1] + n <= SNAP_MAX_RUN) last[1] += n;
         else spans.push([p, n]);
       }
     }
@@ -328,7 +329,7 @@ export function snapTake(buffer, skip = null, dirtyRuns = null) {
     for (let i = 0; i < words.length; i++) if (words[i] !== 0) { z = false; break; }
     if (z) continue;
     const last = spans.at(-1);
-    if (last && last[0] + last[1] === p) last[1] += n;
+    if (last && last[0] + last[1] === p && last[1] + n <= SNAP_MAX_RUN) last[1] += n;
     else spans.push([p, n]);
   }
   return { length, runs: spans.map(([at, len]) => [at, new Uint8Array(buffer, at, len).slice()]) };
@@ -512,6 +513,10 @@ export class ProcessHost {
    *  says it is ready; cleared here when it ends. Without shared memory
    *  (the single-thread build) there are no doors. */
   #doorWord = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  /** Phase-2 mem64 dirty-run scanner election table shared with Workers:
+   *  `[count, pid0, tid0, pid1, tid1, ...]` so any surviving thread of a
+   *  process can scan even if its original main thread exited. */
+  #snapScanTable = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4096)) : null;
   #pending = new Map();
   #first = null;
   #forked = 0;
@@ -1133,92 +1138,128 @@ export class ProcessHost {
       release();
       return { refused: `not stopped: ${want.filter((k) => !parked.has(k)).join(' ')}`, stopMs };
     }
-    // Phase 2: while every thread of every process is parked and quiescent,
-    // ask each mem64 process's main Worker to report its dirty ranges via
-    // `gex_image_runs64` so `snapTake` never touches clean high-arena pages.
-    const scanners = want.filter((k) => {
-      const m = parked.get(k);
-      return m && !m.fjitHelper && !k.includes(':') && m.canScan64;
-    });
-    const scanRuns = new Map();
-    if (scanners.length) {
-      let scanTimer;
-      const scanOk = await new Promise((res) => {
-        this.#snapRunsWait = {
-          runs: scanRuns,
-          check: () => { if (scanners.every((k) => scanRuns.has(k))) res(true); },
-        };
-        scanTimer = setTimeout(() => res(false), timeout);
-        Atomics.store(words, st.snapWord >>> 2, 2);
-        Atomics.notify(words, st.snapWord >>> 2);
-        this.#snapRunsWait.check();
-      });
-      clearTimeout(scanTimer);
-      this.#snapRunsWait = null;
-      if (!scanOk) {
-        release();
-        return { refused: `dirty-run scan timed out: ${scanners.filter((k) => !scanRuns.has(k)).join(' ')}`, stopMs };
-      }
-    }
-    // The kernel's pages that still hold a source's bytes (the page's
-    // bundle, its lazy files' chunks), by reference; the rest copied.
-    const kb = this.#kernel.memory.buffer;
-    const byRef = snapRefs(kb, snapExtents(kb, st.extents), sources);
-    const kernel = snapTake(kb, byRef.skip);
-    kernel.refs = byRef.refs;
-    kernel.sources = byRef.sources;
-    for (const [at, bytes] of kernel.runs) {
-      const dv = new DataView(bytes.buffer);
-      if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
-      if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
-    }
-    const memories = new Map(), stores = new Map(), maxPages = {}, procMem64 = {};
-    const threads = [];
-    for (const key of want) {
-      const m = parked.get(key);
-      if (m.fjitHelper) continue;
-      const pid = Number(key.split(':')[0]);
-      if (!memories.has(pid)) {
-        const dirty = scanRuns.get(String(pid)) ?? null;
-        memories.set(pid, snapTake(m.memory.buffer, null, dirty));
-        maxPages[pid] = m.maxPages;
-        procMem64[pid] = m.mem64 ?? this.#mem64(pid);
-        if (m.moduleStore) {
-          const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
-          stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
+    let settled = false;
+    try {
+      // Elect one primary thread per live pid (preferring the main Worker
+      // `!k.includes(':')`, falling back to any surviving thread if the main
+      // thread exited) and one Phase-2 mem64 dirty-run scanner per mem64 pid.
+      const electedMain = new Map();
+      const scannerKeyOfPid = new Map();
+      for (const key of want) {
+        const m = parked.get(key);
+        if (!m || m.fjitHelper) continue;
+        const pid = Number(key.split(':')[0]);
+        const isMain = !key.includes(':');
+        if (!electedMain.has(pid) || isMain) electedMain.set(pid, key);
+        if (m.canScan64 && (!scannerKeyOfPid.has(pid) || isMain)) {
+          scannerKeyOfPid.set(pid, key);
         }
       }
-      threads.push({
-        key,
-        pid,
-        tid: m.tid,
-        pc: m.entry,
-        sp: m.start,
-        ctx: m.ctx ?? 0n,
-        mode: m.mode ?? 'wasmprog',
-        main: !key.includes(':'),
-      });
+      // Phase 2: while every thread of every process is parked and quiescent,
+      // ask each mem64 process's elected Worker to report its dirty ranges via
+      // `gex_image_runs64` so `snapTake` never touches clean high-arena pages.
+      const scanners = [...scannerKeyOfPid.values()];
+      const scanRuns = new Map();
+      if (scanners.length) {
+        if (this.#snapScanTable) {
+          const maxPairs = (this.#snapScanTable.length - 1) >>> 1;
+          const n = Math.min(scanners.length, maxPairs);
+          for (let i = 0; i < n; i++) {
+            const k = scanners[i], m = parked.get(k);
+            const pid = Number(k.split(':')[0]);
+            Atomics.store(this.#snapScanTable, 1 + i * 2, (m.pid || pid) | 0);
+            Atomics.store(this.#snapScanTable, 2 + i * 2, (m.tid ?? 0) | 0);
+          }
+          Atomics.store(this.#snapScanTable, 0, n);
+        }
+        let scanTimer;
+        const scanOk = await new Promise((res) => {
+          this.#snapRunsWait = {
+            runs: scanRuns,
+            check: () => { if (scanners.every((k) => scanRuns.has(k))) res(true); },
+          };
+          scanTimer = setTimeout(() => res(false), timeout);
+          Atomics.store(words, st.snapWord >>> 2, 2);
+          Atomics.notify(words, st.snapWord >>> 2);
+          this.#snapRunsWait.check();
+        });
+        clearTimeout(scanTimer);
+        this.#snapRunsWait = null;
+        if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
+        if (!scanOk) {
+          settled = true;
+          release();
+          return { refused: `dirty-run scan timed out: ${scanners.filter((k) => !scanRuns.has(k)).join(' ')}`, stopMs };
+        }
+      }
+      // The kernel's pages that still hold a source's bytes (the page's
+      // bundle, its lazy files' chunks), by reference; the rest copied.
+      const kb = this.#kernel.memory.buffer;
+      const byRef = snapRefs(kb, snapExtents(kb, st.extents), sources);
+      const kernel = snapTake(kb, byRef.skip);
+      kernel.refs = byRef.refs;
+      kernel.sources = byRef.sources;
+      for (const [at, bytes] of kernel.runs) {
+        const dv = new DataView(bytes.buffer);
+        if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
+        if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
+      }
+      const memories = new Map(), stores = new Map(), maxPages = {}, procMem64 = {};
+      const threads = [];
+      for (const key of want) {
+        const m = parked.get(key);
+        if (m.fjitHelper) continue;
+        const pid = Number(key.split(':')[0]);
+        if (!memories.has(pid)) {
+          const sk = scannerKeyOfPid.get(pid);
+          const dirty = sk ? (scanRuns.get(sk) ?? null) : null;
+          memories.set(pid, snapTake(m.memory.buffer, null, dirty));
+          maxPages[pid] = m.maxPages;
+          procMem64[pid] = m.mem64 ?? this.#mem64(pid);
+          if (m.moduleStore) {
+            const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
+            stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
+          }
+        }
+        threads.push({
+          key,
+          pid,
+          tid: m.tid,
+          pc: m.entry,
+          sp: m.start,
+          ctx: m.ctx ?? 0n,
+          mode: m.mode ?? 'wasmprog',
+          main: key === electedMain.get(pid),
+        });
+      }
+      const meta = {
+        version: 2,
+        mem64: !!this.#extra?.mem64,
+        procMem64,
+        stacks: { ...st },
+        threads,
+        maxPages,
+        flavourOf: [...this.#flavourOf],
+        at,
+        // what the references are to (`restore` takes only the same)
+        bundle: kernel.refs.length ? sources.id ?? null : null,
+        door: this.#door ? { ...this.#door, memory: undefined, module: undefined } : null,
+      };
+      const copyMs = performance.now() - t0 - stopMs;
+      // Capture host-side resources (gfxstream, DMA, PageFs handles, /gexdata)
+      // while every Worker is still parked so host and guest state stay atomic.
+      if (onParked) await onParked();
+      settled = true;
+      if (resume) release();
+      else this.stop();
+      return { kernel, memories, stores, meta, stopMs, copyMs };
+    } finally {
+      if (!settled) {
+        if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
+        if (resume) release();
+        else this.stop();
+      }
     }
-    const meta = {
-      version: 2,
-      mem64: !!this.#extra?.mem64,
-      procMem64,
-      stacks: { ...st },
-      threads,
-      maxPages,
-      flavourOf: [...this.#flavourOf],
-      at,
-      // what the references are to (`restore` takes only the same)
-      bundle: kernel.refs.length ? sources.id ?? null : null,
-      door: this.#door ? { ...this.#door, memory: undefined, module: undefined } : null,
-    };
-    const copyMs = performance.now() - t0 - stopMs;
-    // Capture host-side resources (gfxstream, DMA, PageFs handles, /gexdata)
-    // while every Worker is still parked so host and guest state stay atomic.
-    if (onParked) await onParked();
-    if (resume) release();
-    else this.stop();
-    return { kernel, memories, stores, meta, stopMs, copyMs };
   }
   #snapWait = null;
   #snapRunsWait = null;
@@ -2041,6 +2082,7 @@ export class ProcessHost {
             // the wineserver's door, if one is up (`doorPublish`)
             door: this.#door ?? undefined,
             doorWord: this.#doorWord ?? undefined,
+            snapScanTable: this.#snapScanTable?.buffer,
             memories: MEMORIES || undefined,
             // A fork child's memory: an exited process's, zeroed, if one fits.
             recycledMemory: msg.kind === 'adopt' && msg.child && !msg.child.exec && !this.#foreign(pid)
