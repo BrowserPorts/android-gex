@@ -6572,8 +6572,15 @@ export class Gex {
           const w = Atomics.waitAsync ? Atomics.waitAsync(word, 0, seq, 500) : null;
           if (w?.async) {
             const sw = snapWords ? this.#snapWakePromise(true) : null;
-            if (sw) await Promise.race([w.value, sw]);
-            else await w.value;
+            if (sw) {
+              try {
+                await Promise.race([w.value, sw.promise]);
+              } finally {
+                sw.cancel();
+              }
+            } else {
+              await w.value;
+            }
           } else if (!w) await new Promise((r) => setTimeout(r, 20));
           continue;
         }
@@ -7406,6 +7413,7 @@ export class Gex {
   /** Single cached `Atomics.waitAsync` promise on `k_snap_word` so live runs
    *  never leak waiters into V8's `FutexEmulation` list. */
   #snapWaiter = null;
+  #snapListeners = new Set();
 
   /** Whether this Worker was elected by `ProcessHost` to run Phase-2
    *  `#scanDirtyRuns64()` for its process. */
@@ -7581,22 +7589,33 @@ export class Gex {
     else this.#snapWaitWordSync(canScan64, pid, tid);
   }
 
-  /** A promise that resolves to `sentinel` once `k_snap_word` becomes nonzero
-   *  (or immediately if already nonzero), reusing a single cached
-   *  `Atomics.waitAsync` waiter per `Gex` instance so live runs never leak
-   *  waiters into V8's `FutexEmulation` list. */
+  /** A `{ promise, cancel }` handle whose promise resolves to `sentinel` once
+   *  `k_snap_word` becomes nonzero (or immediately if already nonzero). Reuses
+   *  one `Atomics.waitAsync` waiter per `Gex` instance and detaches per-call
+   *  listeners on `cancel()` so live runs accumulate neither V8 futex waiters
+   *  nor `PromiseReaction` closures. */
   #snapWakePromise(sentinel) {
     const kern = this.#kernelSpec?.memory, k = this.#kernel;
     if (!kern || !k?.k_snap_word || typeof Atomics.waitAsync !== 'function') return null;
     const words = new Int32Array(kern.buffer);
     const at = (k.k_snap_word() >>> 0) >>> 2;
-    if (Atomics.load(words, at) !== 0) return Promise.resolve(sentinel);
+    if (Atomics.load(words, at) !== 0) return { promise: Promise.resolve(sentinel), cancel: () => {} };
     if (!this.#snapWaiter) {
       const w = Atomics.waitAsync(words, at, 0);
-      if (!w.async) return Promise.resolve(sentinel);
-      this.#snapWaiter = w.value.finally(() => { this.#snapWaiter = null; });
+      if (!w.async) return { promise: Promise.resolve(sentinel), cancel: () => {} };
+      this.#snapWaiter = w.value.finally(() => {
+        this.#snapWaiter = null;
+        const listeners = [...this.#snapListeners];
+        this.#snapListeners.clear();
+        for (const fn of listeners) fn();
+      });
     }
-    return this.#snapWaiter.then(() => sentinel);
+    let wake = null;
+    const promise = new Promise((resolve) => {
+      wake = () => resolve(sentinel);
+      this.#snapListeners.add(wake);
+    });
+    return { promise, cancel: () => { if (wake) this.#snapListeners.delete(wake); } };
   }
 
   /** Park this Worker's thread for the session snapshot, its record `rec`
@@ -9213,11 +9232,17 @@ export class Gex {
         }
         if (e.gex_paused_for_input()) {
           const key = this.#env.readStdin();
+          const hasNet = !!e.gex_paused_for_net();
           const racers = [key];
-          if (e.gex_paused_for_net()) racers.push(new Promise((r) => setTimeout(() => r(true), 5)));
-          const sw = !this.#vfork.length && !this.#snapRec ? this.#snapWakePromise(SNAP_WAKE) : null;
-          if (sw) racers.push(sw);
-          const more = racers.length > 1 ? await Promise.race(racers) : await key;
+          if (hasNet) racers.push(new Promise((r) => setTimeout(() => r(true), 5)));
+          const sw = !hasNet && !this.#vfork.length && !this.#snapRec ? this.#snapWakePromise(SNAP_WAKE) : null;
+          if (sw) racers.push(sw.promise);
+          let more;
+          try {
+            more = racers.length > 1 ? await Promise.race(racers) : await key;
+          } finally {
+            sw?.cancel();
+          }
           if (more === SNAP_WAKE) continue;
           if (more === false) {
             this.endStdin();
