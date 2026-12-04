@@ -1172,15 +1172,15 @@ static IDENT_SNAPSHOT: SingleThreaded<Vec<(u64, u64, std::collections::hash_map:
 static IDENT_SNAPSHOT_OF: SingleThreaded<Option<(std::sync::Arc<gex_kernel::mem::MapView>, u64)>> =
     SingleThreaded(RefCell::new(None));
 
-fn refresh_ident_snapshot(p: &Px<'_>) {
+fn refresh_ident_snapshot_mm(mm: &gex_kernel::mem::MemoryMap) {
     use std::hash::Hash;
-    let mm = p.mm.lock();
     let at = (mm.view(), mm.generation());
     if let Some((view, generation)) = IDENT_SNAPSHOT_OF.0.borrow().as_ref() {
         if std::sync::Arc::ptr_eq(view, at.0) && *generation == at.1 {
             return;
         }
     }
+    let trace = tracing();
     let mut snap = Vec::new();
     for v in mm.vmas().iter() {
         if v.prot & gex_kernel::mem::prot::WRITE != 0 {
@@ -1189,10 +1189,20 @@ fn refresh_ident_snapshot(p: &Px<'_>) {
         let Some((id, off)) = v.code.as_ref() else { continue };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut hasher);
-        snap.push((v.start, v.end, hasher, *off, id.clone()));
+        snap.push((v.start, v.end, hasher, *off, if trace { id.clone() } else { String::new() }));
     }
     *IDENT_SNAPSHOT.0.borrow_mut() = snap;
     *IDENT_SNAPSHOT_OF.0.borrow_mut() = Some((std::sync::Arc::clone(at.0), at.1));
+}
+
+fn refresh_ident_snapshot(p: &Px<'_>) {
+    let mm = p.mm.lock();
+    refresh_ident_snapshot_mm(&mm);
+}
+
+pub(crate) fn refresh_ident_snapshot_home() {
+    let mm = sigs::proc_home().mm().lock();
+    refresh_ident_snapshot_mm(&mm);
 }
 
 /// `page_identity` for a page number, from the snapshot, with the object id
@@ -1207,11 +1217,10 @@ fn snapshot_page_key(page: u64) -> Option<(u64, String)> {
     let (start, _, hasher, off, id) = snap[..i].last().filter(|(_, e, _, _, _)| addr < *e)?;
     let mut hs = hasher.clone();
     (off + (addr - start)).hash(&mut hs);
-    // A page key of the other mode is `key_identity`'s, whole.
-    if alt {
-        flavour_salt(&mut hs);
-        mode_salt(&mut hs, true);
-    }
+    // Match `page_identity_mode` bit-for-bit: always apply flavour_salt (e.g.
+    // mem64) and mode_salt, not only when `alt` is set.
+    flavour_salt(&mut hs);
+    mode_salt(&mut hs, alt);
     Some((hs.finish(), id.clone()))
 }
 
@@ -1228,10 +1237,9 @@ fn shared_page_table(
         return table;
     }
     // Pages numbered by identity, so every process gives a library page the
-    // same base and the units they store are interchangeable. See `Identity`.
-    // x86-64 only: its byte-granular code makes two processes' numberings
-    // diverge within a few misses; AArch64 keeps its established numbering.
-    if gex_abi::X86 {
+    // same base and the units they store are interchangeable (and dispatch
+    // tables stay compact instead of growing across every table per Worker).
+    // See `Identity`.
     table.set_identity(std::sync::Arc::new(gex_xlate::Identity {
         adopt: Box::new(|page| {
             let (key, id) = snapshot_page_key(page)?;
@@ -1262,7 +1270,6 @@ fn shared_page_table(
             }
         }),
     }));
-    }
     unsafe { k_slot_floor(next_slot) };
     slot_space_switch();
     table.set_refill(std::sync::Arc::new(gex_xlate::Refill(Box::new(|n| {
@@ -9364,6 +9371,8 @@ pub extern "C" fn gex_add_lazy_module(ptr: u32, len: u32) -> u32 {
         // moved them after translating them leaves them: each at a new base,
         // nothing in its slots yet.
         if TEST_FORK_REBASE.load(std::sync::atomic::Ordering::Relaxed) {
+            IDENT_SNAPSHOT.0.borrow_mut().clear();
+            *IDENT_SNAPSHOT_OF.0.borrow_mut() = None;
             for (page, base) in &meta.dir_entries {
                 if gm.read_u32(gex_abi::dispatch_dir() + page * 4).unwrap_or(0) == *base {
                     j.page_table.forget(*page);
@@ -14713,6 +14722,8 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // exec'd from dash ran dash's `_init` in qt6ct's address space).
     LAZY_OWNER.0.borrow_mut().clear();
     LAZY_N.store(0, std::sync::atomic::Ordering::Relaxed);
+    IDENT_SNAPSHOT.0.borrow_mut().clear();
+    *IDENT_SNAPSHOT_OF.0.borrow_mut() = None;
     COMMITTED_EXEC_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     // Slots already handed out are never reused, so allocation carries on from
     // the high-water mark. No entries, so `usize::MAX` ("nothing with active
@@ -14953,13 +14964,18 @@ fn shared_slot(j: &Jit, page: u64, key: u64) -> Option<u32> {
 /// A unit's bridges number every page its entries are on, and a library's
 /// unit is the same code at the same base in every process that maps it.
 /// Numbered afresh in each, a session of a few hundred libraries and a
-/// dozen processes spent the page's whole slot space in minutes. (x86-64's
-/// table numbers every page by identity itself.)
+/// dozen processes spent the page's whole slot space in minutes.
 pub(crate) fn number_by_identity(j: &mut Jit, page: u64) -> u32 {
-    if gex_abi::X86 || unsafe { k_present() } == 0 {
+    if unsafe { k_present() } == 0 {
         return j.page_table.base(page);
     }
-    let Some((pid, key)) = with_px(|px| page_identity(px, page * gex_abi::DISPATCH_PAGE).map(|k| (px.pid, k))) else {
+    with_px(|px| refresh_ident_snapshot(px));
+    if gex_abi::X86 {
+        return j.page_table.base(page);
+    }
+    let Some((pid, key)) = with_px(|px| {
+        page_identity(px, page * gex_abi::DISPATCH_PAGE).map(|k| (px.pid, k))
+    }) else {
         return j.page_table.base(page);
     };
     if let Some(base) = shared_slot(j, page, key) {
@@ -20877,9 +20893,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                 // dpkg-deb/xz half of the debian-deb/lzma crash). The serve path
                 // above is what installs a shared module; until it has, leave
                 // the page at the miss stub so it translates locally instead.
-                if !j.installed_mods.is_empty()
-                    && (!gex_abi::X86 || j.page_table.lookup(page).is_none())
-                {
+                if !j.installed_mods.is_empty() && j.page_table.lookup(page).is_none() {
                     if let Some(base) = shared_slot(j, page, key) {
                         j.page_table.assign(page, base);
                         // And the guest's directory, which `execve` cleared: only
@@ -20899,12 +20913,11 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
         let started = now_ns();
         // The writable and executable ranges this translation guards.
         let mut volatile: Vec<(u64, u64)> = Vec::new();
-        // x86-64: what the page table's identity hooks answer from, as of now,
-        // and which pages are a JIT's (writable and executable, or written
-        // through another view), so their blocks carry a self-modifying-code
-        // guard. See `Block::guard`, `MemoryMap::volatile_code`.
-        if gex_abi::X86 {
+        // Refresh what the page table's identity hooks answer from, as of now
+        // (O(1) when mm.generation() is unchanged). On x86-64 also collect
+        // volatile ranges for self-modifying-code guards.
         refresh_ident_snapshot(px);
+        if gex_abi::X86 {
         volatile = px.mm.lock().volatile_code();
         gex_xlate::set_volatile_ranges(volatile.clone());
         }
@@ -21980,6 +21993,7 @@ fn retire_ranges(j: &mut Jit, ranges: &[(u64, u64)]) {
                 // old base back. The snapshot is taken again before the next
                 // translation.
                 IDENT_SNAPSHOT.0.borrow_mut().clear();
+                *IDENT_SNAPSHOT_OF.0.borrow_mut() = None;
                 let _ = j.page_table.base(page);
             }
             // The same page's code in the other mode (a WoW64 process's
@@ -22314,6 +22328,7 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
     // copy taken under the lock and written back over whatever a sibling's
     // miss had installed meanwhile.)
     let (exec, page_table, known, intrinsics, epoch) = with_px(|px| with_jit_only(|j| {
+        refresh_ident_snapshot(px);
         let exec: Vec<(u64, u64)> = px
             .mm
             .lock()

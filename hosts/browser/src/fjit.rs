@@ -292,6 +292,7 @@ fn page_gen(key: u64, fresh: &mut Vec<(u64, u32)>) -> (u64, u32) {
     crate::with_jit_only(|j| match j.page_table.lookup(key) {
         Some(b) => (at, b),
         None => {
+            crate::refresh_ident_snapshot_home();
             let b = j.page_table.base(key);
             fresh.push((key, b));
             (at, b)
