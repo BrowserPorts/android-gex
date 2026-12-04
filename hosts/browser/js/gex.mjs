@@ -4269,6 +4269,7 @@ export class Gex {
     );
     if (child.compat) e.gex_set_compat?.(1);
     // Its program is its parent's, served again here: no spare for that one.
+    this.#execGen = this.#committedExecGen();
     this.#spareGen = e.gex_exec_gen?.() ?? 0;
     if (child.wasm32) {
       if (child.wasm32Link && e.gex_wasmprog_adopt_link) {
@@ -4880,6 +4881,10 @@ export class Gex {
   async #startFork(pid) {
     const e = this.#shim.exports;
     let wasm32Link = null;
+    let forkSlots = 0;
+    let forkPages = null;
+    let forkShared = null;
+    let forkModules = null;
     const child = {
       pid,
       pc: e.gex_fork_pc(),
@@ -4920,8 +4925,18 @@ export class Gex {
         if (!(SP_CODE && single.on)) e.gex_fork_hold?.();
         let img;
         try {
+          this.#dropPreExecModules();
+          e.gex_fork_copy_holds?.(pid);
           wasm32Link = this.#wasmprogLink();
           img = this.#processImage();
+          forkSlots = e.gex_jit_slots_total?.() ?? 0;
+          forkPages = this.#pageMap();
+          forkShared = this.#sharedMap();
+          forkModules = [
+            ...this.#inherited,
+            ...this.#lazyInherited.filter((l) => !l.inst),
+            ...this.#compiled,
+          ];
         } finally {
           e.gex_fork_release?.();
         }
@@ -4940,21 +4955,17 @@ export class Gex {
       // The directory is written when a page is *claimed*, not when its module
       // installs, so the max over inherited modules misses a page claimed after
       // the last install, and a branch there traps rather than misses.
-      slots: e.gex_jit_slots_total?.() ?? 0,
-      pages: this.#pageMap(),
+      slots: forkSlots,
+      pages: forkPages,
       // Which object each page belongs to -- the only part that outlives the
       // child's first `execve`. See `gex_shared_dump`.
-      shared: this.#sharedMap(),
+      shared: forkShared,
       // What this process *holds*, not just what it has instantiated. Three
       // places a module can be: `#inherited`, `#lazyInherited` (not yet
       // instantiated -- an instantiated one is already in `#compiled`), and
       // `#compiled`. Carrying all of them keeps a grandchild from inheriting a
       // directory whose modules it lacks. `WebAssembly.Module` clones for free.
-      modules: [
-        ...this.#inherited,
-        ...this.#lazyInherited.filter((l) => !l.inst),
-        ...this.#compiled,
-      ],
+      modules: forkModules,
       opts: this.#opts,
       // The descriptors the child inherits, described rather than cloned: an
       // open file is an `Arc` in the parent's heap the child never sees.
@@ -9633,17 +9644,26 @@ export class Gex {
    * meets it a miss at a time; past a few dozen misses it is plainly not about
    * to exec, and adopting the modules in one go is cheaper than faulting on.
    */
+  /** Drop pre-exec modules once `gex_committed_exec_gen` advances (past the
+   *  point of no return of `execve`, never on a failed exec) so an `execve`'d
+   *  process never carries its old image's modules into a future fork child. */
+  #committedExecGen() {
+    const e = this.#shim?.exports;
+    return e?.gex_committed_exec_gen ? (e.gex_committed_exec_gen() >>> 0) : (e?.gex_exec_gen?.() ?? 0);
+  }
+
+  #dropPreExecModules() {
+    const gen = this.#committedExecGen();
+    if (gen === this.#execGen) return;
+    this.#execGen = gen;
+    this.#inherited = [];
+    this.#lazyInherited = [];
+    this.#compiled = [];
+  }
+
   async #maybeAdopt() {
+    this.#dropPreExecModules();
     if (!this.#inherited.length) return;
-    // An exec makes the parent's modules worthless -- their directory would
-    // point at code belonging to a program that is gone -- so let go of them.
-    // A generation, compared: two execs between checks still differ.
-    const gen = this.#shim.exports.gex_exec_gen?.() ?? 0;
-    if (gen !== this.#execGen) {
-      this.#execGen = gen;
-      this.#inherited = [];
-      return;
-    }
     if (++this.#traps < adoptAfterTraps()) return;
     const mine = this.#inherited;
     this.#inherited = [];
@@ -10948,6 +10968,7 @@ export class Gex {
     const P = [performance.now()];
     this.#reapDead();
     P.push(performance.now());
+    const preExecGen = this.#committedExecGen();
     const tg = performance.now();
     const tables = this.#growTables(need, 'install');
     this.#growMs += performance.now() - tg;
@@ -11012,6 +11033,8 @@ export class Gex {
     // another process's compile, whose own section names that process's base,
     // and a fork child instantiating from `mod` would put the blocks there.
     const ds = dense ?? denseSection(bytes instanceof Uint8Array ? bytes : mod);
+    this.#dropPreExecModules();
+    if (this.#committedExecGen() !== preExecGen) return null;
     this.#compiled.push({
       mod,
       need,

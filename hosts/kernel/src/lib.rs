@@ -337,6 +337,33 @@ pub extern "C" fn k_slot_put(page: u64, key: u64, base: u32) {
         .or_insert(base);
 }
 
+/// [`k_slot_put`] validated against `pid`'s live slot holds: refuses to
+/// publish a runtime base (`>= slot_floor`) whose range is no longer held by
+/// `pid` (e.g. reclaimed and reassigned after another process exited). Returns
+/// 1 if accepted (or already present), 0 if refused.
+#[no_mangle]
+pub extern "C" fn k_slot_put_held(page: u64, key: u64, base: u32, pid: i32) -> i32 {
+    if base == 0 {
+        return 0;
+    }
+    let mut sl = slots().lock().unwrap_or_else(|e| e.into_inner());
+    let slot = entry_to_flat_slot(base);
+    let floor = slot_floor().load(core::sync::atomic::Ordering::SeqCst);
+    if slot >= floor {
+        let r = slot_ranges().lock().unwrap_or_else(|e| e.into_inner());
+        let held = r
+            .live
+            .range(..=slot)
+            .next_back()
+            .is_some_and(|(&b, x)| slot < b + x.count && x.holders.contains(&pid));
+        if !held {
+            return 0;
+        }
+    }
+    sl.entry((page, key)).or_insert(base);
+    1
+}
+
 /// How many pages the slot map holds. A diagnostic to confirm the map is shared:
 /// two processes each storing eight pages should both then see sixteen.
 #[no_mangle]
@@ -1953,6 +1980,26 @@ pub unsafe extern "C" fn k_snap_get(key: u64, at: gex_kmem::PAddr, cap: u32) -> 
 /// Somewhere to stage a guest buffer copied out of a process's memory.
 static mut SCRATCH: [u8; 4096] = [0; 4096];
 
+fn slot_copy_holds(ppid: i32, pid: i32) {
+    if ppid <= 0 || pid <= 0 {
+        return;
+    }
+    let mut r = slot_ranges().lock().unwrap_or_else(|e| e.into_inner());
+    for x in r.live.values_mut() {
+        if x.holders.contains(&ppid) && !x.holders.contains(&pid) {
+            x.holders.push(pid);
+        }
+    }
+}
+
+/// Copy every live dispatch-slot hold from `ppid` to `pid`. Called inside
+/// `gex_fork_hold` so ranges acquired by sibling threads between `k_spawn` and
+/// the fork snapshot are also held by the child.
+#[no_mangle]
+pub extern "C" fn k_slot_copy_holds(ppid: i32, pid: i32) {
+    slot_copy_holds(ppid, pid);
+}
+
 /// Create a process with `ppid` as its parent. Returns the new pid.
 #[no_mangle]
 pub extern "C" fn k_spawn(ppid: i32) -> i32 {
@@ -1963,12 +2010,7 @@ pub extern "C" fn k_spawn(ppid: i32) -> i32 {
     // A forked child starts with its parent's translations: it holds what
     // the parent holds.
     if pid > 0 {
-        let mut r = slot_ranges().lock().unwrap_or_else(|e| e.into_inner());
-        for x in r.live.values_mut() {
-            if x.holders.contains(&ppid) && !x.holders.contains(&pid) {
-                x.holders.push(pid);
-            }
-        }
+        slot_copy_holds(ppid, pid);
     }
     pid
 }

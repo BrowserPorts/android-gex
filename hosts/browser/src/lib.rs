@@ -620,7 +620,8 @@ extern "C" {
     /// its code was translated into; zero means nobody has. In the kernel so
     /// the second process to run `ls` finds what the first one translated.
     fn k_slot_get(page: u64, key: u64) -> u32;
-    fn k_slot_put(page: u64, key: u64, base: u32);
+    fn k_slot_put_held(page: u64, key: u64, base: u32, pid: i32) -> i32;
+    fn k_slot_copy_holds(ppid: i32, pid: i32);
     fn k_slot_len() -> u32;
     /// Standard input, shared. Whoever has a keystroke writes it here and
     /// wakes a parked reader, rather than posting a message to a Worker that
@@ -1236,7 +1237,7 @@ fn shared_page_table(
             let (key, id) = snapshot_page_key(page)?;
             // SAFETY: a lookup in the kernel's own memory, borrowing nothing
             // here. Held: this process will use the base.
-            let base = unsafe { k_slot_get_held(page, key, crate::my_pid()) };
+            let base = unsafe { k_slot_get_held(page, key, crate::proc_pid()) };
             if tracing() && base != 0 {
                 trace_line(&format!(
                     "[gex] page {page:#x} adopts base {base:#x} by identity {id:?} key {key:#x}\n"
@@ -1252,7 +1253,12 @@ fn shared_page_table(
                     ));
                 }
                 // SAFETY: as above.
-                unsafe { k_slot_put(page, key, entry) };
+                if unsafe { k_slot_put_held(page, key, entry, crate::proc_pid()) } == 0 {
+                    warn_line(&format!(
+                        "[gex] pid {}: refused unheld slot publish page {page:#x} base {entry:#x}\n",
+                        crate::proc_pid()
+                    ));
+                }
             }
         }),
     }));
@@ -1262,7 +1268,7 @@ fn shared_page_table(
     table.set_refill(std::sync::Arc::new(gex_xlate::Refill(Box::new(|n| {
         // SAFETY: as above.
         slot_space_switch();
-        let base = unsafe { k_slot_alloc_for(n, crate::my_pid()) };
+        let base = unsafe { k_slot_alloc_for(n, crate::proc_pid()) };
         // Ranges of ended programs taken back to make room (the kernel's
         // `reclaim`), said once each time.
         {
@@ -1965,6 +1971,15 @@ static MY_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(
 
 pub(crate) fn my_pid() -> i32 {
     vfork::pid_here().unwrap_or_else(|| MY_PID.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The Worker's owning process pid, ignoring any transient `vfork` child
+/// running in its address space. Dispatch-slot and shared-module holds belong
+/// to this pid because the `vfork` child shares the parent's `PageTable` and
+/// dispatch tables; holding on the child pid would release ranges when the
+/// child exits while the parent still uses them.
+pub(crate) fn proc_pid() -> i32 {
+    MY_PID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Say which process this memory is ([`my_pid`]); a vfork child's pid is
@@ -9378,7 +9393,15 @@ pub extern "C" fn gex_add_lazy_module(ptr: u32, len: u32) -> u32 {
                 }
                 continue;
             }
-            j.page_table.assign(*page, *base);
+            // Only register pages the parent actually mapped at this exact base
+            // (restored by `gex_adopt_page`) and that have not been retired or
+            // rebased since. Raw `gex.meta` on a served module still lists
+            // foreign pages dropped by `shared_modules_of_object`, and retired
+            // or pre-exec pages must never be written back into an empty
+            // directory slot.
+            if j.page_table.lookup(*page) != Some(*base) {
+                continue;
+            }
             dir_note(*page, *base, "register-module");
             let _ = gm.write_u32(gex_abi::dispatch_dir() + page * 4, *base);
             owner.insert(*page, idx);
@@ -13430,6 +13453,16 @@ pub extern "C" fn gex_fork_hold() {
     crate::cgen::fork_link_hold();
 }
 
+/// Copy every live dispatch-slot hold of this process to `child_pid` while
+/// sibling threads are paused by [`gex_fork_hold`].
+#[no_mangle]
+pub extern "C" fn gex_fork_copy_holds(child_pid: i32) {
+    // SAFETY: scalar kernel call borrowing nothing from this module.
+    if unsafe { k_present() } != 0 {
+        unsafe { k_slot_copy_holds(proc_pid(), child_pid) };
+    }
+}
+
 /// The memory for the fork is copied: the threads [`gex_fork_hold`] held go
 /// on. Again at [`gex_fork_taken`], for a host that copied without saying.
 #[no_mangle]
@@ -14679,6 +14712,8 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // the inherited module would run the old program's block there (x86 qt6ct
     // exec'd from dash ran dash's `_init` in qt6ct's address space).
     LAZY_OWNER.0.borrow_mut().clear();
+    LAZY_N.store(0, std::sync::atomic::Ordering::Relaxed);
+    COMMITTED_EXEC_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     // Slots already handed out are never reused, so allocation carries on from
     // the high-water mark. No entries, so `usize::MAX` ("nothing with active
     // segments to place") is true whatever the new program turns out to be.
@@ -14906,7 +14941,7 @@ fn shared_slot(j: &Jit, page: u64, key: u64) -> Option<u32> {
         // kernel's slot map and reassigns those slots to other code, while a
         // process's local `j.shared` (or a fork's `gex_shared_seed`) still
         // holds the stale pre-reclaim base.
-        let base = unsafe { k_slot_get_held(page, key, crate::my_pid()) };
+        let base = unsafe { k_slot_get_held(page, key, crate::proc_pid()) };
         return (base != 0).then_some(base);
     }
     j.shared.get(&(page, key)).copied()
@@ -14948,7 +14983,12 @@ fn record_shared_slot(j: &mut Jit, pid: i32, page: u64, key: u64, base: u32) {
     j.shared.insert((page, key), base);
     // SAFETY: as above.
     if unsafe { k_present() } != 0 {
-        unsafe { k_slot_put(page, key, base) };
+        if unsafe { k_slot_put_held(page, key, base, crate::proc_pid()) } == 0 {
+            warn_line(&format!(
+                "[gex] pid {}: refused unheld slot publish page {page:#x} base {base:#x}\n",
+                crate::proc_pid()
+            ));
+        }
         // Every store, with what was stored and how big the map became.
         //
         // One-shot was not enough: it printed once in a three-process run and
@@ -15035,6 +15075,16 @@ static EXEC_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 #[no_mangle]
 pub extern "C" fn gex_exec_gen() -> u32 {
     EXEC_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many `execve`s in this process have passed the point of no return
+/// (old address space and page table replaced). Unlike [`EXEC_GEN`], a failed
+/// `execve` does not advance this counter, so JS module lists stay intact.
+static COMMITTED_EXEC_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[no_mangle]
+pub extern "C" fn gex_committed_exec_gen() -> u32 {
+    COMMITTED_EXEC_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The program being linked in this process, as `(key, real entry)`.
@@ -15646,7 +15696,7 @@ fn shared_modules_of_object(
             took += len as u64;
             // Held before it is read: its slots cannot be taken back while
             // this process may run it. Gone from the store: not installed.
-            if k_mod_hold(id, crate::my_pid()) == 0 {
+            if k_mod_hold(id, crate::proc_pid()) == 0 {
                 continue;
             }
             let mut wasm = vec![0u8; len];
@@ -15832,7 +15882,7 @@ fn shared_module_at(
             return None;
         }
         // Held before it is read, as above.
-        if k_mod_hold(id, crate::my_pid()) == 0 {
+        if k_mod_hold(id, crate::proc_pid()) == 0 {
             return None;
         }
         let mut wasm = vec![0u8; len];
@@ -20672,15 +20722,9 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                     // byte-identical. See `gex_emit::merge`.
                     let mut slots = 0u64;
                     let mut dirs: Vec<(u64, u32)> = Vec::new();
+                    let mut kept_ready: Vec<(u32, u64, Vec<(u64, u32)>, Vec<u8>)> = Vec::with_capacity(ready.len());
                     let mut kept: Vec<Vec<(u64, u32)>> = Vec::with_capacity(ready.len());
-                    for (id, s, d, _) in &ready {
-                        note_installed(j, *id, d.iter().map(|(p, _)| *p));
-                        // (built elsewhere: whether its blocks check their
-                        // bytes is not known here)
-                        for (p, _) in d.iter() {
-                            j.guarded_pages.remove(p);
-                        }
-                        slots = slots.max(*s);
+                    for (id, s, d, w) in ready {
                         // Every page they cover, before the install: install
                         // asks the shim which slot each block belongs in, and
                         // the answer comes from here.
@@ -20696,7 +20740,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                         // entry is dropped (its blocks land in slots nothing
                         // dispatches to).
                         let mut keep: Vec<(u64, u32)> = Vec::new();
-                        for (p, b) in d {
+                        for (p, b) in &d {
                             if !gex_abi::X86 {
                                 // A page not mapped executable here holds no
                                 // code of this process: its blocks would stay
@@ -20757,50 +20801,66 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                             }
                             keep.push((*p, *b));
                         }
+                        if keep.is_empty() {
+                            // Mark seen so future misses advance past it, without
+                            // touching `mods_on_page` or SMC guards.
+                            j.installed_mods.insert(id);
+                            continue;
+                        }
+                        note_installed(j, id, keep.iter().map(|(p, _)| *p));
+                        // (built elsewhere: whether its blocks check their
+                        // bytes is not known here)
+                        for (p, _) in &keep {
+                            j.guarded_pages.remove(p);
+                        }
+                        slots = slots.max(s);
                         note_live(&keep);
                         dirs.extend_from_slice(&keep);
+                        kept_ready.push((id, s, d, w));
                         kept.push(keep);
                         j.reuse_served += 1;
                         j.reuse_served_alt += alt as u64;
                     }
-                    // Does any of this answer the block that faulted? A unit
-                    // holds only what was reachable in the process that built
-                    // it, so serving a batch that does not cover this address is
-                    // not progress -- the branch misses again and the next miss
-                    // takes the next batch, spinning without producing the block.
-                    // Only if this is the FIRST serve of the page for a fault.
-                    // `dirs` naming the page means a served unit has *a* block
-                    // on it, not the one at `pc`; a child's post-fork block is
-                    // on a page its parent translated yet is in no unit, so
-                    // serving covers=true, resumes, and faults on the same empty
-                    // slot forever. Serving once then falling through to
-                    // translate produces the missing block.
-                    let covers = dirs.iter().any(|(p, _)| *p == page)
-                        && SERVED_PAGE.0.borrow_mut().insert(page);
-                    let bytes: Vec<&[u8]> = ready.iter().map(|(_, _, _, w)| w.as_slice()).collect();
-                    let merged = if TEST_SERVE_UNMERGED.load(std::sync::atomic::Ordering::Relaxed) { None } else { gex_xlate::merge::merge(&bytes) };
-                    match merged {
-                        Some(wasm) => push_pending(j, dirs, slots, wasm, 0),
-                        None => {
-                            // Not the shape the merger expects. One at a time
-                            // rather than lose the code, each with the entries
-                            // kept above, never its own whole list: those name
-                            // the pages of the program that built it, and
-                            // installing them pointed this process's page at
-                            // that program's blocks (32-bit Wine: winlogon.exe, at
-                            // 0x400000 like the i386 winedevice.exe whose
-                            // sechost unit it was served, ran winedevice's
-                            // code and faulted at 0x90900040).
-                            for ((id, s, _, w), keep) in ready.into_iter().zip(kept) {
-                                push_pending(j, keep, s, w, id);
+                    if !kept_ready.is_empty() {
+                        // Does any of this answer the block that faulted? A unit
+                        // holds only what was reachable in the process that built
+                        // it, so serving a batch that does not cover this address is
+                        // not progress -- the branch misses again and the next miss
+                        // takes the next batch, spinning without producing the block.
+                        // Only if this is the FIRST serve of the page for a fault.
+                        // `dirs` naming the page means a served unit has *a* block
+                        // on it, not the one at `pc`; a child's post-fork block is
+                        // on a page its parent translated yet is in no unit, so
+                        // serving covers=true, resumes, and faults on the same empty
+                        // slot forever. Serving once then falling through to
+                        // translate produces the missing block.
+                        let covers = dirs.iter().any(|(p, _)| *p == page)
+                            && SERVED_PAGE.0.borrow_mut().insert(page);
+                        let bytes: Vec<&[u8]> = kept_ready.iter().map(|(_, _, _, w)| w.as_slice()).collect();
+                        let merged = if TEST_SERVE_UNMERGED.load(std::sync::atomic::Ordering::Relaxed) { None } else { gex_xlate::merge::merge(&bytes) };
+                        match merged {
+                            Some(wasm) => push_pending(j, dirs, slots, wasm, 0),
+                            None => {
+                                // Not the shape the merger expects. One at a time
+                                // rather than lose the code, each with the entries
+                                // kept above, never its own whole list: those name
+                                // the pages of the program that built it, and
+                                // installing them pointed this process's page at
+                                // that program's blocks (32-bit Wine: winlogon.exe, at
+                                // 0x400000 like the i386 winedevice.exe whose
+                                // sechost unit it was served, ran winedevice's
+                                // code and faulted at 0x90900040).
+                                for ((id, s, _, w), keep) in kept_ready.into_iter().zip(kept) {
+                                    push_pending(j, keep, s, w, id);
+                                }
                             }
                         }
-                    }
-                    publish_pending(j);
-                    if covers {
-                        set_resume(pc);
-                        set_resume_ctx(my_ctx());
-                        return MissPre::Done(true);
+                        publish_pending(j);
+                        if covers {
+                            set_resume(pc);
+                            set_resume_ctx(my_ctx());
+                            return MissPre::Done(true);
+                        }
                     }
                     // Otherwise fall through and lift the block in this same
                     // turn. What was served is queued either way, and the
