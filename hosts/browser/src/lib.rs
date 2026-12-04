@@ -14678,9 +14678,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // parent's image had is now another program's code; a fill answered from
     // the inherited module would run the old program's block there (x86 qt6ct
     // exec'd from dash ran dash's `_init` in qt6ct's address space).
-    if gex_abi::X86 {
-        LAZY_OWNER.0.borrow_mut().clear();
-    }
+    LAZY_OWNER.0.borrow_mut().clear();
     // Slots already handed out are never reused, so allocation carries on from
     // the high-water mark. No entries, so `usize::MAX` ("nothing with active
     // segments to place") is true whatever the new program turns out to be.
@@ -14692,10 +14690,8 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // point publishes its pages -- the old program's bases for the new
     // program's addresses (`install-done` wrote dash's base for qt6ct's
     // `_init` page; the block there was dash's).
-    if gex_abi::X86 {
-        h.jit.pending.clear();
-        publish_pending(&h.jit);
-    }
+    h.jit.pending.clear();
+    publish_pending(&h.jit);
     // Except the closure's: those modules are still in the dispatch tables
     // (`execve` rebuilds the image, not the wasm instance), so the new program
     // gets every library the build covered for nothing. See `CLOSURE_DIRS`.
@@ -14905,11 +14901,13 @@ fn shared_slot(j: &Jit, page: u64, key: u64) -> Option<u32> {
     // SAFETY: a plain lookup in the kernel's own memory, taking no borrow of
     // anything this module owns.
     if unsafe { k_present() } != 0 {
-        // Held: the caller uses the base.
+        // Held: the caller uses the base. Never fall back to `j.shared` when
+        // the kernel is present: `reclaim` removes dead ranges from the
+        // kernel's slot map and reassigns those slots to other code, while a
+        // process's local `j.shared` (or a fork's `gex_shared_seed`) still
+        // holds the stale pre-reclaim base.
         let base = unsafe { k_slot_get_held(page, key, crate::my_pid()) };
-        if base != 0 {
-            return Some(base);
-        }
+        return (base != 0).then_some(base);
     }
     j.shared.get(&(page, key)).copied()
 }
@@ -14944,9 +14942,10 @@ pub(crate) fn number_by_identity(j: &mut Jit, page: u64) -> u32 {
     base
 }
 
-/// Record it in both, first writer winning in each.
+/// Record it in both, overwriting any stale local entry and letting the
+/// kernel's first writer win.
 fn record_shared_slot(j: &mut Jit, pid: i32, page: u64, key: u64, base: u32) {
-    j.shared.entry((page, key)).or_insert(base);
+    j.shared.insert((page, key), base);
     // SAFETY: as above.
     if unsafe { k_present() } != 0 {
         unsafe { k_slot_put(page, key, base) };
@@ -20528,7 +20527,15 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                 j.reuse_noident += 1;
             }
             if let Some(key) = ident {
-                if shared_slot(j, page, key).is_some() {
+                // Read-only probe for counters: do not take a slot hold here,
+                // or a page this process never uses stays pinned against reclaim.
+                // SAFETY: plain lookup in the kernel's memory, borrowing nothing here.
+                let has_shared = if unsafe { k_present() } != 0 {
+                    unsafe { k_slot_get(page, key) != 0 }
+                } else {
+                    j.shared.contains_key(&(page, key))
+                };
+                if has_shared {
                     j.reuse_hit += 1;
                 } else {
                     j.reuse_miss += 1;
@@ -20707,17 +20714,20 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                                     }
                                     continue;
                                 }
-                                // The same check for a page this process can
-                                // name: an object another process had at the
-                                // same address (libXfixes where this process
-                                // has libvorbisfile) has its own base in the
-                                // identity map, and its blocks are not this
-                                // page's code. Unnamed pages are taken as before.
+                                // Require a positive identity match when the
+                                // kernel is present: an unnamed page
+                                // (`key_identity == None`) or one whose kernel
+                                // slot differs (reclaimed or belonging to
+                                // another object at the same VA) must not take
+                                // another process's base.
                                 // SAFETY: lookups in the kernel's memory, borrowing nothing here.
-                                let other = unsafe { k_present() } != 0
-                                    && key_identity(px, *p)
-                                        .is_some_and(|k| unsafe { k_slot_get(*p, k) } != *b);
-                                if other {
+                                let same = if unsafe { k_present() } != 0 {
+                                    key_identity(px, *p)
+                                        .is_some_and(|k| unsafe { k_slot_get(*p, k) } == *b)
+                                } else {
+                                    true
+                                };
+                                if !same {
                                     if tracing() {
                                         trace_line(&format!(
                                             "[gex] serve: page {p:#x} base {b:#x} is another object's here, entry dropped\n"
@@ -23278,24 +23288,22 @@ pub extern "C" fn gex_jit_installed() {
             // x86 pipeline runs hit (`ls | cat`: 4096 slots a page made it
             // common). The served blocks on such a page are simply unreachable;
             // a miss there lifts locally, at the base the process has.
-            if gex_abi::X86 {
-                match j.page_table.lookup(page) {
-                    Some(have) if have != base => {
-                        dir_note(page, have, "install-done-kept-local");
-                        continue;
-                    }
-                    // Retired while this module waited to be installed (its
-                    // page table had the page when it was queued): its blocks
-                    // are of the code before the change, so the page stays
-                    // retired and the next branch there lifts what is there
-                    // now. Assigning the old base back is what ran stale code.
-                    None if j.retired_pages.contains(&page) => {
-                        dir_note(page, base, "install-done-retired");
-                        continue;
-                    }
-                    None => j.page_table.assign(page, base),
-                    _ => {}
+            match j.page_table.lookup(page) {
+                Some(have) if have != base => {
+                    dir_note(page, have, "install-done-kept-local");
+                    continue;
                 }
+                // Retired while this module waited to be installed (its
+                // page table had the page when it was queued): its blocks
+                // are of the code before the change, so the page stays
+                // retired and the next branch there lifts what is there
+                // now. Assigning the old base back is what ran stale code.
+                None if j.retired_pages.contains(&page) => {
+                    dir_note(page, base, "install-done-retired");
+                    continue;
+                }
+                None => j.page_table.assign(page, base),
+                _ => {}
             }
             dir_note(page, base, "install-done");
             let _ = gm.write_u32(dir_word(page), base);
