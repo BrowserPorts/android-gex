@@ -6293,24 +6293,30 @@ impl MapIo<'_> {
         }
         if advice == MADV_DONTNEED {
             let end = addr.saturating_add(len);
-            let anon: Vec<(u64, u64)> = self
-                .mem
-                .lock()
-                .vmas()
-                .iter()
-                .filter(|v| v.origin.is_none() && !v.shared_anon && v.start < end && addr < v.end)
-                .map(|v| (v.start.max(addr), v.end.min(end)))
-                .collect();
+            let (anon, clean_before): (Vec<(u64, u64)>, Vec<(u64, u64)>) = {
+                let mm = self.mem.lock();
+                let a = mm
+                    .vmas()
+                    .iter()
+                    .filter(|v| v.origin.is_none() && !v.shared_anon && v.start < end && addr < v.end)
+                    .map(|v| (v.start.max(addr), v.end.min(end)))
+                    .collect();
+                (a, mm.clean_ranges().to_vec())
+            };
             for (lo, hi) in anon {
                 if hi > lo {
-                    // The host pages inside it given back as fresh zeros
-                    // (`MemoryMap::discard_pages`), the edges zeroed here.
-                    let (a, b) = self.mem.lock().discard_pages(lo, hi);
-                    if a < b {
-                        m.zero_dirty(lo, (a - lo) as usize)?;
-                        m.zero_dirty(b, (hi - b) as usize)?;
-                    } else {
-                        m.zero_dirty(lo, (hi - lo) as usize)?;
+                    // Already-clean ranges hold zeros already: skip them so
+                    // `zero_dirty` does not touch untouched PROT_NONE pages.
+                    for (dlo, dhi) in crate::mem::dirty_parts(&clean_before, lo, hi) {
+                        // The host pages inside it given back as fresh zeros
+                        // (`MemoryMap::discard_pages`), the edges zeroed here.
+                        let (a, b) = self.mem.lock().discard_pages(dlo, dhi);
+                        if a < b {
+                            m.zero_dirty(dlo, (a - dlo) as usize)?;
+                            m.zero_dirty(b, (dhi - b) as usize)?;
+                        } else {
+                            m.zero_dirty(dlo, (dhi - dlo) as usize)?;
+                        }
                     }
                     // Emptied: a page a `userfaultfd` registered is missing.
                     self.mem.lock().uffd_emptied(lo, hi);
@@ -6652,29 +6658,33 @@ impl MapIo<'_> {
         // over-aligned library into anonymous PROT_NONE memory) will hold
         // code, so in a 64-bit memory it stays below 4 GiB with the code; the
         // loader runs at INTERP_BASE.
-        // What was known to be zero before the mapping (which forgets it).
-        let clean_before = self.mem.lock().clean_ranges().to_vec();
-        // Only what this mapping claims (another caller's claim may since
-        // have been written).
-        let _ = self.mem.lock().take_fresh();
         // (An AArch64 process in a 64-bit memory places its code high, as
         // Linux does (`MemoryMap::mmap`), so its loader's reservations go
         // where everything else does.)
         let from_loader = (gex_abi::INTERP_BASE..gex_abi::STACK_TOP - gex_abi::STACK_SIZE).contains(&self.pc)
             && !(!gex_abi::X86 && gex_abi::mem64());
         let low32 = cfg!(feature = "x86") && flags & mflags::MAP_32BIT != 0;
-        let start = if from_loader || low32 {
+        // Snapshot `clean_before`, place the mapping, and absorb `fresh` under
+        // one lock acquisition so a concurrent thread cannot dirty and unmap
+        // the chosen address (or race into the fresh tail) in between.
+        let (start, clean_before) = {
             let mut mm = self.mem.lock();
-            match mm.mmap_low(addr, len, prot_bits, flags & !mflags::MAP_32BIT, "") {
-                // Not everything a loader reserves is for an object: bionic's
-                // maps a 2 GiB shadow for its control-flow checks, which no
-                // low arena has room for and which holds no code. What does
-                // not fit below goes where data goes.
-                Err(Errno::ENOMEM) if from_loader && !low32 && gex_abi::mem64() => mm.mmap(addr, len, prot_bits, flags, "")?,
-                r => r?,
-            }
-        } else {
-            self.mem.lock().mmap(addr, len, prot_bits, flags, "")?
+            let mut clean_before = mm.clean_ranges().to_vec();
+            let _ = mm.take_fresh();
+            let start = if from_loader || low32 {
+                match mm.mmap_low(addr, len, prot_bits, flags & !mflags::MAP_32BIT, "") {
+                    // Not everything a loader reserves is for an object: bionic's
+                    // maps a 2 GiB shadow for its control-flow checks, which no
+                    // low arena has room for and which holds no code. What does
+                    // not fit below goes where data goes.
+                    Err(Errno::ENOMEM) if from_loader && !low32 && gex_abi::mem64() => mm.mmap(addr, len, prot_bits, flags, "")?,
+                    r => r?,
+                }
+            } else {
+                mm.mmap(addr, len, prot_bits, flags, "")?
+            };
+            mm.absorb_fresh(start, len, &mut clean_before);
+            (start, clean_before)
         };
         if let Some((path, base)) = pinned {
             // Said as it happens: the end-of-run report is lost when the

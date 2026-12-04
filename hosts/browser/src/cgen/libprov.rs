@@ -399,6 +399,7 @@ pub extern "C" fn gex_libprov_publish(u: u32, i: u32) -> i32 {
         let mut gm = crate::guest();
         let _ = gm.write_u32(l.code + BASE_AT, BASE_MAGIC);
         let _ = gm.write_u32(l.code + BASE_AT + 4, base);
+        crate::sigs::proc_home().mm().lock().mark_dirty(l.code, l.code + CODE_PAGE);
     }
     let addrs: Vec<u64> = l.pairs.iter().map(|&(a, _)| a).collect();
     let mut mem = crate::guest();

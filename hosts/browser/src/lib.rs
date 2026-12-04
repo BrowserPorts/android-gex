@@ -7807,6 +7807,108 @@ pub extern "C" fn gex_image_runs(start: u32, end: u32, out: u32, cap: u32) -> i3
     n as i32
 }
 
+/// 64-bit counterpart of [`gex_image_runs`] for `mem64` processes: skips ranges
+/// recorded clean in the process's [`MemoryMap`] so `fork` never reads or faults
+/// untouched `PROT_NONE` reservations (e.g. 2 GiB CFI shadow or 16 MiB shadow
+/// call stacks), and writes `(at: u64, len: u64)` little-endian pairs to `out`.
+#[no_mangle]
+pub extern "C" fn gex_image_runs64(start: u64, end: u64, out: u32, cap: u32) -> i32 {
+    const PAGE: u64 = 4096;
+    let live = (warch::memory_size(0) as u64) << 16;
+    let end = end.min(live);
+    if start >= end {
+        return 0;
+    }
+    let dirty: Vec<(u64, u64)> = match named_mm() {
+        Some(mm) => mm.lock().dirty_parts(start, end),
+        None => vec![(start, end)],
+    };
+    if dirty.is_empty() {
+        return 0;
+    }
+    let dst = shim_slice_mut(out, cap.saturating_mul(16));
+    let mut n = 0u32;
+    for (seg_start, seg_end) in dirty {
+        let mut i = seg_start;
+        let mut run: Option<u64> = None;
+        while i < seg_end {
+            let pe = seg_end.min(i.saturating_add(PAGE));
+            if unsafe { page_blank64(i, pe) } {
+                if let Some(at) = run.take() {
+                    if n == cap {
+                        return -1;
+                    }
+                    let o = n as usize * 16;
+                    dst[o..o + 8].copy_from_slice(&at.to_le_bytes());
+                    dst[o + 8..o + 16].copy_from_slice(&(i - at).to_le_bytes());
+                    n += 1;
+                }
+            } else if run.is_none() {
+                run = Some(i);
+            }
+            i = pe;
+        }
+        if let Some(at) = run {
+            if n == cap {
+                return -1;
+            }
+            let o = n as usize * 16;
+            dst[o..o + 8].copy_from_slice(&at.to_le_bytes());
+            dst[o + 8..o + 16].copy_from_slice(&(seg_end - at).to_le_bytes());
+            n += 1;
+        }
+    }
+    n as i32
+}
+
+/// Mark `[start, end)` clean in the process's [`MemoryMap`]. Used after fork
+/// adoption for inherited `PROT_NONE` reservations that had zero non-zero bytes
+/// in the parent and therefore remain untouched zeros in the fresh child memory.
+#[no_mangle]
+pub extern "C" fn gex_mark_clean(start: u64, end: u64) {
+    if let Some(mm) = named_mm() {
+        mm.lock().mark_clean(start, end);
+    }
+}
+
+/// Whether `[a, b)` of 64-bit linear memory is all zero bytes.
+unsafe fn page_blank64(a: u64, b: u64) -> bool {
+    let p = |x: u64| std::ptr::with_exposed_provenance::<u8>(std::hint::black_box(x as usize));
+    let mut i = a;
+    while i < b && i % 8 != 0 {
+        if unsafe { p(i).read_volatile() } != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    while i + 32 <= b {
+        let q = p(i) as *const u64;
+        let v = unsafe {
+            q.read_unaligned()
+                | q.add(1).read_unaligned()
+                | q.add(2).read_unaligned()
+                | q.add(3).read_unaligned()
+        };
+        if v != 0 {
+            return false;
+        }
+        i += 32;
+    }
+    while i + 8 <= b {
+        if unsafe { (p(i) as *const u64).read_unaligned() } != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < b {
+        if unsafe { p(i).read_volatile() } != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether `[a, b)` of this memory is all zero bytes.
 #[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
 unsafe fn page_blank(a: u32, b: u32) -> bool {

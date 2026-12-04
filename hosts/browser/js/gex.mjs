@@ -3517,7 +3517,35 @@ export class Gex {
     // its own (module registry rows naming a module store it does not have).
     let runsCap = 0;
     let runsAt = 0;
-    const runsWasm = e.gex_image_runs && !this.#wide
+    let runsStride = 8;
+    const runsWasm64 = e.gex_image_runs64 && this.#wide
+      ? (start, end) => {
+        runsStride = 16;
+        for (;;) {
+          if (!runsCap) {
+            runsCap = 1024;
+            runsAt = e.gex_alloc(runsCap * 16) >>> 0;
+          }
+          const n = e.gex_image_runs64(BigInt(start), BigInt(end), runsAt, runsCap);
+          if (n >= 0) {
+            const dv = new DataView(this.#memory.buffer, runsAt, n * 16);
+            const mem = this.#bytes();
+            let dense = 0;
+            for (let j = 0; j < n; j++) {
+              const at = Number(dv.getBigUint64(j * 16, true));
+              const len = Number(dv.getBigUint64(j * 16 + 8, true));
+              out.push({ at, bytes: mem.slice(at, at + len), dense: true });
+              dense += len;
+            }
+            return end - start - dense;
+          }
+          e.gex_free?.(runsAt, runsCap * 16);
+          runsCap *= 4;
+          runsAt = e.gex_alloc(runsCap * 16) >>> 0;
+        }
+      }
+      : null;
+    const runsWasm = runsWasm64 ?? (e.gex_image_runs && !this.#wide
       ? (start, end) => {
         for (;;) {
           if (!runsCap) {
@@ -3543,7 +3571,7 @@ export class Gex {
           runsAt = e.gex_alloc(runsCap * 8) >>> 0;
         }
       }
-      : null;
+      : null);
     const runs = runsWasm ?? ((start, end) => {
       const PAGE = 4096;
       let zeros = 0;
@@ -3587,7 +3615,7 @@ export class Gex {
         r.zeros = runs(start, end);
       }
     }
-    if (runsCap) e.gex_free?.(runsAt, runsCap * 8);
+    if (runsCap) e.gex_free?.(runsAt, runsCap * runsStride);
     if (staging) this.#stageImage(out);
     // A checksum per region, so the child can say whether what it runs on is
     // what was sent: a corrupt copy and a good copy under a disagreeing kernel
@@ -4311,6 +4339,15 @@ export class Gex {
     } else {
       for (const r of child.image) {
         if (r.end !== undefined) e.gex_adopt_vma(BigInt(r.at), BigInt(r.end), r.prot);
+      }
+    }
+    // Preserve clean status for inherited PROT_NONE reservations that had no
+    // non-zero bytes in the parent so future forks/madvise skip scanning them.
+    if (e.gex_mark_clean) {
+      for (const r of child.image) {
+        if (r.end !== undefined && r.prot === 0 && r.zeros === r.end - r.at) {
+          e.gex_mark_clean(BigInt(r.at), BigInt(r.end));
+        }
       }
     }
     step(`${child.image.length} regions mapped`);

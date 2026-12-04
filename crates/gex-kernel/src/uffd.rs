@@ -397,6 +397,9 @@ impl Uffd {
                     err = Some(e);
                     break;
                 }
+                if !zero {
+                    map.mark_dirty(page, page + PAGE);
+                }
                 map.uffd_mut().missing.remove(page, page + PAGE);
                 done += PAGE;
             }

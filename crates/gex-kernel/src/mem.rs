@@ -334,10 +334,19 @@ impl Mm {
     /// space's first fit, [`MemoryMap::set_mmap_top`]), whose bytes are
     /// still there.
     pub fn mmap_anon(&self, m: &mut crate::GuestMem<'_>, addr: u64, len: u64, prot_bits: u32, extra: u64, low: bool, name: &str) -> SysResult {
-        let clean_before = self.lock().clean_ranges().to_vec();
-        let _ = self.lock().take_fresh();
         let fl = flags::PRIVATE | flags::ANONYMOUS | extra;
-        let start = if low { self.lock().mmap_low(addr, len, prot_bits, fl, name)? } else { self.lock().mmap(addr, len, prot_bits, fl, name)? };
+        let (start, clean_before) = {
+            let mut mm = self.lock();
+            let mut clean_before = mm.clean_ranges().to_vec();
+            let _ = mm.take_fresh();
+            let start = if low {
+                mm.mmap_low(addr, len, prot_bits, fl, name)?
+            } else {
+                mm.mmap(addr, len, prot_bits, fl, name)?
+            };
+            mm.absorb_fresh(start, len, &mut clean_before);
+            (start, clean_before)
+        };
         self.zero_new(m, start, len, prot_bits, clean_before)?;
         Ok(start)
     }
@@ -346,23 +355,18 @@ impl Mm {
     /// as zero. Pages that already are stay untouched (and the host's pages
     /// wholly inside what is not are given back as fresh zeros), so a large
     /// reservation costs no memory, and ranges known to be zero
-    /// ([`MemoryMap::clean_ranges`] before the mapping, `clean_before`) are
+    /// ([`MemoryMap::clean_ranges`] before the mapping, `clean_before`, with
+    /// any newly claimed arena span absorbed under the placement lock) are
     /// not even read.
-    pub(crate) fn zero_new(&self, m: &mut crate::GuestMem<'_>, start: u64, len: u64, prot_bits: u32, mut clean_before: Vec<(u64, u64)>) -> Result<(), Errno> {
+    pub(crate) fn zero_new(
+        &self,
+        m: &mut crate::GuestMem<'_>,
+        start: u64,
+        len: u64,
+        prot_bits: u32,
+        clean_before: Vec<(u64, u64)>,
+    ) -> Result<(), Errno> {
         let end = start + page_align_up(len);
-        // Arena the mapping had to claim is zero already: reading it to make
-        // sure faulted in every page of it (the guest's own first write then
-        // faulted again), 340 MB of `apt-get`'s malloc mappings a run. What
-        // the claim took past the mapping is free arena, still zero, and
-        // known clean for the next mapping into it.
-        let fresh = self.lock().take_fresh();
-        if let Some((fs, fe)) = fresh {
-            let at = clean_before.partition_point(|&(s, _)| s < fs);
-            clean_before.insert(at, (fs, fe));
-            if end < fe {
-                self.lock().mark_clean(end.max(fs), fe);
-            }
-        }
         // What can be is given back to the host as fresh zero pages
         // ([`MemoryMap::discard_pages`]); the rest is zeroed here.
         for (a, b) in dirty_parts(&clean_before, start, end) {
@@ -964,6 +968,27 @@ pub fn page_align_down(v: u64) -> u64 {
     v & !(PAGE_SIZE - 1)
 }
 
+/// On an M64 host, a brand-new guest memory starts all-zero across the entire
+/// high arena (`[IMAGE_ZONE64, DISPATCH_DIR64)` and `[HIGH_ARENA_BASE, LIMIT64)`),
+/// excluding the runtime's M64 tables in `[DISPATCH_DIR64, HIGH_ARENA_BASE)`.
+/// Recording these ranges clean from the start keeps `zero_new` and `fork`
+/// from scanning untouched `PROT_NONE` reservations (e.g. 2 GiB CFI shadow or
+/// 16 MiB per-thread shadow call stacks), which otherwise commits physical RAM
+/// on macOS and populates gigabytes of kernel page tables on Linux.
+fn initial_high_clean() -> Vec<(u64, u64)> {
+    if !gex_abi::mem64() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2);
+    if gex_abi::IMAGE_ZONE64 < gex_abi::DISPATCH_DIR64 {
+        out.push((gex_abi::IMAGE_ZONE64, gex_abi::DISPATCH_DIR64));
+    }
+    if gex_abi::HIGH_ARENA_BASE < gex_abi::LIMIT64 {
+        out.push((gex_abi::HIGH_ARENA_BASE, gex_abi::LIMIT64));
+    }
+    out
+}
+
 impl MemoryMap {
     pub fn new(brk_start: u64) -> MemoryMap {
         MemoryMap {
@@ -990,7 +1015,7 @@ impl MemoryMap {
             high: gex_abi::mem64().then_some((gex_abi::IMAGE_ZONE64, gex_abi::LIMIT64)),
             high_down: false,
             short: 0,
-            clean: Vec::new(),
+            clean: initial_high_clean(),
             fresh: None,
             take_end: 0,
             fixed_only: Vec::new(),
@@ -1171,6 +1196,24 @@ impl MemoryMap {
         fresh.resident = self.resident.take();
         fresh.pages = std::mem::take(&mut self.pages);
         fresh.aliases.host = self.aliases.host.take();
+        // Keep only the high-arena ranges that were ALREADY known clean before
+        // exec: `do_exec` does not zero old high-arena mappings, so anything
+        // previously dirty stays dirty while untouched reservations stay clean.
+        fresh.clean.clear();
+        if gex_abi::mem64() {
+            for &(lo, hi) in &[
+                (gex_abi::IMAGE_ZONE64, gex_abi::DISPATCH_DIR64),
+                (gex_abi::HIGH_ARENA_BASE, gex_abi::LIMIT64),
+            ] {
+                for &(a, b) in &self.clean {
+                    let s = a.max(lo);
+                    let e = b.min(hi);
+                    if s < e {
+                        fresh.clean.push((s, e));
+                    }
+                }
+            }
+        }
         *self = fresh;
         self.publish();
     }
@@ -1864,6 +1907,21 @@ impl MemoryMap {
         self.take_end = start + want;
         self.fresh = Some((start, start + want));
         Ok(start)
+    }
+
+    /// Absorb the fresh arena span claimed by the placement of `[start, start+len)`
+    /// into `clean_before`, and mark any unused tail `[end.max(fs), fe)` clean
+    /// while the map lock is still held so no concurrent mapping can race into
+    /// the tail before it is marked clean.
+    pub(crate) fn absorb_fresh(&mut self, start: u64, len: u64, clean_before: &mut Vec<(u64, u64)>) {
+        if let Some((fs, fe)) = self.take_fresh() {
+            let end = start + page_align_up(len);
+            let at = clean_before.partition_point(|&(s, _)| s < fs);
+            clean_before.insert(at, (fs, fe));
+            if end < fe {
+                self.mark_clean(end.max(fs), fe);
+            }
+        }
     }
 
     /// The span of arena the last mapping had to claim, which nothing has
