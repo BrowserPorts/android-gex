@@ -115,6 +115,22 @@ export class PageFsHost {
     for (const [n, x] of this.#handles) if (x.id === id) this.#handles.delete(n);
   }
 
+  /** Remap mount IDs (`currentId -> savedId`) before restoring handles so
+   *  reordered `--bind-dir` flags bind each provider to the mount ID recorded
+   *  in the restored global kernel memory. */
+  remapMounts(currentToSaved) {
+    if (!currentToSaved || currentToSaved.size === 0) return;
+    const next = new Map();
+    let maxId = this.#nextId - 1;
+    for (const [curId, prov] of this.#mounts) {
+      const targetId = currentToSaved.get(curId) ?? curId;
+      next.set(targetId, prov);
+      if (targetId > maxId) maxId = targetId;
+    }
+    this.#mounts = next;
+    this.#nextId = maxId + 1;
+  }
+
   /** Snapshot every currently open PageFs handle (`{ nextHandle, handles }`) so
    *  a restored global kernel's numeric `PageFile` handles keep resolving to
    *  their backing host files. */
@@ -278,9 +294,19 @@ export class PageFsHost {
       case OP.RMDIR:
         await (fs.rmdir ?? fs.unlink).call(fs, path);
         return [0, null];
-      case OP.RENAME:
+      case OP.RENAME: {
         await fs.rename(path, path2);
+        const norm = (s) => (s || '/').replace(/\/+$/, '') || '/';
+        const from = norm(path), to = norm(path2);
+        const prefix = from === '/' ? '/' : `${from}/`;
+        for (const entry of this.#handles.values()) {
+          if (entry.id !== id) continue;
+          const cur = norm(entry.path);
+          if (cur === from) entry.path = to;
+          else if (cur.startsWith(prefix)) entry.path = `${to === '/' ? '' : to}/${cur.slice(prefix.length)}`;
+        }
         return [0, null];
+      }
       case OP.TRUNCATE: {
         if (!fs.truncate) throw fail('EPERM');
         const h = handle === 0xffffffff ? undefined : this.#handles.get(handle)?.h;

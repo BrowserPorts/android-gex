@@ -2,11 +2,10 @@
 // gfxstream) session snapshot and restore under Node.
 //
 // Run directly with:
-//   GEX_NODE=/Volumes/GexBuild/node-bench/node/out/Release/node \
-//   $GEX_NODE test/snapshot/mem64-aarch64.test.mjs
+//   GEX_NODE=/path/to/node $GEX_NODE test/snapshot/mem64-aarch64.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -278,40 +277,66 @@ await test('PageFsHost snapshotHandles / restoreHandles roundtrip', async () => 
           writeFileSync(full, out);
           return data.length;
         },
+        rename: (from, to) => {
+          renameSync(join(dir, from), join(dir, to));
+        },
         close: (h) => fds.delete(h),
       };
     };
 
     const host1 = new PageFsHost(null, { shared: false });
     const mid = host1.add(makeProv(work));
-    const openReq = (path, flags) => {
+    const openReq = (mountId, path, flags) => {
       const p = new TextEncoder().encode(path);
       const b = new Uint8Array(32 + 4 + p.length);
       const dv = new DataView(b.buffer);
       dv.setUint32(0, 4, true); // OP.OPEN
-      dv.setUint32(4, mid, true);
+      dv.setUint32(4, mountId, true);
       dv.setUint32(12, flags, true);
       dv.setUint32(32, p.length, true);
       b.set(p, 36);
       return b;
     };
-    const [r1, out1] = await host1.request(openReq('/a.txt', 0), 128);
+    const renameReq = (mountId, from, to) => {
+      const p1 = new TextEncoder().encode(from);
+      const p2 = new TextEncoder().encode(to);
+      const b = new Uint8Array(32 + 4 + p1.length + 4 + p2.length);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, 11, true); // OP.RENAME
+      dv.setUint32(4, mountId, true);
+      dv.setUint32(32, p1.length, true);
+      b.set(p1, 36);
+      dv.setUint32(36 + p1.length, p2.length, true);
+      b.set(p2, 40 + p1.length);
+      return b;
+    };
+    const [r1, out1] = await host1.request(openReq(mid, '/a.txt', 0), 128);
     assert.equal(r1, 0);
     const h1 = new DataView(out1.buffer, out1.byteOffset).getInt32(out1.length - 4, true);
-    const [r2, out2] = await host1.request(openReq('/b.txt', 2), 128);
+    const [r2, out2] = await host1.request(openReq(mid, '/b.txt', 2), 128);
     assert.equal(r2, 0);
     const h2 = new DataView(out2.buffer, out2.byteOffset).getInt32(out2.length - 4, true);
     assert.equal(h1, 1);
     assert.equal(h2, 2);
 
+    // Rename open file /a.txt -> /a-renamed.txt and verify snapshotTracks new path.
+    const [rr] = await host1.request(renameReq(mid, '/a.txt', '/a-renamed.txt'), 64);
+    assert.equal(rr, 0);
+
     const saved = host1.snapshotHandles();
     assert.equal(saved.nextHandle, 3);
     assert.equal(saved.handles.length, 2);
+    assert.equal(saved.handles.find((h) => h.n === h1).path, '/a-renamed.txt');
     host1.stop();
 
+    // Restore with reordered mounts and remap the restored mount id back to `mid`.
+    const dummyDir = join(work, 'dummy');
+    mkdirSync(dummyDir, { recursive: true });
     const host2 = new PageFsHost(null, { shared: false });
-    const mid2 = host2.add(makeProv(work));
-    assert.equal(mid2, mid);
+    const dummyId = host2.add(makeProv(dummyDir));
+    const curId = host2.add(makeProv(work));
+    assert.notEqual(curId, mid);
+    host2.remapMounts(new Map([[dummyId, 99], [curId, mid]]));
     const res = await host2.restoreHandles(saved);
     assert.deepEqual(res, { restored: 2, skipped: 0 });
 
@@ -404,8 +429,8 @@ await test('AArch64 memory64 translated ELF snapshot (gex_image_runs64 + /gexdat
     assert.ok(pf.handles.handles.length >= 1, 'open /gexdata/state.txt handle captured');
     assert.equal(readFileSync(join(snapDir, 'bind/0/state.txt'), 'utf8'), 'before\n');
 
-    // Verify if the loaded wasm shim already exports gex_snap_thread_ex (after
-    // Dedi rebuild); if so, also verify full end-to-end restore!
+    // Verify if the loaded wasm shim already exports gex_snap_thread_ex;
+    // if so, also verify full end-to-end restore.
     const shimMod = new WebAssembly.Module(readFileSync(join(ROOT, 'runtime/files/out/gex/gex_browser.m64.shared.wasm')));
     const hasEx = WebAssembly.Module.exports(shimMod).some((e) => e.name === 'gex_snap_thread_ex');
     if (hasEx) {
@@ -425,7 +450,7 @@ await test('AArch64 memory64 translated ELF snapshot (gex_image_runs64 + /gexdat
       assert.equal(readFileSync(join(gexdata, 'state.txt'), 'utf8'), 'before\nafter\n');
       assert.ok(!existsSync(join(gexdata, 'stale.txt')), 'stale bind-dir file removed on restore');
     } else {
-      console.log('NOTE: gex_browser.m64.shared.wasm lacks gex_snap_thread_ex (needs Dedi .wasm rebuild for full translated restore)');
+      console.log('NOTE: gex_browser.m64.shared.wasm lacks gex_snap_thread_ex (rebuild wasm artifacts for full translated restore)');
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

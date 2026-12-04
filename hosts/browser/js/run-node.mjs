@@ -460,7 +460,9 @@ if (MEM64 && SHARED && kernel) {
 // (`ProcessHost.restore`), in place of the program. A refused snapshot ends
 // the run with status 3, as does asking a restored run for one (both set).
 const SNAP_OUT = process.env.GEX_SNAP_OUT, SNAP_AT = process.env.GEX_SNAP_AT, SNAP_IN = process.env.GEX_SNAP_IN;
-const SNAP_AFTER_MS = process.env.GEX_SNAP_AFTER_MS !== undefined ? Number(process.env.GEX_SNAP_AFTER_MS) : null;
+const SNAP_AFTER_MS = process.env.GEX_SNAP_AFTER_MS !== undefined && process.env.GEX_SNAP_AFTER_MS !== ''
+  ? Number(process.env.GEX_SNAP_AFTER_MS)
+  : null;
 let snapSeen = '', snapTaken = false;
 function snapWatch(text) {
   if (!SNAP_OUT || !SNAP_AT || snapTaken) return;
@@ -469,14 +471,14 @@ function snapWatch(text) {
   snapTaken = true;
   setTimeout(snapTake, Number(process.env.GEX_SNAP_DELAY_MS ?? 200));
 }
-if (SNAP_OUT && !SNAP_AT && SNAP_AFTER_MS !== null && Number.isFinite(SNAP_AFTER_MS) && SNAP_AFTER_MS >= 0) {
-  const t = setTimeout(() => {
-    if (snapTaken) return;
-    snapTaken = true;
-    snapTake();
-  }, SNAP_AFTER_MS);
-  t.unref?.();
-}
+const snapCpFilter = (src) => {
+  try {
+    const st = lstatSync(src);
+    return st.isDirectory() || st.isFile() || st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
 async function snapTake() {
   const resume = process.env.GEX_SNAP_RESUME === '1';
   let gfxBytes = 0, pfHandles = 0, bindCount = 0;
@@ -487,7 +489,7 @@ async function snapTake() {
     onParked: () => {
       mkdirSync(SNAP_OUT, { recursive: true });
       if (glAddon?.gfxstreamSnapshot) {
-        gfxBytes = glAddon.gfxstreamSnapshot(join(SNAP_OUT, 'gfxstream.bin')) | 0;
+        gfxBytes = Number(glAddon.gfxstreamSnapshot(join(SNAP_OUT, 'gfxstream.bin')));
       }
       if (pageFsHost) {
         const snapHandles = pageFsHost.snapshotHandles();
@@ -500,7 +502,7 @@ async function snapTake() {
             rmSync(dst, { recursive: true, force: true });
             mkdirSync(dst, { recursive: true });
             if (existsSync(hdir)) {
-              cpSync(hdir, dst, { recursive: true, force: true, verbatimSymlinks: true });
+              cpSync(hdir, dst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
             }
             savedBinds.push({ idx: i, gpath });
             bindCount++;
@@ -559,18 +561,23 @@ function snapMem(name) {
   const map = JSON.parse(readFileSync(`${name}.map`, 'utf8'));
   // Run by run, chunked so both kernel and mem64 runs stay under Node's 2 GiB readSync cap.
   const fd = openSync(`${name}.bin`, 'r');
-  let off = 0;
-  const runs = map.runs.map(([at, len]) => {
-    const b = Buffer.allocUnsafe(len);
-    for (let got = 0; got < len;) {
-      const chunk = Math.min(len - got, SNAP_IO_CHUNK);
-      got += readSync(fd, b, got, chunk, off + got);
-    }
-    off += len;
-    return [Number(at), b];
-  });
-  closeSync(fd);
-  return { length: Number(map.length), runs };
+  try {
+    let off = 0;
+    const runs = map.runs.map(([at, len]) => {
+      const b = Buffer.allocUnsafe(len);
+      for (let got = 0; got < len;) {
+        const chunk = Math.min(len - got, SNAP_IO_CHUNK);
+        const n = readSync(fd, b, got, chunk, off + got);
+        if (n <= 0) throw new Error(`snapshot: truncated ${name}.bin at offset ${off + got} (expected ${len - got} more bytes)`);
+        got += n;
+      }
+      off += len;
+      return [Number(at), b];
+    });
+    return { length: Number(map.length), runs };
+  } finally {
+    closeSync(fd);
+  }
 }
 // What a snapshot's kernel pages may be by reference to (host.mjs
 // `snapRefs`): this run's bundled files (kind 0, by guest path) and its lazy
@@ -613,7 +620,7 @@ async function snapSourcesMake() {
   return snapSources;
 }
 function snapRead(dir) {
-  const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'), (k, v) => (typeof v === 'string' && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
+  const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'), (k, v) => (typeof v === 'string' && /^-?\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
   const memories = new Map(), stores = new Map();
   for (const f of readdirSync(dir)) {
     const m = /^(mem|store)-(\d+)\.(bin|map)$/.exec(f);
@@ -1508,15 +1515,28 @@ if (process.env.GEX_HOST_FORWARD && kernel) {
   }
 }
 
+let snapAfterTimer = null;
 try {
   if (SNAP_IN) {
     const t0 = performance.now();
     const snap = snapRead(SNAP_IN);
-    // Restore host-side PageFs bind-dir contents, open file handles, and
-    // gfxstream/DMA renderer state before guest threads resume.
+    // Restore host-side PageFs bind-dir contents, mount ID mapping, open file
+    // handles, and gfxstream/DMA renderer state before guest threads resume.
     const pfPath = join(SNAP_IN, 'pagefs.json');
     if (pageFsHost && existsSync(pfPath)) {
       const pf = JSON.parse(readFileSync(pfPath, 'utf8'));
+      // Remap current mount IDs to the saved mount IDs by guest path so
+      // reordered --bind-dir flags match the restored global kernel's MOUNTS
+      // and open PageFile structs.
+      if (Array.isArray(pf.mounts) && pf.mounts.length) {
+        const savedByPath = new Map(pf.mounts.map(([gpath, id]) => [gpath, id]));
+        const curToSaved = new Map();
+        for (const [gpath, curId] of pageFsMounts) {
+          const savedId = savedByPath.get(gpath);
+          if (savedId !== undefined) curToSaved.set(curId, savedId);
+        }
+        pageFsHost.remapMounts(curToSaved);
+      }
       if (process.env.GEX_SNAP_KEEP_BIND !== '1') {
         const byGuest = new Map(bindDirs);
         for (const b of pf.bindDirs ?? []) {
@@ -1529,7 +1549,7 @@ try {
           for (const entry of readdirSync(dst)) {
             rmSync(join(dst, entry), { recursive: true, force: true });
           }
-          cpSync(src, dst, { recursive: true, force: true, verbatimSymlinks: true });
+          cpSync(src, dst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
         }
       }
       const res = await pageFsHost.restoreHandles(pf.handles);
@@ -1546,7 +1566,15 @@ try {
       sources: snap.kernel.refs?.length ? await snapSourcesMake() : null,
       onRunning: (ms) => process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`),
     });
-  } else
+  } else {
+  if (SNAP_OUT && !SNAP_AT && SNAP_AFTER_MS !== null && Number.isFinite(SNAP_AFTER_MS) && SNAP_AFTER_MS >= 0) {
+    snapAfterTimer = setTimeout(() => {
+      if (snapTaken) return;
+      snapTaken = true;
+      snapTake();
+    }, SNAP_AFTER_MS);
+    snapAfterTimer.unref?.();
+  }
   status = await host.start({
     elf,
     files,
@@ -1588,12 +1616,15 @@ try {
       pins: readPins(),
     },
   });
+  }
 } catch (e) {
   process.stderr.write(`gex: ${e?.message ?? e}\n`);
   status = 1;
   // `start` stops the Workers only when pid 1 exits; one that threw would
   // otherwise keep node alive until the caller's timeout.
   host.stop();
+} finally {
+  if (snapAfterTimer) clearTimeout(snapAfterTimer);
 }
 // `process.exitCode`, not `process.exit`: the guest's output goes through
 // `process.stdout`/`process.stderr` (async when a pipe), and `process.exit`
