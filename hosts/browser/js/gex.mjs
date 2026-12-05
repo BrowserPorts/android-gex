@@ -4669,6 +4669,8 @@ export class Gex {
     // with the old program) or ended. Nothing to run, and nothing wrong.
     if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true };
     if (thread.procOpts) this.#opts = thread.procOpts;
+    const pr = Number(thread.parkReport ?? thread.procOpts?.parkReport ?? globalThis.GEX_PARK_REPORT ?? globalThis.process?.env?.GEX_PARK_REPORT ?? 0);
+    if (pr > 0) this.#shim.exports.gex_set_park_report?.(pr >>> 0);
     // Nothing of the process's to set: its ABI, start time and decode mode
     // (`gex_set_compat`) are process constants in the shared memory, set
     // once by the process's own Worker before its first guest instruction.
@@ -4726,6 +4728,9 @@ export class Gex {
     if (!entry) throw new Error(`snapshot: process has no thread ${thread.tid}`);
     this.#execGen = this.#committedExecGen();
     if (thread.procOpts) this.#opts = thread.procOpts;
+    const pr = Number(thread.parkReport ?? thread.procOpts?.parkReport ?? globalThis.GEX_PARK_REPORT ?? globalThis.process?.env?.GEX_PARK_REPORT ?? 0);
+    if (thread.snapReset) e.gex_set_park_report?.(pr > 0 ? (pr >>> 0) : 0);
+    else if (pr > 0) e.gex_set_park_report?.(pr >>> 0);
     await this.#catchUp();
     this.#cgenCatchUp();
     // The wineserver's: its door, published again for the restored

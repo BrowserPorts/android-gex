@@ -466,15 +466,22 @@ pub(crate) fn bind(k: &mut Kernel, tid: i32) {
 /// process's table, where its `clone` put it; a thread made otherwise (an
 /// NT thread) gets one of its own, blocking nothing.
 pub(crate) fn bind_free(home: &Home, tid: i32) {
-    MINE.with(|m| {
+    let own = MINE.with(|m| {
         let mut m = m.borrow_mut();
-        if m.as_ref().is_some_and(|(t, _)| *t == tid) {
-            return;
+        if let Some((t, own)) = m.as_ref() {
+            if *t == tid {
+                return Arc::clone(own);
+            }
         }
         let own = home.threads.get_or_insert_with(tid, || Arc::new(ThreadSig::new_thread(0)));
-        *m = Some((tid, own));
+        *m = Some((tid, Arc::clone(&own)));
         VIEW.with(|v| v.borrow_mut().take());
+        own
     });
+    // Bind `signalfd::CURRENT` on this Worker immediately so a restored thread
+    // resuming directly into `epoll_pwait` on a `signalfd` (e.g. Android init
+    // waiting for SIGCHLD) sees pending signals before its first syscall.
+    gex_kernel::signalfd::enter(&signal::Signals::view(Arc::clone(&home.sig), own));
 }
 
 /// This Worker's thread is over and the Worker waits for another
