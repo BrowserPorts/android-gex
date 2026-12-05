@@ -47,6 +47,9 @@ const LIMIT64_BYTES = ((globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG
 /** The smallest module a Worker hands its siblings compiled (`Gex#offerModule`).
  *  Below it a sibling compiles the bytes itself: at most a few milliseconds. */
 const RELAY_MIN_BYTES = 256 * 1024;
+/** Minimum size for page-wide translated unit (`u:`) sharing: skips tiny
+ *  single-block stubs while sharing shared-library and merged units. */
+const UNIT_RELAY_MIN_BYTES = 4096;
 // Run switches a Worker takes at the top of its message as well as in its
 // run options (worker.mjs's `run`), which an exec it adopts takes too.
 const EXEC_SWITCHES = ['link', 'dense', 'fjit', 'fjitMax', 'fjitOnly', 'liftMax', 'inlineDispatch', 'xlateReport', 'discoverSkip', 't1Fold', 'providers', 'xcache'];
@@ -12086,9 +12089,13 @@ export class Gex {
    *  (`wasm:`) is relayed at any size: the page keeps those for the
    *  processes that run it next. */
   #offerModule(key, mod, bytes) {
-    // Units go to the page whatever their size: the host keeps them for every
-    // process, and a Worker without one fetches its bytes as well.
-    if (!(bytes >= RELAY_MIN_BYTES) && !/^(wasm|cgen|cold|late|plan):/.test(String(key))) {
+    // Units (`cgen:`, `cold:`) and native images (`wasm:`, `late:`, `plan:`)
+    // go to the page at any size; translated units (`u:`) share above
+    // UNIT_RELAY_MIN_BYTES so shared-library and merged units are reused across
+    // processes without churning the cache on tiny single-block stubs.
+    const k = String(key);
+    const min = k.startsWith('u:') ? UNIT_RELAY_MIN_BYTES : RELAY_MIN_BYTES;
+    if (!(bytes >= min) && !/^(wasm|cgen|cold|late|plan):/.test(k)) {
       this.#relaySkipped++;
       return;
     }

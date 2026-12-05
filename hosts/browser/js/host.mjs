@@ -162,6 +162,11 @@ const STACK_KEY = Symbol('gex.stackKey');
 const READY = Symbol('gex.ready');
 /// A process Worker's listeners (`#spawn`), taken off when it is given back.
 const LISTENING = Symbol('gex.listening');
+/// Whether a live Worker holds any `u:` unit-cache entries (`#sharedFor` or
+/// `compiledModule`), so `#flushEvict` sends `u:` evictions only to Workers
+/// that may pin them (including sibling threads that offered `u:` or
+/// `de_thread` exec'd Workers).
+const HAS_UNITS = Symbol('gex.hasUnits');
 
 /**
  * Which processes and threads (`pid` or `pid:tid`) a named Worker has run,
@@ -255,8 +260,10 @@ const PLAN_PAGE_MODULES = 4096;
 const UNIT_PAGE_MODULES = 4096;
 /** The most unit-cache files the page keeps for its Workers (`#unitFiles`). */
 const UNIT_FILES = 16384;
-/** The most wasm the page-wide unit cache (`#unitModules`) keeps compiled. */
+/** The most wasm the page-wide unit cache (`#unitModules`) keeps compiled,
+ *  and the most entries it holds. */
 const UNIT_MODULE_BYTES = 64 << 20;
+const UNIT_CACHE_MODULES = 2048;
 /** The most wasm one process's relay cache (`#moduleCache`) keeps: a pc
  *  translated again and again (a dispatch that does not
  *  converge) made a fresh key each time, and an
@@ -264,7 +271,7 @@ const UNIT_MODULE_BYTES = 64 << 20;
  *  it the oldest are dropped from the cache (Workers that installed them
  *  keep theirs; a thread started later compiles what it needs). */
 const PROCESS_MODULE_BYTES = 64 << 20;
-/** And the most modules it, or the page's unit cache, keeps: each module the
+/** And the most modules one process's relay cache keeps: each module the
  *  main thread holds lengthens every collection there, and those hold up
  *  compiles on every Worker of the page. */
 const RELAY_MODULES = 256;
@@ -613,6 +620,7 @@ export class ProcessHost {
     // Translation units (`#unitModules`) go only to fresh processes
     // (`!withProcess`), never to sibling thread Workers (which already have
     // `own` and often park in Atomics.wait, pinning rotated unit modules).
+    if (w && !withProcess && this.#unitModules.size) w[HAS_UNITS] = true;
     const page = [
       ...this.#pageModules.entries(),
       ...(withProcess ? [] : this.#unitModules.entries()),
@@ -722,36 +730,45 @@ export class ProcessHost {
     this.#evictTimer = null;
     if (!this.#pendingEvict.size) return;
     const batch = [];
+    const nonUnitBatch = [];
     for (const k of this.#pendingEvict) {
       if (this.#pageModules.has(k) || this.#unitModules.has(k) || this.#cgenModules.has(k)
           || this.#lateModules.has(k) || this.#planModules.has(k)) continue;
       batch.push(k);
+      if (!String(k).startsWith('u:')) nonUnitBatch.push(k);
     }
     this.#pendingEvict.clear();
     if (!batch.length) return;
     for (const w of this.#workers.values()) {
-      if (w[POOLED]) for (const k of batch) w[POOLED].delete(k);
-      w.postMessage({ kind: 'droppedModules', keys: batch });
+      const keys = w[HAS_UNITS] ? batch : nonUnitBatch;
+      if (!keys.length) continue;
+      if (w[POOLED]) for (const k of keys) w[POOLED].delete(k);
+      w.postMessage({ kind: 'droppedModules', keys });
     }
-    for (const p of this.#warm) {
-      if (!p[POOLED]) continue;
-      let any = false;
-      for (const k of batch) if (p[POOLED].delete(k)) any = true;
-      if (any) p.postMessage({ kind: 'droppedModules', keys: batch });
+    if (nonUnitBatch.length) {
+      for (const p of this.#warm) {
+        if (!p[POOLED]) continue;
+        let any = false;
+        for (const k of nonUnitBatch) if (p[POOLED].delete(k)) any = true;
+        if (any) p.postMessage({ kind: 'droppedModules', keys: nonUnitBatch });
+      }
     }
   }
   /** Drop evicted page-wide module keys from pooled and live Workers so V8 can
-   *  collect unused NativeModules and stay within its 4 GiB wasm code cap. */
+   *  collect unused NativeModules and stay within its wasm code cap. */
   #evictPageKeys(keys) {
     if (!keys.length) return;
-    for (const p of this.#warm) {
-      if (!p[POOLED]) continue;
-      let any = false;
-      for (const k of keys) if (p[POOLED].delete(k)) any = true;
-      if (any) p.postMessage({ kind: 'droppedModules', keys });
+    const warmKeys = keys.filter((k) => !String(k).startsWith('u:'));
+    if (warmKeys.length) {
+      for (const p of this.#warm) {
+        if (!p[POOLED]) continue;
+        let any = false;
+        for (const k of warmKeys) if (p[POOLED].delete(k)) any = true;
+        if (any) p.postMessage({ kind: 'droppedModules', keys: warmKeys });
+      }
     }
     for (const k of keys) this.#pendingEvict.add(k);
-    if (this.#pendingEvict.size >= 16) {
+    if (this.#pendingEvict.size >= 256) {
       this.#flushEvict();
     } else if (!this.#evictTimer) {
       this.#evictTimer = setTimeout(() => this.#flushEvict(), 250);
@@ -1572,6 +1589,7 @@ export class ProcessHost {
     const l = w[LISTENING];
     if (!l || n > REUSE_MAX || this.#warm.length >= this.#warmWanted + GIVEN_BACK_MAX) return false;
     delete w[LISTENING];
+    delete w[HAS_UNITS];
     w.removeEventListener?.('message', l.onEvent);
     w.off?.('message', l.onMsg);
     w.removeEventListener?.('error', l.fail);
@@ -2311,6 +2329,7 @@ export class ProcessHost {
         // for processes to come, not relayed -- the process's own Workers
         // share it by its content key.
         if (typeof m.key === 'string' && m.key.startsWith('u:')) {
+          if (w) w[HAS_UNITS] = true;
           if (this.#extra?.unitCache) {
             if (this.#unitModules.has(m.key)) {
               const prev = this.#unitModules.get(m.key);
@@ -2320,7 +2339,7 @@ export class ProcessHost {
               this.#unitModules.set(m.key, m.mod);
               this.#unitBytes += Number(m.key.split(':')[1]);
               const evicted = [];
-              while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > RELAY_MODULES) && this.#unitModules.size > 1) {
+              while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > UNIT_CACHE_MODULES) && this.#unitModules.size > 1) {
                 const oldest = this.#unitModules.keys().next().value;
                 this.#unitBytes -= Number(oldest.split(':')[1]);
                 this.#unitModules.delete(oldest);
