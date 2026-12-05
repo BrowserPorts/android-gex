@@ -61,6 +61,46 @@ function forkExtent(child) {
   for (const r of child?.image ?? []) n = Math.max(n, r.end ?? 0, r.at + (r.len ?? r.bytes?.byteLength ?? 0));
   return n;
 }
+/** Immediately detach and free transferred ArrayBuffers so V8 releases their
+ *  backing stores before the Worker enters a long-lived `gex.run(...)`. */
+function releaseBuffers(list) {
+  const seen = new Set();
+  for (const item of list) {
+    if (!item) continue;
+    const b = item instanceof ArrayBuffer ? item : (ArrayBuffer.isView(item) ? item.buffer : null);
+    if (b instanceof ArrayBuffer && !b.detached) seen.add(b);
+  }
+  const gone = [...seen];
+  if (!gone.length) return;
+  if (typeof MessageChannel === 'function') {
+    const ch = new MessageChannel();
+    ch.port2.close();
+    try { ch.port1.postMessage(null, gone); } catch {}
+    ch.port1.close();
+  }
+  for (const b of gone) {
+    if (b.detached) continue;
+    try { b.transfer?.(0); } catch {}
+  }
+}
+/** Release fork-image buffers after `adoptProcess` copies them into guest
+ *  memory; `child.modules` and `child.opts` stay owned by `Gex`. */
+function releaseForkChild(child) {
+  if (!child) return;
+  const bufs = [child.vmaBlob, child.pages, child.shared, child.fds, child.state, child.wasm32Link];
+  if (Array.isArray(child.image)) {
+    for (const r of child.image) if (r?.bytes) bufs.push(r.bytes);
+  }
+  releaseBuffers(bufs);
+  child.image = null;
+  child.vmaBlob = null;
+  child.pages = null;
+  child.shared = null;
+  child.fds = null;
+  child.state = null;
+  child.wasm32Link = null;
+}
+
 /** A fork record's bulk, when it came apart from the record: awaited from
  *  the parent's Worker and put back. */
 async function forkBulkIn(child) {
@@ -1071,6 +1111,16 @@ async function handle(msg) {
   for (const [key, mod] of msg.sharedModules ?? []) gex.addSharedModule(key, mod);
   for (const [key, mod] of msg.preModules ?? []) if (key.startsWith('cgen:') || key.startsWith('cgenfile:')) gex.addSharedModule(key, mod);
   if (globalThis.GEX_SHARE_TRACE || globalThis.process?.env?.GEX_SHARE_TRACE || msg.shareTrace) console.warn(`[share] ${msg.kind} start with ${(msg.sharedModules ?? []).length} shared modules (${(msg.sharedModules ?? []).filter(([k]) => String(k).startsWith('cgen:')).length} units, ${(msg.sharedModules ?? []).filter(([k]) => String(k).startsWith('wasm:')).length} programs)`);
+  // Drop start-message references to module arrays and transferred memories
+  // now that `gex` holds them, so `droppedModules` evictions can actually free
+  // rotated NativeModules while `handle(msg)` awaits `gex.run(...)`.
+  if (!(SP_CODE && single.on)) {
+    msg.sharedModules = null;
+    msg.preModules = null;
+    msg.unitFiles = null;
+    msg.memory = null;
+    msg.recycledMemory = null;
+  }
 
   // The GL device (gles-gears): the page's GlDevice, reached over a ring in a
   // SharedArrayBuffer. `useGl` sets the flag `gex_set_gl` reads at load, so it
@@ -1307,6 +1357,14 @@ async function handle(msg) {
     let startBlocked = false;
     // A thread's: how many `execve`s its process had made when it came up.
     let execGen = 0;
+    // Small scalars needed after `gex.run(...)` returns, captured up front so
+    // `msg.child` and `msg.snap` can be freed immediately after setup.
+    const isSnap = !!msg.snap;
+    const childPid = msg.child?.pid;
+    const childExec = !!msg.child?.exec;
+    const childVforkMs = msg.child?.vforkMs;
+    const childXcache = msg.child?.opts?.xcache;
+    const childXcacheMin = msg.child?.opts?.xcacheMin;
     if (msg.kind === 'thread') {
       const _t = (s) => { if (globalThis.GEX_ATTACH_TRACE) console.error(`[thr ${msg.tid}] ${s}`); };
       _t(`adopt start pc=0x${(msg.pc??0n).toString(16)} ctx=0x${(msg.ctx??0n).toString(16)}`);
@@ -1318,14 +1376,15 @@ async function handle(msg) {
           return new Promise((r) => { spareWaiter = r; });
         };
       }
-      ({ entry, ctx, gone, blocked: startBlocked = false } = await (msg.snap ? gex.snapThread(msg.shim, msg.guest, msg) : gex.adoptThread(msg.shim, msg.guest, msg)));
-      if (msg.snap) {
+      ({ entry, ctx, gone, blocked: startBlocked = false } = await (isSnap ? gex.snapThread(msg.shim, msg.guest, msg) : gex.adoptThread(msg.shim, msg.guest, msg)));
+      if (isSnap) {
         // The process's other threads came back in Workers of their own
         // (`ProcessHost.restore`), not through this one's `spawnThread`:
         // its memory is theirs too, so its exit does not zero it under them.
         if (msg.snapThreads > 1) recyclable = false;
         port.post({ kind: 'snap-attached' });
         gex.snapRelease();
+        if (!(SP_CODE && single.on)) msg.snap = null;
       }
       execGen = gex.adoptGen ?? gex.shim.exports.gex_exec_gen?.() ?? 0;
       _t(`adopt done entry=0x${(entry??0n).toString(16)}, entering run`);
@@ -1347,8 +1406,8 @@ async function handle(msg) {
         closure: msg.closure ?? (await closureModules(msg.closureCount ?? 0)),
         wantLibrary,
       });
-      if (!msg.child?.exec && msg.child?.pid) {
-        port.post({ kind: 'fork-ready', pid: msg.child.pid });
+      if (!childExec && childPid) {
+        port.post({ kind: 'fork-ready', pid: childPid });
       }
       // On the forking thread's registers, which the child's kernel keeps
       // where the parent had them (`gex_adopt_child`): `run`'s default is the
@@ -1358,6 +1417,14 @@ async function handle(msg) {
       // stack, read a stack word as `clone_start`'s table index and trapped
       // ("table index is out of bounds", rpcss and every service child).
       if (msg.child?.ctx) ctx = Number(msg.child.ctx);
+      // The parent's image regions and metadata are copied into guest memory
+      // now; detach their ArrayBuffers immediately instead of pinning them
+      // across `await gex.run(...)` for the entire lifetime of the process.
+      if (!(SP_CODE && single.on)) {
+        releaseForkChild(msg.child);
+        msg.child = null;
+        msg.closure = null;
+      }
     } else {
       entry = await gex.load(
         msg.shim,
@@ -1390,6 +1457,10 @@ async function handle(msg) {
         },
       );
       if (!entry) throw new Error('the program could not be loaded');
+      if (!(SP_CODE && single.on)) {
+        msg.closure = null;
+        msg.elf = null;
+      }
       // The files are in the kernel's filesystem now, copied. The views here
       // are of the page's bundle (one SharedArrayBuffer, ~460 MiB for a
       // demo), which stays resident while anything views it: let go,
@@ -1405,17 +1476,14 @@ async function handle(msg) {
         // keeps the bytes until that collection (Chromium: 400 MiB stayed
         // resident either way). Moved again, into a port already closed, the
         // message is dropped and the bytes with it.
-        const gone = (msg.transfer ?? []).filter((b) => b instanceof ArrayBuffer && !b.detached);
-        if (gone.length && typeof MessageChannel === 'function') {
-          const ch = new MessageChannel();
-          ch.port2.close();
-          ch.port1.postMessage(null, gone);
-          ch.port1.close();
-        }
-        for (const b of gone) if (!b.detached) b.transfer?.(0);
+        releaseBuffers(msg.transfer ?? []);
         msg.transfer = null;
         port.post({ kind: 'files-loaded' });
       }
+    }
+    if (!(SP_CODE && single.on)) {
+      msg.shim = null;
+      msg.guest = null;
     }
     // Where `/dev/dsp`'s output is, for the page to play (once per page;
     // every process tells it, the first one wins): a loaded process's and an
@@ -1554,7 +1622,7 @@ async function handle(msg) {
     // waits for no Worker's start between them.
     // Never in the single-thread build: its threads are fibers of one
     // context, and a parked one would keep its process from exiting.
-    while (asThread && msg.park && !(SP_CODE && single.on) && !gone && !msg.snap && !ex.gex_thread_gone?.() && !ex.gex_exited?.()
+    while (asThread && msg.park && !(SP_CODE && single.on) && !gone && !isSnap && !ex.gex_thread_gone?.() && !ex.gex_exited?.()
       && (ex.gex_exec_gen?.() ?? 0) === execGen && gex.parkThread?.()) {
       spareGot = null;
       port.post({ kind: 'park', status, gen: execGen });
@@ -1634,9 +1702,9 @@ async function handle(msg) {
     // `?xcache=`: what this process added to the store, kept for the next load.
     // After the exit is published, so a parent's wait does
     // not wait for it.
-    const xcache = msg.xcache ?? msg.opts?.xcache ?? msg.child?.opts?.xcache;
-    const xcacheMin = msg.xcacheMin ?? msg.opts?.xcacheMin ?? msg.child?.opts?.xcacheMin;
-    if (!thread && xcache) await gex.xcacheSave?.(xcache, xcacheMin ?? 1 << 20, msg.saveGate, msg.xcacheDelay, msg.child?.pid ?? msg.pid ?? 1);
+    const xcache = msg.xcache ?? msg.opts?.xcache ?? childXcache;
+    const xcacheMin = msg.xcacheMin ?? msg.opts?.xcacheMin ?? childXcacheMin;
+    if (!thread && xcache) await gex.xcacheSave?.(xcache, xcacheMin ?? 1 << 20, msg.saveGate, msg.xcacheDelay, childPid ?? msg.pid ?? 1);
     // `close` before reporting: it drops the tick channel, a live handle that
     // would otherwise keep a Node Worker up.
     gex.close?.();
@@ -1759,7 +1827,7 @@ async function handle(msg) {
       forkSkipped: gex.forkSkippedBytes,
       forkZeros: gex.forkZeroBytes,
       // A posix_spawn child that ran in its parent's Worker until this exec.
-      vforkMs: msg.child?.vforkMs,
+      vforkMs: childVforkMs,
       // (and the largest single claim of the four)
       // The guest's accessible mappings (VmRSS), MiB: its share of `arena`'s
       // total in either memory flavour.
@@ -1773,7 +1841,7 @@ async function handle(msg) {
     // This process's memory, zeroed, for the host to give the next fork child
     // (`Gex#recycleMemory`): its pages are touched, which a fresh memory's are
     // not. After the kernel has the process gone, so no parent waits on it.
-    if (recyclable && !thread && !msg.child?.exec) {
+    if (recyclable && !thread && !childExec) {
       exitMsg.recycle = gex.recycleMemory?.() ?? undefined;
     }
     // Whether this Worker can go back to the pool for another process

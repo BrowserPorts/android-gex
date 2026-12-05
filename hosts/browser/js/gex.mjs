@@ -4402,6 +4402,7 @@ export class Gex {
     if (globalThis.GEX_DEBUG_EXIT && performance.measureUserAgentSpecificMemory) {
       const imageBytes = (child.image ?? []).reduce(
         (n, r) => n + (r.bytes?.byteLength ?? 0), 0);
+      const modCount = (child.modules ?? []).length;
       performance
         .measureUserAgentSpecificMemory()
         .then((m) => {
@@ -4418,7 +4419,7 @@ export class Gex {
             .join(' ');
           console.error(
             `[heap] pid ${this.#env.pid ?? '?'}: total ${m.bytes}`
-              + ` image ${imageBytes} modules ${(child.modules ?? []).length}`
+              + ` image ${imageBytes} modules ${modCount}`
               + ` | ${parts}`,
           );
         })
