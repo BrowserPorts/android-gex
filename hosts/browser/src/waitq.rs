@@ -487,6 +487,9 @@ pub(crate) fn park_frozen(freeze_q: u32, proc_q: u32) {
 /// Park this Worker on its slot: until a notify, or `park_ns`. Returns the
 /// wait instruction's answer (0 woken, 1 moved already, 2 timed out).
 pub(crate) fn park() -> i32 {
+    if unsafe { crate::k_present() != 0 && crate::k_snap_pending() != 0 } {
+        return 1;
+    }
     let now = turn_now();
     let ns = park_ns(now).map_or(-1, |n| n as i64);
     let seq = SEQ.with(|q| q.get());

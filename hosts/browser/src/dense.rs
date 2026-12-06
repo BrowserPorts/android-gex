@@ -506,9 +506,11 @@ pub extern "C" fn gex_registry_dense_n(i: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn gex_dense_owner(d: u32) -> i32 {
     crate::with_jit_only(|j| {
-        j.registry_dense
-            .iter()
-            .rposition(|&(b, n)| d >= b && d < b + n)
-            .map_or(-1, |i| i as i32)
+        let pos = j.registry_dense_by_base.partition_point(|&(b, _, _)| b <= d);
+        if pos == 0 {
+            return -1;
+        }
+        let &(_, end, reg_idx) = &j.registry_dense_by_base[pos - 1];
+        if d < end { reg_idx as i32 } else { -1 }
     })
 }

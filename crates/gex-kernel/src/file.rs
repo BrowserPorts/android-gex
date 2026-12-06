@@ -452,6 +452,14 @@ pub struct FdTable {
     write_held: Mutex<Vec<WriteHeld>>,
     /// Whether `write_held` has any.
     write_any: std::sync::atomic::AtomicBool,
+    /// In-flight remote Binder descriptor reservations, kept outside the RCU
+    /// `Table` so `reserve_free`/`release_reserved` do zero `Table` clones,
+    /// RCU publishes, or generation bumps. Always locked *inside* `cur.write`
+    /// when paired with table mutations, or alone in `release_reserved`.
+    reserved: Mutex<Vec<bool>>,
+    /// Number of currently reserved slots, for an O(1) fast path in
+    /// `insert_at`/`install` when no Binder read is reserving fds.
+    reserved_count: AtomicUsize,
 }
 
 /// One write lock this process holds ([`FdTable::note_write_lock`]).
@@ -535,6 +543,8 @@ impl FdTable {
             record_any: std::sync::atomic::AtomicBool::new(false),
             write_held: Mutex::new(Vec::new()),
             write_any: std::sync::atomic::AtomicBool::new(false),
+            reserved: Mutex::new(Vec::new()),
+            reserved_count: AtomicUsize::new(0),
         }
     }
 
@@ -697,25 +707,47 @@ impl FdTable {
                 t.entries.push(None);
                 t.cloexec.push(false);
             }
-            let slot = t.entries[min..]
-                .iter()
-                .position(|e| e.is_none())
-                .map(|p| p + min);
-            let idx = match slot {
-                Some(i) if i < limit => i,
-                Some(_) => {
-                    say_full(t, limit);
-                    return Err(Errno::EMFILE);
-                }
-                None => {
-                    if t.entries.len() >= limit {
+            let idx = if self.reserved_count.load(Ordering::Acquire) == 0 {
+                let slot = t.entries[min..]
+                    .iter()
+                    .position(|e| e.is_none())
+                    .map(|p| p + min);
+                match slot {
+                    Some(i) if i < limit => i,
+                    Some(_) => {
                         say_full(t, limit);
                         return Err(Errno::EMFILE);
                     }
+                    None => {
+                        if t.entries.len() >= limit {
+                            say_full(t, limit);
+                            return Err(Errno::EMFILE);
+                        }
+                        t.entries.push(None);
+                        t.cloexec.push(false);
+                        t.entries.len() - 1
+                    }
+                }
+            } else {
+                let res = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+                let mut found = None;
+                for i in min..limit {
+                    let occupied = t.entries.get(i).is_some_and(|e| e.is_some());
+                    let is_res = res.get(i).copied().unwrap_or(false);
+                    if !occupied && !is_res {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = found else {
+                    say_full(t, limit);
+                    return Err(Errno::EMFILE);
+                };
+                while t.entries.len() <= i {
                     t.entries.push(None);
                     t.cloexec.push(false);
-                    t.entries.len() - 1
                 }
+                i
             };
             t.entries[idx] = Some(file);
             t.cloexec[idx] = cloexec;
@@ -736,6 +768,12 @@ impl FdTable {
         }
         let fd = fd as usize;
         self.update(|t| {
+            if self.reserved_count.load(Ordering::Acquire) > 0 {
+                let res = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+                if res.get(fd).copied().unwrap_or(false) {
+                    return Err(Errno::EBUSY);
+                }
+            }
             while t.entries.len() <= fd {
                 t.entries.push(None);
                 t.cloexec.push(false);
@@ -746,26 +784,81 @@ impl FdTable {
         })
     }
 
-    /// Return up to `max` lowest free descriptor numbers below `limit()`.
-    pub fn peek_free(&self, max: usize) -> Vec<i32> {
+    /// Install a description into a descriptor slot previously reserved via
+    /// [`Self::reserve_free`], clearing its reservation atomically.
+    pub fn install_reserved(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
+        if fd < 0 || fd as usize >= self.limit() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            return Err(Errno::EBADF);
+        }
+        let fd = fd as usize;
+        self.update(|t| {
+            let mut res = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+            if !res.get(fd).copied().unwrap_or(false) {
+                return Err(Errno::EBADF);
+            }
+            res[fd] = false;
+            self.reserved_count.fetch_sub(1, Ordering::Release);
+            drop(res);
+            while t.entries.len() <= fd {
+                t.entries.push(None);
+                t.cloexec.push(false);
+            }
+            t.entries[fd] = Some(file);
+            t.cloexec[fd] = cloexec;
+            Ok::<_, Errno>(fd as u64)
+        })
+    }
+
+    /// Atomically reserve up to `max` lowest free descriptor numbers below
+    /// `limit()` so concurrent allocations (`insert`/`dup2`) cannot claim them
+    /// before [`Self::install_reserved`] or [`Self::release_reserved`]. Does
+    /// not clone or republish the RCU `Table`.
+    pub fn reserve_free(&self, max: usize) -> Vec<i32> {
+        if max == 0 {
+            return Vec::new();
+        }
         let limit = self.limit();
-        self.read(|t| {
+        self.cur.write(|t| {
+            let mut res = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::with_capacity(max);
-            for (i, slot) in t.entries.iter().enumerate() {
-                if out.len() >= max || i >= limit {
+            for i in 0..limit {
+                if out.len() >= max {
                     break;
                 }
-                if slot.is_none() {
+                let occupied = t.entries.get(i).is_some_and(|e| e.is_some());
+                let is_res = res.get(i).copied().unwrap_or(false);
+                if !occupied && !is_res {
+                    if res.len() <= i {
+                        res.resize(i + 1, false);
+                    }
+                    res[i] = true;
                     out.push(i as i32);
                 }
             }
-            let mut next = t.entries.len();
-            while out.len() < max && next < limit {
-                out.push(next as i32);
-                next += 1;
+            if !out.is_empty() {
+                self.reserved_count.fetch_add(out.len(), Ordering::Release);
             }
-            out
+            (None, out)
         })
+    }
+
+    /// Release descriptor numbers previously reserved by [`Self::reserve_free`].
+    pub fn release_reserved(&self, fds: &[i32]) {
+        if fds.is_empty() {
+            return;
+        }
+        let mut res = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        let mut freed = 0usize;
+        for &fd in fds {
+            if fd >= 0 && (fd as usize) < res.len() && res[fd as usize] {
+                res[fd as usize] = false;
+                freed += 1;
+            }
+        }
+        if freed > 0 {
+            self.reserved_count.fetch_sub(freed, Ordering::Release);
+        }
     }
 
     /// Drop every descriptor, as the kernel does when a process dies. A pipe
@@ -1138,5 +1231,38 @@ mod tests {
             let (found, _) = r.join().unwrap();
             assert!(found > 0);
         }
+    }
+
+    #[test]
+    fn reserve_free_blocks_insert_and_releases() {
+        let t = FdTable::new();
+        let (r0, w0) = pipe_pair();
+        assert_eq!(t.insert(r0, false).unwrap(), 0);
+        let a = t.reserve_free(3);
+        assert_eq!(a, vec![1, 2, 3]);
+        // Second reservation must get disjoint descriptors.
+        let b = t.reserve_free(2);
+        assert_eq!(b, vec![4, 5]);
+        // Ordinary insert must skip every reserved descriptor.
+        assert_eq!(t.insert(w0.clone(), false).unwrap(), 6);
+        // Reserved descriptors are not open yet.
+        assert_eq!(t.get(1).unwrap_err(), Errno::EBADF);
+        // Fork (`clone`) drops in-flight reservations in the child.
+        let child = t.clone();
+        assert_eq!(child.insert(w0.clone(), false).unwrap(), 1);
+        // Ordinary `dup2`/`install` must refuse (`EBUSY`) to steal a reserved slot.
+        assert_eq!(t.install(2, w0.clone(), true).unwrap_err(), Errno::EBUSY);
+        // `install_reserved` opens the reserved slot and clears its reservation;
+        // calling it on an unreserved slot fails with `EBADF`.
+        assert_eq!(t.install_reserved(9, w0.clone(), true).unwrap_err(), Errno::EBADF);
+        assert_eq!(t.install_reserved(2, w0.clone(), true).unwrap(), 2);
+        assert!(t.get(2).is_ok());
+        t.release_reserved(&[1, 3]);
+        assert_eq!(t.insert(w0.clone(), false).unwrap(), 1);
+        assert_eq!(t.insert(w0.clone(), false).unwrap(), 3);
+        // `b` is still reserved until released.
+        assert_eq!(t.insert(w0.clone(), false).unwrap(), 7);
+        t.release_reserved(&b);
+        assert_eq!(t.insert(w0, false).unwrap(), 4);
     }
 }

@@ -188,9 +188,14 @@ impl BinderFds for RemoteFds {
         Ok(())
     }
 
-    fn peek_free_fds(&self, max: usize) -> Vec<i32> {
+    // `RemoteFds` is constructed per-call from descriptors already reserved by
+    // the caller's `FdTable::reserve_free`, so no further reservation or release
+    // is needed inside the remote kernel call.
+    fn reserve_free_fds(&self, max: usize) -> Vec<i32> {
         self.free.lock().unwrap_or_else(|e| e.into_inner()).iter().take(max).copied().collect()
     }
+
+    fn release_reserved_fds(&self, _fds: &[i32]) {}
 }
 
 thread_local! {

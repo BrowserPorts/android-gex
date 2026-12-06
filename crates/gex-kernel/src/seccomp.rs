@@ -748,4 +748,35 @@ mod tests {
         assert_eq!(verdict(RET_KILL_THREAD, true), Verdict::KillProcess);
         assert_eq!(verdict(0x0007_0000, false), Verdict::KillProcess);
     }
+
+    #[test]
+    fn thread_seccomp_allows_fast_path() {
+        let t = crate::signal::ThreadSig::new_thread(0);
+        let args = [0u64; 6];
+        // Disabled: allows everything.
+        assert!(t.seccomp_allows(113, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        // Strict mode: only read/write/exit/rt_sigreturn allowed.
+        t.set_seccomp(State { mode: MODE_STRICT, filter: None });
+        assert!(t.seccomp_allows(63, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        assert!(t.seccomp_allows(64, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        assert!(!t.seccomp_allows(113, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        // Filter mode: allow nr 113, LOG nr 172, ERRNO(EPERM) nr 220, TRAP otherwise.
+        let insns = check(&[
+            stmt(LD | W | ABS, 0),
+            jump(JMP | JEQ | K, 113, 0, 1),
+            stmt(RET | K, RET_ALLOW),
+            jump(JMP | JEQ | K, 172, 0, 1),
+            stmt(RET | K, RET_LOG),
+            jump(JMP | JEQ | K, 220, 0, 1),
+            stmt(RET | K, RET_ERRNO | 1),
+            stmt(RET | K, RET_TRAP),
+        ])
+        .unwrap();
+        let filter = Arc::new(Filter { insns, prev: None });
+        t.set_seccomp(State { mode: MODE_FILTER, filter: Some(filter) });
+        assert!(t.seccomp_allows(113, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        assert!(t.seccomp_allows(172, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        assert!(!t.seccomp_allows(220, &args, 0x1000, AUDIT_ARCH_AARCH64));
+        assert!(!t.seccomp_allows(99, &args, 0x1000, AUDIT_ARCH_AARCH64));
+    }
 }

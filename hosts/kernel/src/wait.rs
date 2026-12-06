@@ -467,6 +467,12 @@ pub extern "C" fn k_ws_addr(slot: i32) -> u32 {
 /// already moved, 2 timed out. A negative `ns` waits for ever.
 #[no_mangle]
 pub extern "C" fn k_ws_park(slot: i32, seq: i32, ns: i64) -> i32 {
+    // Re-check the snapshot word with SeqCst right before sleeping: pairs
+    // with `host.mjs`'s `Atomics.store(snapWord, 1)` followed by `wake()`
+    // so a Worker that sampled `seq` after `wake()` cannot miss the stop.
+    if SNAPSHOT.load(SeqCst) != 0 {
+        return 1;
+    }
     let w = &SLOT_WORDS.0[slot as usize % SLOTS];
     // SAFETY: the address of a static in this module's shared memory, which
     // is what the instruction requires; only a Worker calls this.

@@ -216,7 +216,8 @@ pub trait BinderFds {
     fn insert_fd(&self, file: Arc<OpenFile>, cloexec: bool) -> SysResult;
     fn install_fd(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult;
     fn close_fd(&self, fd: i32) -> Result<(), Errno>;
-    fn peek_free_fds(&self, max: usize) -> Vec<i32>;
+    fn reserve_free_fds(&self, max: usize) -> Vec<i32>;
+    fn release_reserved_fds(&self, fds: &[i32]);
 }
 
 impl BinderFds for FdTable {
@@ -227,13 +228,16 @@ impl BinderFds for FdTable {
         self.insert(file, cloexec)
     }
     fn install_fd(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
-        self.install(fd, file, cloexec)
+        self.install_reserved(fd, file, cloexec)
     }
     fn close_fd(&self, fd: i32) -> Result<(), Errno> {
         self.close(fd).map(|_| ())
     }
-    fn peek_free_fds(&self, max: usize) -> Vec<i32> {
-        self.peek_free(max)
+    fn reserve_free_fds(&self, max: usize) -> Vec<i32> {
+        self.reserve_free(max)
+    }
+    fn release_reserved_fds(&self, fds: &[i32]) {
+        self.release_reserved(fds)
     }
 }
 
@@ -245,13 +249,16 @@ impl BinderFds for Arc<FdTable> {
         (**self).insert(file, cloexec)
     }
     fn install_fd(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> SysResult {
-        (**self).install(fd, file, cloexec)
+        (**self).install_reserved(fd, file, cloexec)
     }
     fn close_fd(&self, fd: i32) -> Result<(), Errno> {
         (**self).close(fd).map(|_| ())
     }
-    fn peek_free_fds(&self, max: usize) -> Vec<i32> {
-        (**self).peek_free(max)
+    fn reserve_free_fds(&self, max: usize) -> Vec<i32> {
+        (**self).reserve_free(max)
+    }
+    fn release_reserved_fds(&self, fds: &[i32]) {
+        (**self).release_reserved(fds)
     }
 }
 
@@ -2346,7 +2353,27 @@ impl BinderFile {
                 }
             }
         }
-        let free_fds = cx.fds.peek_free_fds(64);
+        struct ReservedFds<'a> {
+            fds: &'a dyn BinderFds,
+            list: Vec<i32>,
+        }
+        impl Drop for ReservedFds<'_> {
+            fn drop(&mut self) {
+                self.fds.release_reserved_fds(&self.list);
+            }
+        }
+        // Only `BINDER_WRITE_READ` with unread space in its read buffer
+        // (`read_size` at +24 > `read_consumed` at +32) can receive descriptors
+        // via `BR_TRANSACTION`/`BR_REPLY`. Reserve them atomically so
+        // concurrent threads (`openat`, `socket`, `dup2`, other Binder threads)
+        // cannot claim the same numbers in flight.
+        let want_read = request == WRITE_READ
+            && m.read_u64(arg.wrapping_add(24)).unwrap_or(0)
+                > m.read_u64(arg.wrapping_add(32)).unwrap_or(0);
+        let mut reserved = ReservedFds {
+            fds: cx.fds,
+            list: if want_read { cx.fds.reserve_free_fds(64) } else { Vec::new() },
+        };
         let mut out_buf = vec![0u8; 64 * 1024];
         let mut flags = 0u32;
         if cx.nonblock {
@@ -2372,8 +2399,8 @@ impl BinderFile {
             arg,
             in_fds_text.as_ptr() as usize as crate::PAddr,
             in_fds_text.len() as u32,
-            free_fds.as_ptr() as usize as crate::PAddr,
-            free_fds.len() as u32,
+            reserved.list.as_ptr() as usize as crate::PAddr,
+            reserved.list.len() as u32,
             out_buf.as_mut_ptr() as usize as crate::PAddr,
             out_buf.len() as u32,
         );
@@ -2403,7 +2430,19 @@ impl BinderFile {
                     for line in text.lines() {
                         if let Some((fd_s, desc)) = line.split_once(' ') {
                             if let (Ok(fd), Some(file)) = (fd_s.parse::<i32>(), (r.rebuild_fd)(desc)) {
-                                let _ = cx.fds.install_fd(fd, file, true);
+                                match cx.fds.install_fd(fd, file, true) {
+                                    Ok(_) => {
+                                        if let Some(pos) = reserved.list.iter().position(|&f| f == fd) {
+                                            reserved.list.swap_remove(pos);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[gex] binder: pid {} tid {} failed to install reserved fd {fd}: {e:?}",
+                                            cx.pid, cx.tid
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

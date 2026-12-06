@@ -685,6 +685,22 @@ pub(crate) fn seccomp_on() -> bool {
     home().and_then(view).is_some_and(|v| v.thread().seccomp_mode() != gex_kernel::seccomp::MODE_DISABLED)
 }
 
+/// Evaluate the calling thread's seccomp filter without taking the process
+/// exec lock. Returns `true` when the call is permitted (`Verdict::Allow`),
+/// or `false` when it must fall back to the full kernel path (`ERRNO`,
+/// `SIGSYS`, `KILL_*`, or disallowed under `SECCOMP_MODE_STRICT`).
+pub(crate) fn seccomp_allows(raw: u64, a: &[u64; 6], pc: u64, compat: bool) -> bool {
+    let Some(v) = home().and_then(view) else { return true };
+    let arch = if compat {
+        gex_kernel::seccomp::AUDIT_ARCH_I386
+    } else if gex_abi::X86 {
+        gex_kernel::seccomp::AUDIT_ARCH_X86_64
+    } else {
+        gex_kernel::seccomp::AUDIT_ARCH_AARCH64
+    };
+    v.thread().seccomp_allows(raw, a, pc, arch)
+}
+
 pub(crate) fn free_call(gm: &mut GuestMem<'_>, ctx_addr: u64, call: FreeCall, compat: bool, pc: u64) -> FreeOutcome {
     let home = home().expect("a syscall before its process was published");
     let view = view(home).expect("a syscall from a Worker with no thread bound");

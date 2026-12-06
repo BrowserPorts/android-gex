@@ -5862,6 +5862,10 @@ struct Jit {
     /// how a Worker missing index `d` finds the module to instantiate
     /// (`gex_dense_owner`), whatever order it caught up in.
     registry_dense: Vec<(u32, u32)>,
+    /// Live `(base, end, reg_idx)` entries of `registry_dense`, kept sorted by
+    /// `(base, reg_idx)` so `gex_dense_owner` and `dense_die` are O(log N)
+    /// instead of scanning thousands of registry entries on every miss/retire.
+    registry_dense_by_base: Vec<(u32, u32, u32)>,
     /// Whether this process has ever run a second thread-Worker. The registry
     /// exists only so a joining Worker can catch up; a single-threaded process
     /// never gains one, so retaining its modules is pure loss against a fixed
@@ -7316,6 +7320,19 @@ pub extern "C" fn gex_set_worker(id: u32) {
 /// Who holds the kernel: a Worker id plus one, or zero for nobody.
 #[cfg(feature = "shared-memory")]
 static KLOCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Syscall number (`u32::MAX` if non-syscall) and guest tid of the current
+/// `KLOCK` holder, for contention warnings in `ExecLock::take`.
+#[cfg(feature = "shared-memory")]
+static KLOCK_NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+#[cfg(feature = "shared-memory")]
+static KLOCK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn klock_note_nr(nr: u32) {
+    #[cfg(feature = "shared-memory")]
+    KLOCK_NR.store(nr, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "shared-memory"))]
+    let _ = nr;
+}
 
 /// Who holds the kernel lock right now: 0 = nobody, else the holder's Worker id
 /// plus one. For deadlock diagnosis -- a Worker spinning in `ExecLock::take` while
@@ -7376,10 +7393,13 @@ impl ExecLock {
                     spins += 1;
                     if spins % 1000 == 0 {
                         warn_line(&format!(
-                            "[gex] worker {} has spun {}s for KLOCK, held by {}\n",
+                            "[gex] pid {} worker {} has spun {}s for KLOCK, held by worker {} (tid={} nr={})\n",
+                            my_pid(),
                             me - 1,
                             spins / 1000,
                             held.wrapping_sub(1),
+                            KLOCK_TID.load(std::sync::atomic::Ordering::Relaxed),
+                            KLOCK_NR.load(std::sync::atomic::Ordering::Relaxed) as i32,
                         ));
                     }
                     // SAFETY: the address of a `static AtomicU32`, which is
@@ -7397,6 +7417,8 @@ impl ExecLock {
             }
         }
         DEPTH.with(|d| d.set(1));
+        KLOCK_TID.store(my_tid() as u32, std::sync::atomic::Ordering::Relaxed);
+        KLOCK_NR.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         ExecLock
     }
 }
@@ -7411,6 +7433,8 @@ impl Drop for ExecLock {
         }
         // The JIT lock, if the call took it, before the kernel lock.
         jit_give();
+        KLOCK_NR.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        KLOCK_TID.store(0, std::sync::atomic::Ordering::Relaxed);
         KLOCK.store(0, std::sync::atomic::Ordering::Release);
         gex_kernel::sync::rank_give(gex_kernel::sync::rank::KERNEL);
         // SAFETY: as above.
@@ -10037,7 +10061,7 @@ fn wait_needs_page(r: &Run) -> bool {
 /// the thread's own deadline. A wait only the page ends is not waited for
 /// here: the stack goes back.
 fn park_until_ready() {
-    if unsafe { k_present() } == 0 || waitq::wants_page() != Some(false) {
+    if unsafe { k_present() } == 0 || unsafe { k_snap_pending() } != 0 || waitq::wants_page() != Some(false) {
         return;
     }
     waitq::park();
@@ -10702,8 +10726,21 @@ fn syscall_entry(ctx: i32, pc: i64) {
     }
     gex_kernel::phase::mark(0);
     // The clock calls, which never take the kernel lock (`clock_syscall`).
-    // Under seccomp every call goes through `Kernel::syscall` so filters run.
-    if !IN_PROVIDER.with(|c| c.get()) && !sigs::seccomp_on() && clock_syscall(ctx) {
+    // Under seccomp, evaluate this thread's own filter lock-free before
+    // `clock_syscall` (which overwrites `x0` on AArch64) and reuse the
+    // registers + verdict below if the call is not a clock/id call.
+    let in_provider = IN_PROVIDER.with(|c| c.get());
+    let compat = CLOCK_ABI.load(std::sync::atomic::Ordering::Acquire) == 1;
+    let base = ctx as u32 as u64;
+    let early_seccomp = if !in_provider && sigs::seccomp_on() {
+        let gm = guest();
+        let regs = gex_kernel::syscalls::call_regs(&gm, base, compat);
+        let ok = sigs::seccomp_allows(regs.raw, &regs.a, pc as u64, compat);
+        Some((regs, ok))
+    } else {
+        None
+    };
+    if !in_provider && early_seccomp.as_ref().map_or(true, |&(_, ok)| ok) && clock_syscall(ctx) {
         // Not through `enter_guest`: a loop that reads the clock takes a
         // sibling's grow here.
         MY_RUN.with(|c| grow_refresh(c.borrow().as_deref()));
@@ -10739,11 +10776,12 @@ fn syscall_entry(ctx: i32, pc: i64) {
     // context (the locked section below checks it against the thread's own
     // and says so if not): no lock to find it. Everything below that asks
     // what the call is asks this.
-    let compat = CLOCK_ABI.load(std::sync::atomic::Ordering::Acquire) == 1;
-    let base = ctx as u32 as u64;
     let (regs, slot_nr) = {
         let gm = guest();
-        let regs = gex_kernel::syscalls::call_regs(&gm, base, compat);
+        let regs = match early_seccomp {
+            Some((regs, _)) => regs,
+            None => gex_kernel::syscalls::call_regs(&gm, base, compat),
+        };
         // The number slot itself, which `LAST_SYSCALL` and the stub entry's
         // check read raw: an i386-ABI process's number is in `x(0)`.
         let slot = if compat {
@@ -10753,6 +10791,7 @@ fn syscall_entry(ctx: i32, pc: i64) {
         };
         (regs, slot)
     };
+    let seccomp_checked = early_seccomp.map(|(_, ok)| ok);
     // Which syscall is running, so the allocator can name who was asking (wasm
     // has no backtrace). See `HEAP_BY_CALL`.
     let this_nr = regs.canonical(compat);
@@ -10914,9 +10953,10 @@ fn syscall_entry(ctx: i32, pc: i64) {
         stop_gone();
     }
     gex_kernel::phase::mark(2);
-    let stop = match if gone_now { Some(3) } else { free_syscall(ctx, pc, &mut mapped, compat, regs, slot_nr) } {
+    let stop = match if gone_now { Some(3) } else { free_syscall(ctx, pc, &mut mapped, compat, regs, slot_nr, seccomp_checked) } {
     Some(stop) => stop,
     None => with_exec_lock(|h| {
+        klock_note_nr(this_nr as u32);
         let stop = (|h: &mut Host| -> i32 {
         // Another thread's `execve` took the process from this one: the
         // thread table is the new program's, and this thread is not in it.
@@ -14266,6 +14306,7 @@ fn fresh_jit(meta: &gex_xlate::Metadata) -> Jit {
         store_grace: std::collections::VecDeque::new(),
         registry_sums: Vec::new(),
         registry_dense: Vec::new(),
+        registry_dense_by_base: Vec::new(),
         ever_threaded: false,
         shared: Default::default(),
         installed_mods: Default::default(),
@@ -16152,7 +16193,7 @@ fn backfill_registry(j: &mut Jit) {
                 range = (base, gex_emit::dense::section(&wasm, &at).map_or(0, |s| s.span()));
             }
         }
-        j.registry_dense.push(range);
+        push_registry_dense(j, range);
         wasm.shrink_to_fit();
         #[cfg(feature = "shared-memory")]
         REGISTRY_BYTES.fetch_add(wasm.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -16180,6 +16221,7 @@ fn reset_registry(j: &mut Jit) {
     j.registry_ext = Vec::new();
     j.registry_sums = Vec::new();
     j.registry_dense = Vec::new();
+    j.registry_dense_by_base = Vec::new();
     j.store_grace.clear();
     j.ever_threaded = false;
 }
@@ -17252,7 +17294,7 @@ fn finish_mine(signalled: bool) -> i32 {
 /// `compat` is whether the process has the i386 ABI, `regs` the call as the
 /// entry read it from the context (`syscalls::call_regs`) and `slot_nr` the
 /// context's number slot.
-fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat: bool, regs: gex_kernel::syscalls::CallRegs, slot_nr: u64) -> Option<i32> {
+fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat: bool, regs: gex_kernel::syscalls::CallRegs, slot_nr: u64, seccomp_checked: Option<bool>) -> Option<i32> {
     use gex_kernel::signal::Delivery;
     use gex_kernel::syscalls::{nr, FreeOutcome};
     let ctx_addr = ctx as u32 as u64;
@@ -17263,24 +17305,17 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
     if slot_nr == SNAP_SYSCALL && SNAP_PENDING.0.borrow().1 != 0 {
         return None;
     }
-    // A thread under seccomp makes every call through the kernel, where
-    // its filters are run (`Kernel::syscall`).
-    if sigs::seccomp_on() {
+    // Under seccomp, evaluate this thread's own filter chain without the
+    // process exec lock (`KLOCK`). Any non-Allow verdict (`ERRNO`, `SIGSYS`,
+    // `KILL_*`, strict refusal) falls back to `Kernel::syscall` under `KLOCK`.
+    let seccomp_ok = match seccomp_checked {
+        Some(ok) => ok,
+        None => !sigs::seccomp_on() || sigs::seccomp_allows(regs.raw, &regs.a, pc as u64, compat),
+    };
+    if !seccomp_ok {
         return None;
     }
     let call = gex_kernel::syscalls::free_class_of(&gm, regs, compat)?;
-    // Binder ioctls run through Kernel::binder_ioctl (which parks and retries).
-    if call.number() == nr::IOCTL {
-        let fd = call.args()[0] as i32;
-        let own_fds = sigs::home().and_then(|h| h.thread_fs_files(ctx_addr));
-        let fds = match own_fds.as_deref() {
-            Some(t) => Some(t),
-            None => fds_free(),
-        };
-        if fds.is_some_and(|t| t.get(fd).is_ok_and(|f| Arc::clone(&f.handle).as_binder().is_some())) {
-            return None;
-        }
-    }
     // Its process has exited under it (as the full call): the thread goes,
     // without the call.
     if exited() {
@@ -17378,14 +17413,15 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
             3
         }
         FreeOutcome::SpawnThread { ctx_addr, tid } => thread_made(tid, ctx_addr, pc as u64),
-        FreeOutcome::Blocking(op, restore_sigmask) => park_free(op, restore_sigmask, pc as u64),
+        FreeOutcome::Blocking(op, restore_sigmask) => park_free(op, restore_sigmask, None, pc as u64),
+        FreeOutcome::BlockingBinder(op, binder_fd) => park_free(op, None, Some(binder_fd), pc as u64),
         // A wasm32 program's sigreturn put back a call its handler
         // interrupted: that call, made now as a syscall of its own (without
         // the lock if it is a class call, as any other).
         FreeOutcome::Again => {
             let regs = gex_kernel::syscalls::call_regs(&gm, ctx_addr, compat);
             let slot_nr = gm.read_u64(ctx_addr + ctx::SYSCALL_NR as u64).unwrap_or(u64::MAX);
-            return free_syscall(ctx, pc, mapped, compat, regs, slot_nr);
+            return free_syscall(ctx, pc, mapped, compat, regs, slot_nr, None);
         }
     })
     .inspect(|_| gex_kernel::phase::mark(11))
@@ -17395,7 +17431,7 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
 /// the wait goes into the thread's own run state, and the scheduler's first
 /// turn is made here (`FIRST_PICK`), as the locked `Blocking` arm makes it
 /// under its take. `gex_syscall`'s stop value.
-fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> i32 {
+fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, binder_fd: Option<i32>, pc: u64) -> i32 {
     let mut op = op.slowed();
     let waiting = match &mut op {
         gex_kernel::BlockOp::ReadStream { handle, .. } => {
@@ -17474,7 +17510,7 @@ fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, pc: u64) -> 
         r.pc = pc + gex_abi::SYSCALL_INST_BYTES;
         r.waiting = r.park_as(waiting);
         r.blocked_on = Some(op);
-        r.owed = Owed { restore_sigmask, write_blocked, reissue, binder_fd: None };
+        r.owed = Owed { restore_sigmask, write_blocked, reissue: reissue || binder_fd.is_some(), binder_fd };
     }
     waitq::begin_turn();
     // The compositor first, as the locked turn pumps it (`schedule`): this is
@@ -22453,6 +22489,25 @@ fn track_dense(j: &mut Jit, d: &gex_emit::dense::Section) {
     j.dense_live.insert(d.base, (d.span(), pages.len() as u32));
 }
 
+/// Append `range` to `j.registry_dense` and keep `j.registry_dense_by_base`
+/// sorted by `(base, reg_idx)` for O(log N) lookup in `gex_dense_owner` and
+/// `dense_die`.
+fn push_registry_dense(j: &mut Jit, range: (u32, u32)) {
+    let reg_idx = j.registry_dense.len() as u32;
+    j.registry_dense.push(range);
+    let (base, n) = range;
+    if n == 0 {
+        return;
+    }
+    let entry = (base, base.saturating_add(n), reg_idx);
+    if j.registry_dense_by_base.last().map_or(true, |&(b, _, idx)| (b, idx) <= (base, reg_idx)) {
+        j.registry_dense_by_base.push(entry);
+    } else {
+        let pos = j.registry_dense_by_base.partition_point(|&(b, _, idx)| (b, idx) <= (base, reg_idx));
+        j.registry_dense_by_base.insert(pos, entry);
+    }
+}
+
 /// A runtime module none of whose pages is live any more: no dispatch can
 /// reach it. The registry forgets it (a joining Worker does not instantiate
 /// it, and a catch-up miss does not find it), and it is listed for every
@@ -22461,7 +22516,10 @@ fn dense_die(j: &mut Jit, base: u32, n: u32) {
     j.dense_dead.push((base, n));
     DENSE_DEAD.store(j.dense_dead.len() as u32, std::sync::atomic::Ordering::Release);
     j.module_dense.remove(&base);
-    if let Some(i) = j.registry_dense.iter().rposition(|&(b, _)| b == base) {
+    let pos = j.registry_dense_by_base.partition_point(|&(b, _, _)| b <= base);
+    if pos > 0 && j.registry_dense_by_base[pos - 1].0 == base {
+        let (_, _, reg_idx) = j.registry_dense_by_base.remove(pos - 1);
+        let i = reg_idx as usize;
         #[cfg(feature = "shared-memory")]
         REGISTRY_BYTES.fetch_sub(j.registry[i].len() as u64, std::sync::atomic::Ordering::Relaxed);
         j.registry[i] = Vec::new();
@@ -23797,7 +23855,7 @@ pub extern "C" fn gex_jit_installed() {
                 regview::publish_module(j.registry.len(), Vec::<u8>::new().as_ptr() as u32, len, Some(off), key);
                 j.registry.push(Vec::new());
                 j.registry_ext.push(Some((off, len, key)));
-                j.registry_dense.push(done.dense.as_ref().map_or((0, 0), |d| (d.base, d.span())));
+                push_registry_dense(j, done.dense.as_ref().map_or((0, 0), |d| (d.base, d.span())));
                 j.store_grace.push_back(done.wasm);
                 if j.store_grace.len() > STORE_GRACE {
                     j.store_grace.pop_front();
@@ -23815,7 +23873,7 @@ pub extern "C" fn gex_jit_installed() {
             regview::publish_module(j.registry.len(), wasm.as_ptr() as u32, wasm.len() as u32, None, done.key);
             j.registry.push(wasm);
             j.registry_ext.push(None);
-            j.registry_dense.push(done.dense.as_ref().map_or((0, 0), |d| (d.base, d.span())));
+            push_registry_dense(j, done.dense.as_ref().map_or((0, 0), |d| (d.base, d.span())));
         }
         publish_pending(j);
     });

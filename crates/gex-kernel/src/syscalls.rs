@@ -8433,6 +8433,10 @@ pub enum FreeOutcome {
     /// [`SyscallOutcome::Blocking`]; with the mask to put back when the wait
     /// is over (the poll family's own mask: `Kernel::restore_sigmask`).
     Blocking(BlockOp, Option<u64>),
+    /// A binder `ioctl` parked waiting for incoming transactions/replies on
+    /// descriptor `i32`: reissued on wake, or `BinderFile::interrupted` if
+    /// ended by a signal (`EINTR`).
+    BlockingBinder(BlockOp, i32),
     /// The machine has been halted, or the call ends the process
     /// (`exit_group`, the last thread's `exit`): it ends with this status.
     Exit(i32),
@@ -11060,6 +11064,7 @@ pub fn free_call(f: &Free<'_>, m: &mut GuestMem<'_>, ctx_addr: u64, call: FreeCa
     flush_perms(f.map.mem, m, f.pid);
     match out {
         FreeOutcome::Blocking(op, mask) if tags == crate::Tags::All => FreeOutcome::Blocking(op.untagged(), mask),
+        FreeOutcome::BlockingBinder(op, fd) if tags == crate::Tags::All => FreeOutcome::BlockingBinder(op.untagged(), fd),
         out => out,
     }
 }
@@ -11140,18 +11145,47 @@ fn free_call_untagged(f: &Free<'_>, m: &mut GuestMem<'_>, ctx_addr: u64, call: F
         }
         r
     } else if n == nr::IOCTL {
-        let r = match pty_peer_ioctl(f.io.fds, &f.path, a[0] as i32, a[1], a[2]) {
-            Some(r) => r,
-            None => {
-                if f.io.hands_over_buffers(a[0] as i32, a[1]) {
-                    f.map.flush_all_shared(m);
-                    let r = f.io.ioctl(m, f.procs, f.tty, a[0] as i32, a[1], a[2]);
-                    if let Ok(file) = f.io.fds.get(a[0] as i32) {
-                        f.map.refresh_shared_of(m, &file.handle);
+        let fd = a[0] as i32;
+        let binder = f.io.fds.get(fd).ok().and_then(|file| {
+            let nb = file.flags() & crate::fs::oflags::O_NONBLOCK != 0;
+            Arc::clone(&file.handle).as_binder().map(|b| (b, nb))
+        });
+        let r = if let Some((binder, nonblock)) = binder {
+            let handing = |m: &GuestMem<'_>, of: &Arc<crate::file::OpenFile>| f.map.flush_file(m, of);
+            let cx = crate::binder::Caller {
+                pid: f.pid,
+                tid: f.futex.tid as i32,
+                euid: f.creds.uid(),
+                fds: f.io.fds,
+                nonblock,
+                clock: f.futex.clock,
+                secid: Some(f.creds.sec()[crate::selinux::procattr::CURRENT]),
+                handing: Some(&handing),
+            };
+            const BINDER_WRITE_READ: u64 = 0xc030_6201;
+            if a[1] & 0xffff_ffff == BINDER_WRITE_READ && m.read_u64(a[2]).is_ok_and(|sz| sz > 0) {
+                f.map.flush_buffers(m);
+            }
+            match binder.ioctl(&cx, m, a[1], a[2]) {
+                crate::binder::Outcome::Wait(waiter) => {
+                    return FreeOutcome::BlockingBinder(BlockOp::AcceptWait { socket: waiter }, fd);
+                }
+                crate::binder::Outcome::Done(r) => r,
+            }
+        } else {
+            match pty_peer_ioctl(f.io.fds, &f.path, fd, a[1], a[2]) {
+                Some(r) => r,
+                None => {
+                    if f.io.hands_over_buffers(fd, a[1]) {
+                        f.map.flush_all_shared(m);
+                        let r = f.io.ioctl(m, f.procs, f.tty, fd, a[1], a[2]);
+                        if let Ok(file) = f.io.fds.get(fd) {
+                            f.map.refresh_shared_of(m, &file.handle);
+                        }
+                        r
+                    } else {
+                        f.io.ioctl(m, f.procs, f.tty, fd, a[1], a[2])
                     }
-                    r
-                } else {
-                    f.io.ioctl(m, f.procs, f.tty, a[0] as i32, a[1], a[2])
                 }
             }
         };

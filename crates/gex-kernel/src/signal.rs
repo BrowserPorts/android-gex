@@ -803,6 +803,37 @@ impl ThreadSig {
         self.seccomp_mode.store(mode, Ordering::Release);
     }
 
+    /// Whether this thread's seccomp state allows a syscall with raw number
+    /// `raw`, arguments `a`, instruction pointer `pc`, and audit architecture
+    /// `arch` (`Verdict::Allow`, covering `SECCOMP_RET_ALLOW` and
+    /// `SECCOMP_RET_LOG`). Evaluated under this thread's own `seccomp` mutex
+    /// without cloning the shared `Arc<Filter>`, avoiding cross-thread
+    /// refcount cacheline contention. Any non-Allow verdict returns `false`
+    /// so the caller can take the full kernel path for `ERRNO`/`SIGSYS`/kill.
+    pub fn seccomp_allows(&self, raw: u64, a: &[u64; 6], pc: u64, arch: u32) -> bool {
+        use crate::seccomp as sc;
+        let mode = self.seccomp_mode();
+        if mode == sc::MODE_DISABLED {
+            return true;
+        }
+        if mode == sc::MODE_STRICT {
+            return sc::strict_allows(raw, arch);
+        }
+        let guard = self.seccomp.lock();
+        if guard.mode == sc::MODE_DISABLED {
+            return true;
+        }
+        if guard.mode == sc::MODE_STRICT {
+            return sc::strict_allows(raw, arch);
+        }
+        let Some(ref filter) = guard.filter else {
+            return true;
+        };
+        let nr = if arch == sc::AUDIT_ARCH_I386 { raw as u32 as i32 } else { raw as i32 };
+        let data = sc::Data { nr, arch, ip: pc, args: *a };
+        sc::verdict(sc::run(filter, &data), false) == sc::Verdict::Allow
+    }
+
     /// What the thread has set with `prctl`.
     pub fn prctl(&self) -> crate::prctl::Task {
         *self.prctl.lock()
