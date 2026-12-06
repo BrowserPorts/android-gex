@@ -981,16 +981,40 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
   }
 }
 
+const workerOptions = (() => {
+  const opts = {};
+  // GEX_CPU_PROF=<dir>: write a V8 CPU profile per Worker, to see where the
+  // guest's time actually goes (which translated library functions, JS
+  // overhead, GC). Off by default -- it slows the run and writes a file each.
+  if (process.env.GEX_CPU_PROF) {
+    opts.execArgv = ['--cpu-prof', '--cpu-prof-dir', process.env.GEX_CPU_PROF, '--cpu-prof-interval', '2000'];
+  }
+  const limits = {};
+  // GEX_WORKER_YOUNG_MB=<n>: cap each Worker's V8 young generation in MiB
+  // (default 4; 0 = Node default). Node's default 16-32 MiB semi-space per
+  // Worker costs 8-16 GiB of RSS across 500+ Android guest threads.
+  const youngRaw = process.env.GEX_WORKER_YOUNG_MB;
+  const parsedYoung = youngRaw === undefined || youngRaw === '' ? 4 : Number(youngRaw);
+  const youngMb = Number.isFinite(parsedYoung) && parsedYoung >= 0 ? parsedYoung : 4;
+  if (youngMb > 0) {
+    limits.maxYoungGenerationSizeMb = youngMb;
+  }
+  // GEX_WORKER_STACK_MB=<n>: each Worker's stack, in MiB (Node's default
+  // is larger than a browser's), to see code that runs out of it here.
+  if (process.env.GEX_WORKER_STACK_MB) {
+    const stackMb = Number(process.env.GEX_WORKER_STACK_MB);
+    if (Number.isFinite(stackMb) && stackMb > 0) {
+      limits.stackSizeMb = stackMb;
+    }
+  }
+  if (Object.keys(limits).length > 0) {
+    opts.resourceLimits = limits;
+  }
+  return Object.keys(opts).length > 0 ? opts : undefined;
+})();
+
 const host = new ProcessHost({
-  makeWorker: SINGLE ? () => new FiberWorker() : () => new Worker(new URL('./worker.mjs', import.meta.url),
-    // GEX_CPU_PROF=<dir>: write a V8 CPU profile per Worker, to see where the
-    // guest's time actually goes (which translated library functions, JS
-    // overhead, GC). Off by default -- it slows the run and writes a file each.
-    process.env.GEX_CPU_PROF
-      ? { execArgv: ['--cpu-prof', '--cpu-prof-dir', process.env.GEX_CPU_PROF, '--cpu-prof-interval', '2000'] }
-      // GEX_WORKER_STACK_MB=<n>: each Worker's stack, in MiB (Node's default
-      // is larger than a browser's), to see code that runs out of it here.
-      : (process.env.GEX_WORKER_STACK_MB ? { resourceLimits: { stackSizeMb: Number(process.env.GEX_WORKER_STACK_MB) } } : undefined)),
+  makeWorker: SINGLE ? () => new FiberWorker() : () => new Worker(new URL('./worker.mjs', import.meta.url), workerOptions),
   shim: shimWasm,
   guest: guestWasm,
   kernel,

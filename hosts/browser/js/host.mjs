@@ -1111,173 +1111,207 @@ export class ProcessHost {
     if (this.#restored) return { refused: SNAP_RESTORED, stopMs: 0 };
     const st = this.#stacks;
     if (!this.#kernel?.memory || !st?.snapWord) throw new Error('snapshot: no global kernel with a snapshot word');
-    // Spares hold no thread: let go rather than stopped (one waits for its
-    // thread in JS, not at the snapshot word). Their processes start new
-    // ones as their next threads come, restored ones too (`atThread`).
-    const spares = this.#spares.splice(0);
-    for (const sp of spares) this.#letSpareGo(sp);
-    const t00 = performance.now();
-    while (spares.some((sp) => this.#workers.has(sp.ref.key)) && performance.now() - t00 < timeout) await new Promise((r) => setTimeout(r, 10));
-    if (this.#pending.size) return { refused: `still starting: ${[...this.#pending.keys()].join(' ')}`, stopMs: 0 };
-    const want = [...this.#workers.keys()].map(String);
-    const parked = new Map();
-    const words = new Int32Array(this.#kernel.memory.buffer);
-    const wake = () => {
-      const base = st.wsAddr >>> 2;
-      for (let i = 0; i < st.wsCount; i++) {
-        Atomics.add(words, base + i, 1);
-        Atomics.notify(words, base + i);
-      }
-    };
-    const t0 = performance.now();
-    let timer;
-    const all = new Promise((res) => {
-      this.#snapWait = { parked, check: () => { if (want.every((k) => parked.has(k))) res(true); } };
-      timer = setTimeout(() => res(false), timeout);
-    });
-    Atomics.store(words, st.snapWord >>> 2, 1);
-    wake();
-    this.#snapWait.check();
-    const ok = await all;
-    // when the session stopped, on the clock every Worker shares
-    // (`hostNowNs`): a restored one skips the time since
-    const at = snapNow();
-    clearTimeout(timer);
-    this.#snapWait = null;
-    const stopMs = performance.now() - t0;
-    const release = () => {
-      if (st.extents) for (let i = 0; i < 4; i++) Atomics.store(words, (st.extents >>> 2) + i, 0);
-      Atomics.store(words, st.snapWord >>> 2, 0);
-      Atomics.notify(words, st.snapWord >>> 2);
-      wake();
-    };
-    if (!ok) {
-      release();
-      return { refused: `not stopped: ${want.filter((k) => !parked.has(k)).join(' ')}`, stopMs };
-    }
-    let settled = false;
+    if (this.#snapping) return { refused: 'snapshot already in progress', stopMs: 0 };
+    this.#snapping = true;
     try {
-      // Elect one primary thread per live pid (preferring the main Worker
-      // `!k.includes(':')`, falling back to any surviving thread if the main
-      // thread exited) and one Phase-2 mem64 dirty-run scanner per mem64 pid.
-      const electedMain = new Map();
-      const scannerKeyOfPid = new Map();
-      for (const key of want) {
-        const m = parked.get(key);
-        if (!m || m.fjitHelper) continue;
-        const pid = Number(key.split(':')[0]);
-        const isMain = !key.includes(':');
-        if (!electedMain.has(pid) || isMain) electedMain.set(pid, key);
-        if (m.canScan64 && (!scannerKeyOfPid.has(pid) || isMain)) {
-          scannerKeyOfPid.set(pid, key);
+      // Spares hold no thread: let go rather than stopped (one waits for its
+      // thread in JS, not at the snapshot word). Their processes start new
+      // ones as their next threads come, restored ones too (`atThread`).
+      const spares = this.#spares.splice(0);
+      for (const sp of spares) this.#letSpareGo(sp);
+      const t00 = performance.now();
+      while (spares.some((sp) => this.#workers.has(sp.ref.key)) && performance.now() - t00 < timeout) await new Promise((r) => setTimeout(r, 10));
+      if (this.#pending.size) return { refused: `still starting: ${[...this.#pending.keys()].join(' ')}`, stopMs: 0 };
+      const live = () => [...this.#workers.keys()].map(String);
+      const parked = new Map();
+      const words = new Int32Array(this.#kernel.memory.buffer);
+      const wake = () => {
+        const base = st.wsAddr >>> 2;
+        for (let i = 0; i < st.wsCount; i++) {
+          Atomics.add(words, base + i, 1);
+          Atomics.notify(words, base + i);
         }
-      }
-      // Phase 2: while every thread of every process is parked and quiescent,
-      // ask each mem64 process's elected Worker to report its dirty ranges via
-      // `gex_image_runs64` so `snapTake` never touches clean high-arena pages.
-      const scanners = [...scannerKeyOfPid.values()];
-      const scanRuns = new Map();
-      if (scanners.length) {
-        if (this.#snapScanTable) {
-          const maxPairs = (this.#snapScanTable.length - 1) >>> 1;
-          const n = Math.min(scanners.length, maxPairs);
-          for (let i = 0; i < n; i++) {
-            const k = scanners[i], m = parked.get(k);
-            const pid = Number(k.split(':')[0]);
-            Atomics.store(this.#snapScanTable, 1 + i * 2, (m.pid || pid) | 0);
-            Atomics.store(this.#snapScanTable, 2 + i * 2, (m.tid ?? 0) | 0);
-          }
-          Atomics.store(this.#snapScanTable, 0, n);
-        }
-        let scanTimer;
-        const scanOk = await new Promise((res) => {
-          this.#snapRunsWait = {
-            runs: scanRuns,
-            check: () => { if (scanners.every((k) => scanRuns.has(k))) res(true); },
-          };
-          scanTimer = setTimeout(() => res(false), timeout);
-          Atomics.store(words, st.snapWord >>> 2, 2);
-          Atomics.notify(words, st.snapWord >>> 2);
-          this.#snapRunsWait.check();
-        });
-        clearTimeout(scanTimer);
-        this.#snapRunsWait = null;
-        if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
-        if (!scanOk) {
-          settled = true;
-          release();
-          return { refused: `dirty-run scan timed out: ${scanners.filter((k) => !scanRuns.has(k)).join(' ')}`, stopMs };
-        }
-      }
-      // The kernel's pages that still hold a source's bytes (the page's
-      // bundle, its lazy files' chunks), by reference; the rest copied.
-      const kb = this.#kernel.memory.buffer;
-      const byRef = snapRefs(kb, snapExtents(kb, st.extents), sources);
-      const kernel = snapTake(kb, byRef.skip);
-      kernel.refs = byRef.refs;
-      kernel.sources = byRef.sources;
-      for (const [at, bytes] of kernel.runs) {
-        const dv = new DataView(bytes.buffer);
-        if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
-        if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
-      }
-      const memories = new Map(), stores = new Map(), maxPages = {}, procMem64 = {};
-      const threads = [];
-      for (const key of want) {
-        const m = parked.get(key);
-        if (m.fjitHelper) continue;
-        const pid = Number(key.split(':')[0]);
-        if (!memories.has(pid)) {
-          const sk = scannerKeyOfPid.get(pid);
-          const dirty = sk ? (scanRuns.get(sk) ?? null) : null;
-          memories.set(pid, snapTake(m.memory.buffer, null, dirty));
-          maxPages[pid] = m.maxPages;
-          procMem64[pid] = m.mem64 ?? this.#mem64(pid);
-          if (m.moduleStore) {
-            const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
-            stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
-          }
-        }
-        threads.push({
-          key,
-          pid,
-          tid: m.tid,
-          pc: m.entry,
-          sp: m.start,
-          ctx: m.ctx ?? 0n,
-          mode: m.mode ?? 'wasmprog',
-          main: key === electedMain.get(pid),
-        });
-      }
-      const meta = {
-        version: 2,
-        mem64: !!this.#extra?.mem64,
-        procMem64,
-        stacks: { ...st },
-        threads,
-        maxPages,
-        flavourOf: [...this.#flavourOf],
-        at,
-        // what the references are to (`restore` takes only the same)
-        bundle: kernel.refs.length ? sources.id ?? null : null,
-        door: this.#door ? { ...this.#door, memory: undefined, module: undefined } : null,
       };
-      const copyMs = performance.now() - t0 - stopMs;
-      // Capture host-side resources (gfxstream, DMA, PageFs handles, /gexdata)
-      // while every Worker is still parked so host and guest state stay atomic.
-      if (onParked) await onParked();
-      settled = true;
-      if (resume) release();
-      else this.stop();
-      return { kernel, memories, stores, meta, stopMs, copyMs };
-    } finally {
-      if (!settled) {
-        if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
+      const t0 = performance.now();
+      let timer;
+      const all = new Promise((res) => {
+        this.#snapWait = {
+          parked,
+          check: () => {
+            if (this.#pending.size === 0 && this.#spares.length === 0 && live().every((k) => parked.has(k))) res(true);
+          },
+        };
+        timer = setTimeout(() => res(false), timeout);
+      });
+      Atomics.store(words, st.snapWord >>> 2, 1);
+      wake();
+      this.#snapWait.check();
+      const ok = await all;
+      // when the session stopped, on the clock every Worker shares
+      // (`hostNowNs`): a restored one skips the time since
+      const at = snapNow();
+      clearTimeout(timer);
+      this.#snapWait = null;
+      const stopMs = performance.now() - t0;
+      const release = () => {
+        if (st.extents) for (let i = 0; i < 4; i++) Atomics.store(words, (st.extents >>> 2) + i, 0);
+        Atomics.store(words, st.snapWord >>> 2, 0);
+        Atomics.notify(words, st.snapWord >>> 2);
+        wake();
+      };
+      if (!ok) {
+        release();
+        const missing = live().filter((k) => !parked.has(k));
+        const pending = [...this.#pending.keys()].map(String);
+        const why = [
+          missing.length ? `not stopped: ${missing.join(' ')}` : '',
+          pending.length ? `still starting: ${pending.join(' ')}` : '',
+        ].filter(Boolean).join('; ') || 'timed out';
+        return { refused: why, stopMs };
+      }
+      // Snapshot the actual live Worker set at quiescence so any thread or
+      // process spawned mid-stop is included and exited ones are omitted.
+      // Re-verify quiescence in case a Worker appeared between `res(true)` and
+      // this continuation so we never dereference an unparked entry.
+      const want = live();
+      if (this.#pending.size > 0 || this.#spares.length > 0 || want.some((k) => !parked.has(k))) {
+        release();
+        const missing = want.filter((k) => !parked.has(k));
+        const pending = [...this.#pending.keys()].map(String);
+        const why = [
+          missing.length ? `not stopped: ${missing.join(' ')}` : '',
+          pending.length ? `still starting: ${pending.join(' ')}` : '',
+          this.#spares.length ? `spares active: ${this.#spares.length}` : '',
+        ].filter(Boolean).join('; ') || 'quiescence lost';
+        return { refused: why, stopMs };
+      }
+      let settled = false;
+      try {
+        // Elect one primary thread per live pid (preferring the main Worker
+        // `!k.includes(':')`, falling back to any surviving thread if the main
+        // thread exited) and one Phase-2 mem64 dirty-run scanner per mem64 pid.
+        const electedMain = new Map();
+        const scannerKeyOfPid = new Map();
+        for (const key of want) {
+          const m = parked.get(key);
+          if (!m || m.fjitHelper) continue;
+          const pid = Number(key.split(':')[0]);
+          const isMain = !key.includes(':');
+          if (!electedMain.has(pid) || isMain) electedMain.set(pid, key);
+          if (m.canScan64 && (!scannerKeyOfPid.has(pid) || isMain)) {
+            scannerKeyOfPid.set(pid, key);
+          }
+        }
+        // Phase 2: while every thread of every process is parked and quiescent,
+        // ask each mem64 process's elected Worker to report its dirty ranges via
+        // `gex_image_runs64` so `snapTake` never touches clean high-arena pages.
+        const scanners = [...scannerKeyOfPid.values()];
+        const scanRuns = new Map();
+        if (scanners.length) {
+          if (this.#snapScanTable) {
+            const maxPairs = (this.#snapScanTable.length - 1) >>> 1;
+            const n = Math.min(scanners.length, maxPairs);
+            for (let i = 0; i < n; i++) {
+              const k = scanners[i], m = parked.get(k);
+              const pid = Number(k.split(':')[0]);
+              Atomics.store(this.#snapScanTable, 1 + i * 2, (m.pid || pid) | 0);
+              Atomics.store(this.#snapScanTable, 2 + i * 2, (m.tid ?? 0) | 0);
+            }
+            Atomics.store(this.#snapScanTable, 0, n);
+          }
+          let scanTimer;
+          const scanOk = await new Promise((res) => {
+            this.#snapRunsWait = {
+              runs: scanRuns,
+              check: () => { if (scanners.every((k) => scanRuns.has(k))) res(true); },
+            };
+            scanTimer = setTimeout(() => res(false), timeout);
+            Atomics.store(words, st.snapWord >>> 2, 2);
+            Atomics.notify(words, st.snapWord >>> 2);
+            this.#snapRunsWait.check();
+          });
+          clearTimeout(scanTimer);
+          this.#snapRunsWait = null;
+          if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
+          if (!scanOk) {
+            settled = true;
+            release();
+            return { refused: `dirty-run scan timed out: ${scanners.filter((k) => !scanRuns.has(k)).join(' ')}`, stopMs };
+          }
+        }
+        // The kernel's pages that still hold a source's bytes (the page's
+        // bundle, its lazy files' chunks), by reference; the rest copied.
+        const kb = this.#kernel.memory.buffer;
+        const byRef = snapRefs(kb, snapExtents(kb, st.extents), sources);
+        const kernel = snapTake(kb, byRef.skip);
+        kernel.refs = byRef.refs;
+        kernel.sources = byRef.sources;
+        for (const [at, bytes] of kernel.runs) {
+          const dv = new DataView(bytes.buffer);
+          if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
+          if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
+        }
+        const memories = new Map(), stores = new Map(), maxPages = {}, procMem64 = {};
+        const threads = [];
+        for (const key of want) {
+          const m = parked.get(key);
+          if (m.fjitHelper) continue;
+          const pid = Number(key.split(':')[0]);
+          if (!memories.has(pid)) {
+            const sk = scannerKeyOfPid.get(pid);
+            const dirty = sk ? (scanRuns.get(sk) ?? null) : null;
+            memories.set(pid, snapTake(m.memory.buffer, null, dirty));
+            maxPages[pid] = m.maxPages;
+            procMem64[pid] = m.mem64 ?? this.#mem64(pid);
+            if (m.moduleStore) {
+              const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
+              stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
+            }
+          }
+          threads.push({
+            key,
+            pid,
+            tid: m.tid,
+            pc: m.entry,
+            sp: m.start,
+            ctx: m.ctx ?? 0n,
+            mode: m.mode ?? 'wasmprog',
+            main: key === electedMain.get(pid),
+          });
+        }
+        const meta = {
+          version: 2,
+          mem64: !!this.#extra?.mem64,
+          procMem64,
+          stacks: { ...st },
+          threads,
+          maxPages,
+          flavourOf: [...this.#flavourOf],
+          at,
+          // what the references are to (`restore` takes only the same)
+          bundle: kernel.refs.length ? sources.id ?? null : null,
+          door: this.#door ? { ...this.#door, memory: undefined, module: undefined } : null,
+        };
+        const copyMs = performance.now() - t0 - stopMs;
+        // Capture host-side resources (gfxstream, DMA, PageFs handles, /gexdata)
+        // while every Worker is still parked so host and guest state stay atomic.
+        if (onParked) await onParked();
+        settled = true;
         if (resume) release();
         else this.stop();
+        return { kernel, memories, stores, meta, stopMs, copyMs };
+      } finally {
+        if (!settled) {
+          if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
+          if (resume) release();
+          else this.stop();
+        }
       }
+    } finally {
+      this.#snapping = false;
     }
   }
+  #snapping = false;
   #snapWait = null;
   #snapRunsWait = null;
 
@@ -1789,6 +1823,7 @@ export class ProcessHost {
    *  offered (`threadSpare`): it instantiates the process's modules and
    *  waits (`Gex#adoptThread`). The page's oldest spare goes past SPARE_MAX. */
   #startSpare(proc) {
+    if (this.#snapping) return;
     const rec = this.#spareRec.get(proc);
     if (!rec) return;
     const key = `${proc}:spare${++this.#spareSeq}`;
@@ -1846,6 +1881,7 @@ export class ProcessHost {
    *  has another program now, PARKED_MAX of its Workers wait already, or
    *  this one has run REUSE_MAX threads): it is let go and ends as before. */
   #park(proc, key, w, gen) {
+    if (this.#snapping) return false;
     const rec = this.#spareRec.get(proc);
     const ref = this.#refOf.get(w);
     const ran = (w[THREADS_RUN] ?? 1) + 1;
@@ -1915,6 +1951,7 @@ export class ProcessHost {
 
   #releaseNow(key, w, reuse = false) {
     this.#workers.delete(key);
+    this.#snapWait?.parked.delete(String(key));
     // A spare that ended without a thread (let go, or its start failed).
     const at = this.#spares.findIndex((x) => x.w === w);
     if (at >= 0) this.#spares.splice(at, 1);
@@ -1962,6 +1999,7 @@ export class ProcessHost {
     const reused = reuse && !this.#foreign(key) && this.#giveBack(w);
     if (!left.length) this.#flavourOf.delete(Number(proc));
     if (!reused) w.terminate();
+    this.#snapWait?.check();
     // Periodically collect on the main thread so dead WebAssembly.Memorys and
     // NativeModules dropped above are reclaimed promptly.
     if (!left.length && (++this.#endedCount & 7) === 0) globalThis.gc?.();
@@ -2061,6 +2099,7 @@ export class ProcessHost {
         }
         const msg = this.#pending.get(pid);
         this.#pending.delete(pid);
+        this.#snapWait?.check();
         narrate(`[host] pid ${pid}: ready, ${msg ? `sending ${msg.kind}` : 'NOTHING HELD'}`);
         if (msg) {
           // Awaited: compiling the shim cannot be synchronous in a browser.
