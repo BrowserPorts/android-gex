@@ -3424,8 +3424,10 @@ export class Gex {
     }
     const e = this.#shim.exports;
     // A thread joins its process's numbering; a forked child decides once its
-    // kernel exists (`adoptProcess`).
+    // kernel exists (`adoptProcess`). Preserve `dense` in `#opts` so a thread
+    // or restored process that later forks passes its dense numbering on.
     this.#dense = !!e.gex_dense_on?.() && !!this.#guest.exports.blocks;
+    if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
     this.#entriesInit();
     this.#offerToFill(this.#guest);
     _at('offerToFill done, catchUp');
@@ -4672,7 +4674,8 @@ export class Gex {
     // Gone before its Worker came up: the process exec'd (the other threads go
     // with the old program) or ended. Nothing to run, and nothing wrong.
     if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true };
-    if (thread.procOpts) this.#opts = thread.procOpts;
+    if (thread.procOpts) this.#opts = { ...thread.procOpts };
+    if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
     const pr = Number(thread.parkReport ?? thread.procOpts?.parkReport ?? globalThis.GEX_PARK_REPORT ?? globalThis.process?.env?.GEX_PARK_REPORT ?? 0);
     if (pr > 0) this.#shim.exports.gex_set_park_report?.(pr >>> 0);
     // Nothing of the process's to set: its ABI, start time and decode mode
@@ -4731,7 +4734,8 @@ export class Gex {
     }
     if (!entry) throw new Error(`snapshot: process has no thread ${thread.tid}`);
     this.#execGen = this.#committedExecGen();
-    if (thread.procOpts) this.#opts = thread.procOpts;
+    if (thread.procOpts) this.#opts = { ...thread.procOpts };
+    if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
     const pr = Number(thread.parkReport ?? thread.procOpts?.parkReport ?? globalThis.GEX_PARK_REPORT ?? globalThis.process?.env?.GEX_PARK_REPORT ?? 0);
     if (thread.snapReset) e.gex_set_park_report?.(pr > 0 ? (pr >>> 0) : 0);
     else if (pr > 0) e.gex_set_park_report?.(pr >>> 0);

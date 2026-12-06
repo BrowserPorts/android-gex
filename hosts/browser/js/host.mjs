@@ -1110,7 +1110,8 @@ export class ProcessHost {
   async snapshot({ timeout = 10000, resume = true, sources = null, onParked = null } = {}) {
     if (this.#restored) return { refused: SNAP_RESTORED, stopMs: 0 };
     const st = this.#stacks;
-    if (!this.#kernel?.memory || !st?.snapWord) throw new Error('snapshot: no global kernel with a snapshot word');
+    if (!this.#kernel?.memory || (st && !st.snapWord)) throw new Error('snapshot: no global kernel with a snapshot word');
+    if (!st) return { refused: 'kernel not ready', stopMs: 0 };
     if (this.#snapping) return { refused: 'snapshot already in progress', stopMs: 0 };
     this.#snapping = true;
     try {
