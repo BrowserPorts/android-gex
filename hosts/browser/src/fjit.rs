@@ -421,9 +421,10 @@ pub(crate) fn on_retire(ranges: &[(u64, u64)]) {
 /// is the one that would have run the code, and the miss path publishes as
 /// it always has.
 static CODE_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// The latest retirements: (epoch after it, first page, end page), in
-/// dispatch pages of either mode, at most `RETIRED_KEPT` of them.
-static RETIRED: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+/// The latest retirements: `(evicted_epoch, queue)` where `evicted_epoch` is
+/// the highest epoch dropped from the front when the queue exceeded
+/// `RETIRED_KEPT`, and each entry is `(epoch, first_page, end_page)`.
+static RETIRED: Mutex<(u64, VecDeque<(u64, u64, u64)>)> = Mutex::new((0, VecDeque::new()));
 const RETIRED_KEPT: usize = 512;
 
 /// Pages `[lo, hi)` (dispatch pages) lost their translations: unmapped or
@@ -435,25 +436,38 @@ pub(crate) fn code_changed(lo: u64, hi: u64) {
     if !on() {
         return;
     }
-    let mut r = lock(&RETIRED);
+    let mut guard = lock(&RETIRED);
     let e = CODE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    if r.len() >= RETIRED_KEPT {
-        r.pop_front();
+    // Coalesce back-to-back invalidations of the same page range (e.g. ART JIT
+    // flushing many 64-byte lines on one code-cache page) so bursts do not
+    // overflow `RETIRED_KEPT` and falsely drop unrelated translations.
+    if let Some(last) = guard.1.back_mut().filter(|&&mut (_, blo, bhi)| blo == lo && bhi == hi) {
+        last.0 = e;
+        return;
     }
-    r.push_back((e, lo, hi));
+    if guard.1.len() >= RETIRED_KEPT {
+        if let Some((dropped, _, _)) = guard.1.pop_front() {
+            guard.0 = guard.0.max(dropped);
+        }
+    }
+    guard.1.push_back((e, lo, hi));
 }
 
-/// Whether any of `pages` retired after `epoch`: true too when more
-/// retirements came since than are kept.
+/// Whether any of `pages` retired after `epoch`: true too when retirements
+/// newer than `epoch` were evicted from the queue.
 fn retired_since(epoch: u64, pages: &[u64]) -> bool {
     if CODE_EPOCH.load(Ordering::Acquire) == epoch {
         return false;
     }
-    let r = lock(&RETIRED);
-    if r.front().is_none_or(|&(e, _, _)| e > epoch + 1) {
+    let guard = lock(&RETIRED);
+    if guard.0 > epoch {
         return true;
     }
-    r.iter().filter(|&&(e, _, _)| e > epoch).any(|&(_, lo, hi)| pages.iter().any(|&p| p >= lo && p < hi))
+    guard
+        .1
+        .iter()
+        .filter(|&&(e, _, _)| e > epoch)
+        .any(|&(_, lo, hi)| pages.iter().any(|&p| p >= lo && p < hi))
 }
 
 /// The objects whose function starts the JIT has (`seed_mapped`): path and
@@ -532,7 +546,7 @@ fn mem_now() -> &'static [u8] {
 /// other mode).
 fn translate_root(addr: u64, alt_thread: bool) -> Option<u32> {
     let (n, made) = make(addr, alt_thread)?;
-    publish_made(n, made, false)
+    publish_made(n, made)
 }
 
 /// A translation made (`make`) and not yet published: what its publication
@@ -694,11 +708,10 @@ fn make(addr: u64, alt_thread: bool) -> Option<(u32, Made)> {
 }
 
 /// Publish module `n`, made as `made` says, into the function table: the
-/// index serving its root, or `None`. `later`: made on a helper while the
-/// guest ran on, so dropped if a page it read has retired since (the bytes it
-/// read may not be the bytes there now), its pages' directory entries
-/// written as a declined translation's are.
-fn publish_made(n: u32, made: Made, later: bool) -> Option<u32> {
+/// index serving its root, or `None`. Dropped if any page it read was retired
+/// or invalidated since `made.epoch` (its pages' directory entries are written
+/// as a declined translation's are, and `addr` is removed from `ASKED`).
+fn publish_made(n: u32, made: Made) -> Option<u32> {
     let Made { addr, funcs, checks, fresh, alt, epoch, pages } = made;
     // Mark every page read by this function-tier module as fully covered in
     // `icache_lines` BEFORE checking `retired_since` and BEFORE taking
@@ -718,11 +731,9 @@ fn publish_made(n: u32, made: Made, later: bool) -> Option<u32> {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         trace(&format!("dropped {addr:#x}: its code retired while it was translated"));
         crate::cgen::write_dirs(fresh);
-        // Asked again when hot again.
-        if later {
-            if let Some(a) = lock(&ASKED).as_mut() {
-                a.remove(&addr);
-            }
+        // Asked again when hot again (both helper and inline drops).
+        if let Some(a) = lock(&ASKED).as_mut() {
+            a.remove(&addr);
         }
         return None;
     }
@@ -1088,7 +1099,7 @@ pub extern "C" fn gex_fjit_bg_publish(n: u32, compiled: i32) -> i32 {
         crate::cgen::write_dirs(made.fresh);
         return -1;
     }
-    match publish_made(n, made, true) {
+    match publish_made(n, made) {
         Some(idx) => idx as i32,
         None => -1,
     }

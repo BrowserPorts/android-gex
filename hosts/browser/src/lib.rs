@@ -21583,12 +21583,53 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                 j.guarded_pages.remove(&p);
             }
         }
-        if let Some(snap) = pre_snap {
+        if let Some(mut snap) = pre_snap {
             let norm_page = page & !gex_abi::ALT_PAGE;
-            if !ivau_page_touched(j, ivau_seq, norm_page) {
-                j.icache_snap.insert(norm_page, snap);
-            } else {
+            if ivau_page_touched(j, ivau_seq, norm_page) {
                 j.icache_snap.remove(&norm_page);
+            } else {
+                let unit_mask = unit
+                    .page_lines
+                    .iter()
+                    .find(|&&(p, _)| p == norm_page)
+                    .map_or(0, |&(_, m)| m);
+                let prev_lines = match j.icache_lines.get(&norm_page).copied() {
+                    Some(prev) => prev,
+                    None if unit.dir_entries.iter().any(|&(dp, _)| (dp & !gex_abi::ALT_PAGE) == norm_page) => 0,
+                    None => u64::MAX,
+                };
+                if prev_lines == 0 {
+                    j.icache_snap.insert(norm_page, snap);
+                } else if let Some(old_snap) = j.icache_snap.get(&norm_page) {
+                    // Any line lifted by both an earlier unit and this one must
+                    // agree on bytes; otherwise no single snapshot vouches for
+                    // both versions, so drop the snapshot for this page.
+                    let mut both = prev_lines & unit_mask;
+                    let mut agree = true;
+                    while both != 0 {
+                        let lo = (both.trailing_zeros() as usize) * 64;
+                        if snap[lo..lo + 64] != old_snap[lo..lo + 64] {
+                            agree = false;
+                            break;
+                        }
+                        both &= both - 1;
+                    }
+                    if agree {
+                        let mut keep_old = prev_lines & !unit_mask;
+                        while keep_old != 0 {
+                            let lo = (keep_old.trailing_zeros() as usize) * 64;
+                            snap[lo..lo + 64].copy_from_slice(&old_snap[lo..lo + 64]);
+                            keep_old &= keep_old - 1;
+                        }
+                        j.icache_snap.insert(norm_page, snap);
+                    } else {
+                        j.icache_snap.remove(&norm_page);
+                    }
+                } else {
+                    // Prior lifted lines exist without a snapshot: do not
+                    // install `pre_snap` over them.
+                    j.icache_snap.remove(&norm_page);
+                }
             }
         }
         for &(p, mask) in &unit.page_lines {
@@ -22545,9 +22586,9 @@ fn retire_icache_page(addr: u64, pc: u64, force: bool) {
             .is_ok();
     with_jit_only(|j| {
         if !force {
-            // Note: a concurrent thread writing `line` before another thread's
-            // miss takes `pre_snap` can match `cur_line` here (pre-existing
-            // snapshot race, now scoped to one 64-byte line).
+            // `icache_snap` is merged per line at install (and dropped if two
+            // lifts of the same line saw different bytes), so `skip_unchanged`
+            // only fires when every lifted block on `line` saw `cur_line`.
             let skip_untouched = j.icache_lines.get(&page).is_some_and(|&mask| mask & bit == 0);
             let skip_unchanged = !skip_untouched
                 && have_line

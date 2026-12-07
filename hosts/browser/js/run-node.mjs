@@ -456,20 +456,38 @@ if (MEM64 && SHARED && kernel) {
 // GEX_SNAP_OUT=DIR GEX_SNAP_AT=TEXT: once the guest's output has said TEXT,
 // a session snapshot (`ProcessHost.snapshot`) into DIR, after
 // GEX_SNAP_DELAY_MS (200); the run then ends (status 0), or goes on with
-// GEX_SNAP_RESUME=1. GEX_SNAP_IN=DIR: the run is DIR's snapshot, restored
-// (`ProcessHost.restore`), in place of the program. A refused snapshot ends
-// the run with status 3, as does asking a restored run for one (both set).
+// GEX_SNAP_RESUME=1. Sending SIGUSR2 to the main Node process when
+// GEX_SNAP_OUT is set (and GEX_SNAP_IN is not) triggers a snapshot on demand
+// (no-op when run-node.mjs itself runs inside a Worker). GEX_SNAP_IN=DIR: the
+// run is DIR's snapshot, restored (`ProcessHost.restore`), in place of the
+// program. A refused snapshot ends the run with status 3, as does asking a
+// restored run for one (both set).
 const SNAP_OUT = process.env.GEX_SNAP_OUT, SNAP_AT = process.env.GEX_SNAP_AT, SNAP_IN = process.env.GEX_SNAP_IN;
 const SNAP_AFTER_MS = process.env.GEX_SNAP_AFTER_MS !== undefined && process.env.GEX_SNAP_AFTER_MS !== ''
   ? Number(process.env.GEX_SNAP_AFTER_MS)
   : null;
-let snapSeen = '', snapTaken = false;
+let snapSeen = '', snapTaken = false, snapAfterTimer = null;
+function runSnapTake() {
+  snapTake().catch((e) => {
+    process.stderr.write(`[gex] snapshot failed: ${e?.stack ?? e}\n`);
+    process.exit(3);
+  });
+}
+function triggerSnap() {
+  if (!SNAP_OUT || snapTaken) return;
+  snapTaken = true;
+  if (snapAfterTimer) {
+    clearTimeout(snapAfterTimer);
+    snapAfterTimer = null;
+  }
+  runSnapTake();
+}
 function snapWatch(text) {
   if (!SNAP_OUT || !SNAP_AT || snapTaken) return;
   snapSeen = (snapSeen + text).slice(-4096);
   if (!snapSeen.includes(SNAP_AT)) return;
   snapTaken = true;
-  setTimeout(snapTake, Number(process.env.GEX_SNAP_DELAY_MS ?? 200));
+  setTimeout(runSnapTake, Number(process.env.GEX_SNAP_DELAY_MS ?? 200));
 }
 const snapCpFilter = (src) => {
   try {
@@ -1539,7 +1557,10 @@ if (process.env.GEX_HOST_FORWARD && kernel) {
   }
 }
 
-let snapAfterTimer = null;
+const onSnapSignal = () => {
+  process.stderr.write('[gex] snapshot: SIGUSR2 received\n');
+  triggerSnap();
+};
 try {
   if (SNAP_IN) {
     const t0 = performance.now();
@@ -1591,11 +1612,12 @@ try {
       onRunning: (ms) => process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`),
     });
   } else {
+  if (SNAP_OUT) {
+    process.on('SIGUSR2', onSnapSignal);
+  }
   if (SNAP_OUT && !SNAP_AT && SNAP_AFTER_MS !== null && Number.isFinite(SNAP_AFTER_MS) && SNAP_AFTER_MS >= 0) {
     snapAfterTimer = setTimeout(() => {
-      if (snapTaken) return;
-      snapTaken = true;
-      snapTake();
+      triggerSnap();
     }, SNAP_AFTER_MS);
     snapAfterTimer.unref?.();
   }
@@ -1649,6 +1671,7 @@ try {
   host.stop();
 } finally {
   if (snapAfterTimer) clearTimeout(snapAfterTimer);
+  if (SNAP_OUT && !SNAP_IN) process.off('SIGUSR2', onSnapSignal);
 }
 // `process.exitCode`, not `process.exit`: the guest's output goes through
 // `process.stdout`/`process.stderr` (async when a pipe), and `process.exit`
