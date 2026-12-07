@@ -35,13 +35,13 @@ static BASE_NS: AtomicU64 = AtomicU64::new(0);
 static BASE_READ: AtomicBool = AtomicBool::new(false);
 /// What was last said to the table (of `PROC_NS`).
 static SAID_NS: AtomicU64 = AtomicU64::new(0);
-/// When the process's first Worker started, on its host clock (0: unknown).
+/// When the process's first Worker started, on the held-adjusted host clock (0: unknown).
 static STARTED_HOST_NS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// This Worker's finished busy stretches.
     static MINE_NS: Cell<u64> = const { Cell::new(0) };
-    /// When this Worker's busy stretch began (host clock), 0 while parked.
+    /// When this Worker's busy stretch began (held-adjusted host clock), 0 while parked.
     static BUSY_SINCE: Cell<u64> = const { Cell::new(0) };
     /// System calls since this Worker started, for [`tick`].
     static CALLS: Cell<u32> = const { Cell::new(0) };
@@ -87,7 +87,15 @@ pub(crate) fn bind(tid: i32) {
 }
 
 fn now() -> u64 {
-    crate::host_now_ns().max(1)
+    crate::now_ns().max(1)
+}
+
+/// Re-anchor `BUSY_SINCE` after a snapshot restore updates `MONOTONIC_HELD`
+/// so time spent waiting for release is not counted as busy CPU time.
+pub(crate) fn snap_reset() {
+    if BUSY_SINCE.with(|c| c.get()) != 0 {
+        BUSY_SINCE.with(|c| c.set(now()));
+    }
 }
 
 /// A Worker starts running: a process's first, a thread's, a fork child's.
@@ -221,7 +229,8 @@ fn say(total: u64) {
         BASE_NS.store(had, Ordering::Release);
     }
     let started = STARTED_HOST_NS.load(Ordering::Acquire);
-    let age = if started == 0 { 0 } else { now().saturating_sub(started) };
+    let scale = gex_kernel::syscalls::time_scale() as u64;
+    let age = if started == 0 { 0 } else { now().saturating_sub(started) / scale };
     home.say_usage(BASE_NS.load(Ordering::Acquire) + total, age);
 }
 

@@ -12683,6 +12683,16 @@ pub fn clocks_unsnap(r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refu
     Ok(())
 }
 
+#[cfg(target_family = "wasm")]
+static SYSTEM_CLOCK_HOST: std::sync::OnceLock<ClockFn> = std::sync::OnceLock::new();
+
+/// Register the host clock for [`system_clock`] on wasm (used by goldfish sync
+/// fences, DRM page-flip events, BPF `ktime_get_ns`, tracefs, and bluetooth).
+#[cfg(target_family = "wasm")]
+pub fn set_system_clock(f: ClockFn) {
+    let _ = SYSTEM_CLOCK_HOST.set(f);
+}
+
 pub fn system_clock() -> (u64, u32) {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -12690,9 +12700,12 @@ pub fn system_clock() -> (u64, u32) {
         (now / 1_000_000_000, (now % 1_000_000_000) as u32)
     }
     // Standing still is wrong but it is not a panic, and a host that cares
-    // replaces this.
+    // replaces this via `set_system_clock`.
     #[cfg(target_family = "wasm")]
     {
+        if let Some(f) = SYSTEM_CLOCK_HOST.get() {
+            return f();
+        }
         (0, 0)
     }
 }

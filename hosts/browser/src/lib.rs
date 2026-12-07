@@ -2780,6 +2780,8 @@ fn global_sockets() -> Option<gex_kernel::unix::Remote> {
     // processes spawned or exec'd after a snapshot restore start with the
     // right clock offset before their first clock_gettime or now_ns().
     gex_kernel::set_monotonic_held(unsafe { k_mono_held(0) });
+    gex_kernel::syscalls::set_system_clock(browser_clock);
+    gex_kernel::vfs::tmpfs::set_clock(browser_clock);
     // And one table of DNS answers: a name one process resolved means the
     // same address in the process that connects to it.
     gex_kernel::net::share_names(gex_kernel::net::SharedNames { address_for: shared_dns_addr, name_for: shared_dns_name });
@@ -8147,6 +8149,9 @@ pub unsafe extern "C" fn gex_free(ptr: u32, len: u32) {
 /// return the entry point. Zero means the image could not be loaded.
 #[no_mangle]
 pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 {
+    if unsafe { k_present() } != 0 {
+        gex_kernel::set_monotonic_held(unsafe { k_mono_held(0) });
+    }
     usage::worker_start();
     // The ELF sits in the shim's own heap, above the guest's limit, so it is
     // reached through its own pointer rather than through the guest slice.
@@ -8276,6 +8281,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     kernel.clock = browser_clock;
     // And the clock a write stamps a file with.
     gex_kernel::vfs::kmsg::set_console_sink(|s| warn_line(&format!("[kmsg] {s}\n")));
+    gex_kernel::syscalls::set_system_clock(browser_clock);
     gex_kernel::vfs::tmpfs::set_clock(browser_clock);
     kernel.net = page_net().cloned();
     {
@@ -14235,6 +14241,7 @@ pub extern "C" fn gex_snap_clock() {
         return;
     }
     gex_kernel::set_monotonic_held(unsafe { k_mono_held(0) });
+    usage::snap_reset();
 }
 
 /// This Worker's thread's id, for a snapshot's record of it.
@@ -14489,6 +14496,7 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     kernel.clock = browser_clock;
     // And the clock a write stamps a file with.
     gex_kernel::vfs::kmsg::set_console_sink(|s| warn_line(&format!("[kmsg] {s}\n")));
+    gex_kernel::syscalls::set_system_clock(browser_clock);
     gex_kernel::vfs::tmpfs::set_clock(browser_clock);
     kernel.net = page_net().cloned();
     // The dispositions, mask, umask and limits the parent had (`do_fork`'s
@@ -19039,10 +19047,17 @@ pub extern "C" fn gex_breakpoint(_ctx: i32, pc: i64, raw: i32) {
 pub extern "C" fn gex_sysreg_read(_ctx: i32, _pc: i64, reg: i32) -> i64 {
     let _pc = fault_pc(_pc);
     match reg {
-        // CNTVCT_EL0, at the frequency the lifter tells the guest CNTFRQ is,
-        // so the guest's own arithmetic on it comes out exact; less the time
-        // a restored session spent saved, as the monotonic clocks.
-        -3 => host_now_ns().wrapping_sub(gex_kernel::monotonic_held()) as i64,
+        // CNTVCT_EL0 (AArch64) / rdtsc (x86-64), at the frequency the lifter
+        // tells the guest CNTFRQ is (1 GHz), excluding snapshot pause time; on
+        // AArch64 also slowed with `GEX_TIME_SCALE` to match `CLOCK_MONOTONIC`
+        // (and native's tick rate).
+        -3 => {
+            if !gex_abi::X86 {
+                gex_kernel::clock_ns(browser_clock, 1) as i64
+            } else {
+                host_now_ns().wrapping_sub(gex_kernel::monotonic_held()) as i64
+            }
+        }
         // MIDR_EL1: a plausible Cortex-A72, the same one the native host
         // claims to be.
         -7 => 0x410f_d083,
