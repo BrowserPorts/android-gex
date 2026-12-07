@@ -58,6 +58,9 @@ if [ -z "${GEX_GL_ADDON:-}" ]; then
 fi
 
 if [ "$OS" = "Darwin" ]; then
+    # Prevent macOS's allocator from keeping and zeroing freed large blocks
+    # (such as dispatch tables across worker threads).
+    export MallocLargeCache=${MallocLargeCache:-0}
     SHIM=${GEX_METALGLDRV_SHIM:-$BUILD/shim}
     if [ -d "$SHIM" ]; then
         export DYLD_LIBRARY_PATH="$SHIM${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
