@@ -11054,8 +11054,12 @@ export class Gex {
    * good until the next such call: for a caller that
    *  compiles and installs it without yielding. */
   #registryBytes(i, scratch = false) {
-    const { ptr, len, ext } = this.#registryRow(i);
-    if (!len) return null;
+    // Re-read the row fresh: `dense_die` can clear a row without changing the
+    // registry epoch, so a memoised row could point at retired heap bytes.
+    this.#rowMemo = null;
+    const r = this.#registryRow(i);
+    const { ptr, len, ext } = r;
+    if (!len || (!ext && !ptr)) return null;
     let from;
     if (ext) {
       if (!this.#moduleStore) throw new Error(`gex: registry module ${i} is in the module store, and this Worker has none`);
@@ -11063,13 +11067,27 @@ export class Gex {
     } else {
       from = this.#bytes().subarray(ptr, ptr + len);
     }
-    if (!scratch) return from.slice();
-    if (!this.#scratch || this.#scratch.byteLength < len) {
-      this.#scratch = new ArrayBuffer(Math.max(1 << 20, 2 ** Math.ceil(Math.log2(len))));
+    let out;
+    if (!scratch) {
+      out = from.slice();
+    } else {
+      if (!this.#scratch || this.#scratch.byteLength < len) {
+        this.#scratch = new ArrayBuffer(Math.max(1 << 20, 2 ** Math.ceil(Math.log2(len))));
+      }
+      out = new Uint8Array(this.#scratch, 0, len);
+      out.set(from);
     }
-    const view = new Uint8Array(this.#scratch, 0, len);
-    view.set(from);
-    return view;
+    // Heap-held rows are cleared by `dense_die` without the JIT lock held by
+    // this reader; re-check after copying so a racing retirement drops the
+    // stale slice instead of passing freed bytes to `WebAssembly.Module`.
+    if (!ext) {
+      this.#rowMemo = null;
+      const r2 = this.#registryRow(i);
+      if (r2.ptr !== r.ptr || r2.len !== r.len || r2.ext !== r.ext || r2.keyHi !== r.keyHi || r2.keyLo !== r.keyLo) {
+        return null;
+      }
+    }
+    return out;
   }
   /** Where a synchronous install's module bytes are copied out of the
    *  registry. A copy per module would be garbage that a Worker running

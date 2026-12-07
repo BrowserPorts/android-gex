@@ -1130,12 +1130,20 @@ pub unsafe extern "C" fn k_mod_store(
     if len == 0 || m.total + len as usize > MOD_BUDGET {
         return 0;
     }
+    let mut raw = vec![0u8; dirs_len as usize];
+    if dirs_len > 0 && !unsafe { gex_kmem::pull_checked(raw.as_mut_ptr(), dirs_ptr, dirs_len) } {
+        return 0;
+    }
+    let slabs_before = m.slab.len();
     let (c, off) = m.reserve(len as usize);
     let dst = m.slab[c as usize][off as usize..].as_mut_ptr();
-    unsafe { gex_kmem::pull_checked(dst, ptr, len) };
-    let mut raw = vec![0u8; dirs_len as usize];
-    if dirs_len > 0 {
-        unsafe { gex_kmem::pull_checked(raw.as_mut_ptr(), dirs_ptr, dirs_len) };
+    if !unsafe { gex_kmem::pull_checked(dst, ptr, len) } {
+        if m.slab.len() > slabs_before {
+            m.slab.pop();
+        } else {
+            m.slab[c as usize].truncate(off as usize);
+        }
+        return 0;
     }
     let mut dirs = Vec::with_capacity(raw.len() / 12);
     for c in raw.chunks_exact(12) {
@@ -1314,7 +1322,9 @@ pub unsafe extern "C" fn k_mod_read(id: u32, out: gex_kmem::PAddr, cap: u32) -> 
     if b.len() > cap as usize {
         return 0;
     }
-    unsafe { gex_kmem::push_checked(out, b.as_ptr(), b.len() as u32) };
+    if !unsafe { gex_kmem::push_checked(out, b.as_ptr(), b.len() as u32) } {
+        return 0;
+    }
     b.len() as u32
 }
 

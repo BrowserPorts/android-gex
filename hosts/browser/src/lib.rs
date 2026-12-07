@@ -5902,6 +5902,10 @@ struct Jit {
     /// a sibling Worker that read the pending queue's front just before this
     /// one popped it is copying them out (`gex_jit_pending_refresh`).
     store_grace: std::collections::VecDeque<Vec<u8>>,
+    /// Separate grace queue for heap-held modules retired by `dense_die`: kept
+    /// separate from `store_grace` so a burst of retired pages cannot flush
+    /// pending-queue entries that another Worker is still copying.
+    dense_grace: std::collections::VecDeque<Vec<u8>>,
     /// Per registry module, a hash of each 256-byte chunk as it was pushed,
     /// so a stray write into the bytes can be found (`verify_registry`).
     registry_sums: Vec<Vec<u64>>,
@@ -14439,6 +14443,7 @@ fn fresh_jit(meta: &gex_xlate::Metadata) -> Jit {
         registry: Vec::new(),
         registry_ext: Vec::new(),
         store_grace: std::collections::VecDeque::new(),
+        dense_grace: std::collections::VecDeque::new(),
         registry_sums: Vec::new(),
         registry_dense: Vec::new(),
         registry_dense_by_base: Vec::new(),
@@ -16371,6 +16376,7 @@ fn reset_registry(j: &mut Jit) {
     j.registry_dense = Vec::new();
     j.registry_dense_by_base = Vec::new();
     j.store_grace.clear();
+    j.dense_grace.clear();
     j.ever_threaded = false;
 }
 
@@ -22841,13 +22847,24 @@ fn dense_die(j: &mut Jit, base: u32, n: u32) {
     if pos > 0 && j.registry_dense_by_base[pos - 1].0 == base {
         let (_, _, reg_idx) = j.registry_dense_by_base.remove(pos - 1);
         let i = reg_idx as usize;
-        #[cfg(feature = "shared-memory")]
-        REGISTRY_BYTES.fetch_sub(j.registry[i].len() as u64, std::sync::atomic::Ordering::Relaxed);
-        j.registry[i] = Vec::new();
-        j.registry_sums[i] = Vec::new();
-        j.registry_ext[i] = None;
-        j.registry_dense[i] = (0, 0);
+        // Hide the row from lockless readers before taking the bytes, and keep
+        // the backing buffer alive through `dense_grace` so a reader already
+        // copying out of the shim heap cannot observe freed/zeroed memory.
         regview::clear_module(i);
+        let bytes = std::mem::take(&mut j.registry[i]);
+        #[cfg(feature = "shared-memory")]
+        REGISTRY_BYTES.fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some((_, ext_len, _)) = j.registry_ext[i].take() {
+            EXTERNAL_BYTES.fetch_sub(ext_len as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        j.registry_sums[i] = Vec::new();
+        j.registry_dense[i] = (0, 0);
+        if !bytes.is_empty() {
+            j.dense_grace.push_back(bytes);
+            if j.dense_grace.len() > STORE_GRACE {
+                j.dense_grace.pop_front();
+            }
+        }
     }
 }
 
@@ -24879,10 +24896,10 @@ pub(crate) mod regview {
     /// Row `i` holds nothing any more (`dense_die`): a reader skips it.
     pub fn clear_module(i: usize) {
         let Some(r) = row(i as u32) else { return };
-        r.ptr.store(0, Ordering::Relaxed);
-        r.len.store(0, Ordering::Relaxed);
-        r.ext.store(0, Ordering::Relaxed);
-        r.key.store(0, Ordering::Relaxed);
+        r.len.store(0, Ordering::Release);
+        r.ptr.store(0, Ordering::Release);
+        r.ext.store(0, Ordering::Release);
+        r.key.store(0, Ordering::Release);
     }
 
     /// A new, empty registry (a new process's host).
