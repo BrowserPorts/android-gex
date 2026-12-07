@@ -1,3 +1,79 @@
+diff --git a/deps/v8/include/v8-internal.h b/deps/v8/include/v8-internal.h
+index 2c9ab677..be8dc1e8 100644
+--- a/deps/v8/include/v8-internal.h
++++ b/deps/v8/include/v8-internal.h
+@@ -935,7 +935,11 @@ static_assert((1 << (32 - kTrustedPointerHandleShift)) == kMaxTrustedPointers,
+ // The size of the virtual memory reservation for the Wasm code pointer table.
+ // As with the other tables, a maximum table size in combination with shifted
+ // indices allows omitting bounds checks.
+-constexpr size_t kWasmCodePointerTableReservationSize = 128 * MB;
++// gex: raised from 128 * MB (8.38M entries) to 512 * MB (33.55M entries) so
++// multi-process Android 17 boots with 68+ concurrent processes and ART JIT do
++// not exhaust the process-wide WasmCodePointerTable. Keep the `wcpt512m` key
++// tag in lib/module.js in sync if this constant changes.
++constexpr size_t kWasmCodePointerTableReservationSize = 512 * MB;
+ 
+ // Constants that can be used to mark places that should be modified once
+ // certain types of objects are moved out of the sandbox and into trusted space.
+diff --git a/deps/v8/src/codegen/x64/macro-assembler-x64.cc b/deps/v8/src/codegen/x64/macro-assembler-x64.cc
+index d725ea0e..d4c3dcac 100644
+--- a/deps/v8/src/codegen/x64/macro-assembler-x64.cc
++++ b/deps/v8/src/codegen/x64/macro-assembler-x64.cc
+@@ -3841,7 +3841,7 @@ void MacroAssembler::CallWasmCodePointerNoSignatureCheck(Register target) {
+   static constexpr int kNumRelevantBits =
+       base::bits::WhichPowerOfTwo(WasmCodePointer::kIndexSpaceSize);
+   static constexpr int kNumClearedHighBits = 32 - kNumRelevantBits;
+-  static_assert(kNumClearedHighBits == 9);
++  static_assert(kNumClearedHighBits >= kLeftShift);
+   shll(target, Immediate(kNumClearedHighBits));
+   shrl(target, Immediate(kNumClearedHighBits - kLeftShift));
+ 
+diff --git a/deps/v8/src/wasm/wasm-code-manager.cc b/deps/v8/src/wasm/wasm-code-manager.cc
+index 36815750..6b001b02 100644
+--- a/deps/v8/src/wasm/wasm-code-manager.cc
++++ b/deps/v8/src/wasm/wasm-code-manager.cc
+@@ -916,7 +916,7 @@ base::Vector<uint8_t> WasmCodeAllocator::AllocateForCodeInRegion(
+     committed_code_space_.fetch_add(commit_end - commit_start);
+     // Committed code cannot grow bigger than maximum code space size.
+     DCHECK_LE(committed_code_space_.load(),
+-              v8_flags.wasm_max_committed_code_mb * MB);
++              static_cast<size_t>(v8_flags.wasm_max_committed_code_mb) * MB);
+   }
+   DCHECK(IsAligned(code_space.begin(), kCodeAlignment));
+   generated_code_size_.fetch_add(code_space.size(), std::memory_order_relaxed);
+@@ -2197,7 +2197,7 @@ v8::PageAllocator* GetPageAllocator() {
+ }
+ }  // namespace
+ WasmCodeManager::WasmCodeManager()
+-    : max_committed_code_space_(v8_flags.wasm_max_committed_code_mb * MB),
++    : max_committed_code_space_(static_cast<size_t>(v8_flags.wasm_max_committed_code_mb) * MB),
+       critical_committed_code_space_(max_committed_code_space_ / 2),
+ #ifdef V8_OS_IOS
+       // On iOS, the CodeRange is not yet initialized when WasmCodeManager is
+@@ -2274,9 +2274,13 @@ void WasmCodeManager::Decommit(base::AddressRegion region) {
+   DCHECK_LE(region.size(), old_committed);
+   TRACE_HEAP("Decommitting system pages 0x%" PRIxPTR ":0x%" PRIxPTR "\n",
+              region.begin(), region.end());
+-#ifdef V8_OS_IOS
++#if defined(V8_OS_IOS) || defined(V8_OS_LINUX)
+   // iOS devices do not support toggling the page permissions after a MAP_JIT
+   // call. See https://developer.apple.com/forums/thread/672804
++  // On Linux, {TryAllocate} makes the whole reservation RWX up front and
++  // {Commit} (RecommitPages) does not change permissions, so discarding is
++  // the matching inverse. Replacing each freed page with a PROT_NONE mapping
++  // splits the code VMA and fails with ENOMEM at vm.max_map_count.
+   // Use DiscardSystemPages instead, which uses madvise() to release
+   // physical memory without changing page permissions.
+   allocator->DiscardSystemPages(reinterpret_cast<void*>(region.begin()),
+@@ -2290,7 +2294,7 @@ void WasmCodeManager::Decommit(base::AddressRegion region) {
+     V8::FatalProcessOutOfMemory(nullptr, "Decommit Wasm code space",
+                                 {.detail = oom_detail.PrintToArray().data()});
+   }
+-#endif  // V8_OS_IOS
++#endif  // defined(V8_OS_IOS) || defined(V8_OS_LINUX)
+ }
+ 
+ void WasmCodeManager::AssignRange(base::AddressRegion region,
 diff --git a/deps/v8/src/wasm/wasm-limits.h b/deps/v8/src/wasm/wasm-limits.h
 index 4f32fe13..ef772af9 100644
 --- a/deps/v8/src/wasm/wasm-limits.h
@@ -28,7 +104,7 @@ index 4f32fe13..ef772af9 100644
  constexpr size_t kV8MaxWasmFunctionSize = 7'654'321;
  constexpr size_t kV8MaxWasmFunctionLocals = 50'000;
 diff --git a/lib/module.js b/lib/module.js
-index 60ba0803..e919e2a4 100644
+index 60ba0803..4a1d81fd 100644
 --- a/lib/module.js
 +++ b/lib/module.js
 @@ -27,6 +27,44 @@ Module.flushCompileCache = flushCompileCache;
@@ -76,55 +152,3 @@ index 60ba0803..e919e2a4 100644
  // SourceMap APIs
  Module.findSourceMap = findSourceMap;
  Module.SourceMap = SourceMap;
-diff --git a/deps/v8/src/wasm/wasm-code-manager.cc b/deps/v8/src/wasm/wasm-code-manager.cc
-index 36815750..8d6cf9c4 100644
---- a/deps/v8/src/wasm/wasm-code-manager.cc
-+++ b/deps/v8/src/wasm/wasm-code-manager.cc
-@@ -916,7 +916,7 @@ base::Vector<uint8_t> WasmCodeAllocator::AllocateForCodeInRegion(
-     committed_code_space_.fetch_add(commit_end - commit_start);
-     // Committed code cannot grow bigger than maximum code space size.
-     DCHECK_LE(committed_code_space_.load(),
--              v8_flags.wasm_max_committed_code_mb * MB);
-+              static_cast<size_t>(v8_flags.wasm_max_committed_code_mb) * MB);
-   }
-   DCHECK(IsAligned(code_space.begin(), kCodeAlignment));
-   generated_code_size_.fetch_add(code_space.size(), std::memory_order_relaxed);
-@@ -2197,7 +2197,7 @@ v8::PageAllocator* GetPageAllocator() {
- }
- }  // namespace
- WasmCodeManager::WasmCodeManager()
--    : max_committed_code_space_(v8_flags.wasm_max_committed_code_mb * MB),
-+    : max_committed_code_space_(static_cast<size_t>(v8_flags.wasm_max_committed_code_mb) * MB),
-       critical_committed_code_space_(max_committed_code_space_ / 2),
- #ifdef V8_OS_IOS
-       // On iOS, the CodeRange is not yet initialized when WasmCodeManager is
-diff --git a/deps/v8/include/v8-internal.h b/deps/v8/include/v8-internal.h
-index 2c9ab677..1ddec441 100644
---- a/deps/v8/include/v8-internal.h
-+++ b/deps/v8/include/v8-internal.h
-@@ -935,7 +935,11 @@ static_assert((1 << (32 - kTrustedPointerHandleShift)) == kMaxTrustedPointers,
- // The size of the virtual memory reservation for the Wasm code pointer table.
- // As with the other tables, a maximum table size in combination with shifted
- // indices allows omitting bounds checks.
--constexpr size_t kWasmCodePointerTableReservationSize = 128 * MB;
-+// gex: raised from 128 * MB (8.38M entries) to 512 * MB (33.55M entries) so
-+// multi-process Android 17 boots with 68+ concurrent processes and ART JIT do
-+// not exhaust the process-wide WasmCodePointerTable. Keep the `wcpt512m` key
-+// tag in lib/module.js in sync if this constant changes.
-+constexpr size_t kWasmCodePointerTableReservationSize = 512 * MB;
- 
- // Constants that can be used to mark places that should be modified once
- // certain types of objects are moved out of the sandbox and into trusted space.
-diff --git a/deps/v8/src/codegen/x64/macro-assembler-x64.cc b/deps/v8/src/codegen/x64/macro-assembler-x64.cc
-index d725ea0e..d4c3dcac 100644
---- a/deps/v8/src/codegen/x64/macro-assembler-x64.cc
-+++ b/deps/v8/src/codegen/x64/macro-assembler-x64.cc
-@@ -3841,7 +3841,7 @@ void MacroAssembler::CallWasmCodePointerNoSignatureCheck(Register target) {
-   static constexpr int kNumRelevantBits =
-       base::bits::WhichPowerOfTwo(WasmCodePointer::kIndexSpaceSize);
-   static constexpr int kNumClearedHighBits = 32 - kNumRelevantBits;
--  static_assert(kNumClearedHighBits == 9);
-+  static_assert(kNumClearedHighBits >= kLeftShift);
-   shll(target, Immediate(kNumClearedHighBits));
-   shrl(target, Immediate(kNumClearedHighBits - kLeftShift));
- 
