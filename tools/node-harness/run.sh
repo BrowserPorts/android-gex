@@ -10,7 +10,7 @@
 #   GEX_METALGLDRV_SHIM  (macOS) Directory containing libEGL.1.dylib / libGLESv2.2.dylib
 #   GEX_MESA_LIB         (Linux, optional) Extra library directory for Mesa
 #   GEX_WASM_CACHE_DIR   Persistent V8 TurboFan wasm compile cache directory
-#   GEX_WASM_MAX_CODE_MB V8 committed wasm code cap in MiB (default 6144 on patched Node)
+#   GEX_WASM_MAX_CODE_MB V8 committed wasm code cap in MiB (default 16384 on patched Node)
 #   GEX_BIG64            1 (default) for 64 GiB memory64; 0 for 16 GiB
 #   GEX_MEM64            1 (default) for memory64; 0 for 32-bit guest memory
 #   GEX_GL_NATIVE        1 (default) to serve /dev/gex-gl via gex_node_gl.node
@@ -78,7 +78,7 @@ fi
 
 WASM_MAX_CODE_FLAG=""
 if [ "$PATCHED_NODE" = "1" ]; then
-    WASM_MAX_CODE_MB=${GEX_WASM_MAX_CODE_MB:-6144}
+    WASM_MAX_CODE_MB=${GEX_WASM_MAX_CODE_MB:-16384}
     # Patched Node widens `wasm_max_committed_code_mb * MB` to `size_t`
     # (`0001-node-gex.patch`), unlocking > 4 GiB wasm code space for multi-process
     # Android boots. Reject empty, non-digits, leading zeros, and 7+ digits first.
