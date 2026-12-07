@@ -432,7 +432,7 @@ const RETIRED_KEPT: usize = 512;
 /// takes is not writable and executable at once (`volatile`), so making it
 /// writable retires it first.
 pub(crate) fn code_changed(lo: u64, hi: u64) {
-    if !hot() {
+    if !on() {
         return;
     }
     let mut r = lock(&RETIRED);
@@ -700,11 +700,17 @@ fn make(addr: u64, alt_thread: bool) -> Option<(u32, Made)> {
 /// written as a declined translation's are.
 fn publish_made(n: u32, made: Made, later: bool) -> Option<u32> {
     let Made { addr, funcs, checks, fresh, alt, epoch, pages } = made;
+    // Mark every page read by this function-tier module as fully covered in
+    // `icache_lines` BEFORE checking `retired_since` and BEFORE taking
+    // `MODULES`: any `IC IVAU` skipped before this point bumped `CODE_EPOCH`
+    // and drops the publication below; any `IC IVAU` after this point sees
+    // `u64::MAX` and retires the page normally, invalidating `CHECKS`.
+    crate::icache_mark_all(&pages);
     // Held until the module's bridges are in the list: a Worker replaying
     // the function table's log (`gex_fjit_ptr`, `gex_fjit_regs`) waits for
     // them rather than reading nothing.
     let mut modules = lock(&MODULES);
-    if later && retired_since(epoch, &pages) {
+    if retired_since(epoch, &pages) {
         if let Some(m) = modules.get_mut(n as usize) {
             m.wasm = Vec::new();
         }
@@ -713,8 +719,10 @@ fn publish_made(n: u32, made: Made, later: bool) -> Option<u32> {
         trace(&format!("dropped {addr:#x}: its code retired while it was translated"));
         crate::cgen::write_dirs(fresh);
         // Asked again when hot again.
-        if let Some(a) = lock(&ASKED).as_mut() {
-            a.remove(&addr);
+        if later {
+            if let Some(a) = lock(&ASKED).as_mut() {
+                a.remove(&addr);
+            }
         }
         return None;
     }

@@ -5207,6 +5207,7 @@ export class Gex {
         this.#deadKeys.add(k);
       }
     }
+    if (this.#shim) this.#reapDead();
   }
 
   addSharedModule(key, mod) {
@@ -9277,6 +9278,7 @@ export class Gex {
             }
           } else {
             this.waits.park++;
+            this.#reapDead();
             await this.#turn();
           }
         }

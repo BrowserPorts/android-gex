@@ -5919,6 +5919,20 @@ struct Jit {
     /// redundant `IC IVAU` flushes over unchanged bytes do not retire the
     /// page's dispatch table and leak slots.
     icache_snap: std::collections::HashMap<u64, Box<[u8; 4096]>>,
+    /// Per 4 KiB guest page: 64-bit mask of 64-byte cache lines touched by any
+    /// lifted block on that page (`u64::MAX` when populated without per-block
+    /// line spans, e.g. stored/adopted/closure modules). Lets `IC IVAU` skip
+    /// retiring a page when a JIT (such as ART) appends code into untouched
+    /// cache lines of an existing code-cache page.
+    icache_lines: std::collections::HashMap<u64, u64>,
+    /// Monotonic counter and exact per-page sequence table recording the last
+    /// `IC IVAU` / `GUARD_HIT` for each 64-byte I-cache line (`0..64`), plus
+    /// the sequence of the last full table reset (`do_exec` / snapshot). Lets
+    /// in-flight lifts drop cleanly if any lifted cache line was invalidated
+    /// concurrently, without ring-buffer overflow under ART JIT bursts.
+    ivau_seq: u64,
+    ivau_reset_seq: u64,
+    ivau_lines: std::collections::HashMap<u64, Box<[u64; 64]>>,
     /// Pages (keys, either mode) retired since whose every translation was
     /// made while the page was writable and executable, so each block of it
     /// checks its bytes (`Block::guard`): made writable again while it
@@ -9089,6 +9103,7 @@ pub extern "C" fn gex_queue_other_mode_module(meta: u32, meta_len: u32, wasm: u3
                 if j.page_table.lookup(*key).is_none() {
                     j.page_table.assign(*key, *base);
                 }
+                j.icache_lines.insert(*key & !gex_abi::ALT_PAGE, u64::MAX);
             }
             push_pending(j, m.dir_entries.clone(), m.table_slots, bytes, 0);
         })
@@ -9277,6 +9292,7 @@ pub extern "C" fn gex_publish_closure_module(ptr: u32, len: u32, idx: u32) -> u3
             }
             CLOSURE_DIRS.0.borrow_mut().push((*page, *base));
             j.page_table.assign(*page, *base);
+            j.icache_lines.insert(*page & !gex_abi::ALT_PAGE, u64::MAX);
             // And the guest's own directory, which a branch reads: a `Shared`
             // module has no memory to publish its own from, so the host writes.
             dir_note(*page, *base, "pin-meta");
@@ -9474,6 +9490,7 @@ pub extern "C" fn gex_claim_page(page: u64) -> u32 {
             // audit found).
             with_jit_only(|j| {
                 j.page_table.assign(page, entry);
+                j.icache_lines.insert(page & !gex_abi::ALT_PAGE, u64::MAX);
                 CLOSURE_DIRS.0.borrow_mut().push((page, entry));
             });
             base
@@ -9628,6 +9645,7 @@ pub extern "C" fn gex_add_lazy_module(ptr: u32, len: u32) -> u32 {
                 if j.page_table.lookup(*page).is_none() {
                     j.page_table.assign(*page, had);
                 }
+                j.icache_lines.insert(*page & !gex_abi::ALT_PAGE, u64::MAX);
                 continue;
             }
             // Only register pages the parent actually mapped at this exact base
@@ -14167,6 +14185,11 @@ pub extern "C" fn gex_snap_thread_ex(tid: i32, pc: i64, sp: i64, flags: u32) -> 
                     j.installed_mods.clear();
                     j.mods_on_page.clear();
                     j.dense_base.clear();
+                    j.icache_snap.clear();
+                    j.icache_lines.clear();
+                    j.ivau_lines.clear();
+                    j.ivau_seq = j.ivau_seq.wrapping_add(1).max(1);
+                    j.ivau_reset_seq = j.ivau_seq;
                 }
             });
         }
@@ -14319,6 +14342,10 @@ fn fresh_jit(meta: &gex_xlate::Metadata) -> Jit {
         stale_again: Default::default(),
         retired_pages: Default::default(),
         icache_snap: Default::default(),
+        icache_lines: Default::default(),
+        ivau_seq: 0,
+        ivau_reset_seq: 0,
+        ivau_lines: Default::default(),
         guarded_pages: Default::default(),
         base_pages: Default::default(),
         dense_on_page: Default::default(),
@@ -15132,6 +15159,11 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // program's addresses (`install-done` wrote dash's base for qt6ct's
     // `_init` page; the block there was dash's).
     h.jit.pending.clear();
+    h.jit.icache_snap.clear();
+    h.jit.icache_lines.clear();
+    h.jit.ivau_lines.clear();
+    h.jit.ivau_seq = h.jit.ivau_seq.wrapping_add(1).max(1);
+    h.jit.ivau_reset_seq = h.jit.ivau_seq;
     publish_pending(&h.jit);
     // Except the closure's: those modules are still in the dispatch tables
     // (`execve` rebuilds the image, not the wasm instance), so the new program
@@ -15174,6 +15206,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
             }
             kept += 1;
             h.jit.page_table.assign(*page, *base);
+            h.jit.icache_lines.insert(*page & !gex_abi::ALT_PAGE, u64::MAX);
             let at = (gex_abi::dispatch_dir() + page * 4) as usize;
             let _ = data.write(at as u64, &base.to_le_bytes());
         }
@@ -15378,6 +15411,7 @@ pub(crate) fn number_by_identity(j: &mut Jit, page: u64) -> u32 {
             trace_line(&format!("[gex] pid {pid}: unit page {page:#x} adopts base {base:#x}\n"));
         }
         j.page_table.assign(page, base);
+        j.icache_lines.insert(page & !gex_abi::ALT_PAGE, u64::MAX);
         return base;
     }
     let base = j.page_table.base(page);
@@ -19782,82 +19816,11 @@ pub extern "C" fn gex_cache_op(_ctx: i32, _pc: i64, op: i32, addr: i64) {
             }
             return;
         }
-        gex_cache_op(_ctx, _pc, gex_abi::cache_op::IC_INVALIDATE, _pc);
+        retire_icache_page(_pc as u64, _pc as u64, true);
         return;
     }
     if op == gex_abi::cache_op::IC_INVALIDATE {
-        // Self-modifying / JIT-generated guest code (PCRE2's regex JIT does this)
-        // wrote new machine code to a page it had already run, and is flushing
-        // the icache before executing it. gex's translation of that page is now
-        // STALE -- running it executes the OLD code, which for PCRE2 smashed
-        // `pcre2_jit_match_16`'s stack canary. Invalidate: drop the page->slot
-        // mapping so the next miss RE-LIFTS the new bytes into a FRESH slot
-        // (reusing the old slot would leave the directory naming one block and
-        // the table holding another -- an illegal instruction, see the miss
-        // path), clear the directory word so the next branch misses, and drop
-        // the page's block records. The old slots leak, which is harmless: they
-        // are never reused and, once the directory is cleared, unreachable.
-        let page = gex_abi::dispatch_page(addr as u64);
-        let lo = page * gex_abi::DISPATCH_PAGE;
-        let mut cur_bytes = [0u8; 4096];
-        let have_bytes = guest().read(lo, 4096).map(|s| cur_bytes.copy_from_slice(s)).is_ok();
-        with_jit_only(|j| {
-            // If this page's bytes have not changed since its current
-            // translation was lifted, its cached blocks are still valid; skip
-            // retiring so tight IC IVAU loops (e.g. ART JIT flushes) do not
-            // leak 4096 dispatch slots per flush.
-            if have_bytes
-                && j.icache_snap
-                    .get(&page)
-                    .is_some_and(|prev| prev.as_ref() == &cur_bytes)
-            {
-                return;
-            }
-            j.icache_snap.remove(&page);
-            // The page in either mode: a WoW64 process's 32-bit blocks are
-            // under the other mode's key alone (`gex_abi::ALT_PAGE`), so a
-            // guard of theirs found no page of the process's own mode, and
-            // the block it guards ran into its guard again for ever.
-            let key = page | gex_abi::ALT_PAGE;
-            let own = j.page_table.forget(page).is_some();
-            let alt = j.page_table.forget(key).is_some();
-            if !own && !alt {
-                return;
-            }
-            // A hot-tier translation made meanwhile on a helper read the old
-            // bytes: it is not published (fjit.rs `publish_made`).
-            fjit::code_changed(page, page + 1);
-            let home = if jit_diag() { sigs::home() } else { None };
-            let mut gm = guest();
-            for (k, gone) in [(page, own), (key, alt)] {
-                if !gone {
-                    continue;
-                }
-                j.retired_pages.insert(k);
-                forget_installed_on(j, k);
-                note_page_retired(
-                    home.as_ref().map(|h| h.mm()),
-                    k,
-                    &gex_kernel::RetireWhy { start: addr as u64, end: addr as u64 + 1, why: "guard", prot: 0, pc: _pc as u64 },
-                );
-                let _ = gm.write_u32(dir_word(k), 0);
-            }
-            let lo = page * gex_abi::DISPATCH_PAGE;
-            let hi = lo + gex_abi::DISPATCH_PAGE;
-            // Either mode's blocks of it.
-            j.translated.retain(|&a| !(lo..hi).contains(&(a & !gex_abi::ALT_ADDR)));
-            xlate_add(3, 1);
-            let n = SMC_INVALIDATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            // Informational: a JIT (V8 under node) rewrites its code all the
-            // time and this is the runtime keeping up, not a fault.
-            if n <= 8 || tracing() {
-                trace_line(&format!(
-                    "gex: self-modifying-code: re-lifting page {page:#x} \
-                     (addr={:#x}, {n} so far)\n",
-                    addr as u64,
-                ));
-            }
-        });
+        retire_icache_page(addr as u64, _pc as u64, false);
         return;
     }
     if op != gex_abi::cache_op::DC_ZVA {
@@ -20905,6 +20868,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             page: u64,
             started: u64,
             epoch: (u32, u32),
+            ivau_seq: u64,
             volatile: Vec<(u64, u64)>,
             snap_page: bool,
         },
@@ -21243,6 +21207,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                         // bytes is not known here)
                         for (p, _) in &keep {
                             j.guarded_pages.remove(p);
+                            j.icache_lines.insert(*p & !gex_abi::ALT_PAGE, u64::MAX);
                         }
                         slots = slots.max(s);
                         note_live(&keep);
@@ -21311,6 +21276,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                 if !j.installed_mods.is_empty() && j.page_table.lookup(page).is_none() {
                     if let Some(base) = shared_slot(j, page, key) {
                         j.page_table.assign(page, base);
+                        j.icache_lines.insert(page & !gex_abi::ALT_PAGE, u64::MAX);
                         // And the guest's directory, which `execve` cleared: only
                         // freshly allocated pages get an entry from the unit, and
                         // this page already has a base, so without writing it here
@@ -21361,6 +21327,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             page,
             started,
             epoch,
+            ivau_seq: j.ivau_seq,
             volatile,
             snap_page,
         };
@@ -21369,7 +21336,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
     }));
     let translated = match pre {
         MissPre::Done(t) => t,
-        MissPre::Go { exec, mut known, table, intr, page, started, epoch, volatile, snap_page } => {
+        MissPre::Go { exec, mut known, table, intr, page, started, epoch, ivau_seq, volatile, snap_page } => {
     // A provider's address counts as known: a miss there is bridged again
     // (`cgen::provider_serves`), its bytes may be a `ud2` stub; in the other
     // mode, a function of that mode bound there (`cgen::alt_serves`).
@@ -21469,7 +21436,8 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
         // and the branch misses again.
         let retired_since = retired_since(epoch.0);
         let execd = jitout::EXEC_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch.1;
-        if retired_since.is_none() || execd {
+        let ivau_stale = !execd && ivau_overlaps(j, ivau_seq, &unit.page_lines);
+        if retired_since.is_none() || execd || ivau_stale {
             for a in &fresh {
                 j.translated.remove(a);
             }
@@ -21495,7 +21463,12 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if tracing() || n <= 4 || n.is_power_of_two() {
                 warn_line(&format!(
-                    "[gex] miss at pc={pc:#x}: program replaced (or too much retired) during its translation, unit dropped ({n} so far)\n"
+                    "[gex] miss at pc={pc:#x}: {} during its translation, unit dropped ({n} so far)\n",
+                    if ivau_stale {
+                        "icache line invalidated"
+                    } else {
+                        "program replaced (or too much retired)"
+                    }
                 ));
             }
             set_resume(pc);
@@ -21611,7 +21584,23 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
             }
         }
         if let Some(snap) = pre_snap {
-            j.icache_snap.insert(page & !gex_abi::ALT_PAGE, snap);
+            let norm_page = page & !gex_abi::ALT_PAGE;
+            if !ivau_page_touched(j, ivau_seq, norm_page) {
+                j.icache_snap.insert(norm_page, snap);
+            } else {
+                j.icache_snap.remove(&norm_page);
+            }
+        }
+        for &(p, mask) in &unit.page_lines {
+            if let Some(m) = j.icache_lines.get_mut(&p) {
+                *m |= mask;
+            } else if !stale && unit.dir_entries.iter().any(|&(dp, _)| (dp & !gex_abi::ALT_PAGE) == p) {
+                j.icache_lines.insert(p, mask);
+            } else {
+                // Page already held translations without per-line tracking
+                // (or a concurrent retire happened): mark all lines touched.
+                j.icache_lines.insert(p, u64::MAX);
+            }
         }
         // The entries the install publishes: the pages this unit numbered,
         // and every other page it covers whose directory entry this process
@@ -22371,6 +22360,10 @@ fn retire_ranges(j: &mut Jit, ranges: &[(u64, u64)]) {
             pwatch_say(page, || format!("retired [{start:#x}, {end:#x})"));
             j.page_table.forget(page);
             j.icache_snap.remove(&page);
+            j.icache_lines.remove(&page);
+            if j.ivau_lines.contains_key(&page) {
+                record_ivau(j, page, None);
+            }
             j.retired_pages.insert(page);
             // Nothing of it translated now: what is next is the next lift's.
             j.guarded_pages.insert(page);
@@ -22383,20 +22376,7 @@ fn retire_ranges(j: &mut Jit, ranges: &[(u64, u64)]) {
             // Its slots name blocks of the code that was there: whatever
             // gets this base next (the same file mapped again adopts it) must
             // miss, not reach them.
-            if entry != 0 {
-                dense::clear_page(entry);
-                j.base_pages.remove(&entry);
-            }
-            if let Some(mods) = j.dense_on_page.remove(&page) {
-                for b in mods {
-                    let Some(l) = j.dense_live.get_mut(&b) else { continue };
-                    l.1 -= 1;
-                    if l.1 == 0 {
-                        let (n, _) = j.dense_live.remove(&b).unwrap_or_default();
-                        dense_die(j, b, n);
-                    }
-                }
-            }
+            retire_page_dense(j, page, entry);
             // TEST(gex_test_unpublished_retire): the retired page numbered
             // again at once and its entry left unwritten, as a publisher
             // that numbered pages and has not installed (or never will)
@@ -22425,10 +22405,7 @@ fn retire_ranges(j: &mut Jit, ranges: &[(u64, u64)]) {
                     j.retired_pages.insert(key);
                     forget_installed_on(j, key);
                 }
-                if entry != 0 {
-                    dense::clear_page(entry);
-                    j.base_pages.remove(&entry);
-                }
+                retire_page_dense(j, key, entry);
             }
         }
     }
@@ -22455,6 +22432,188 @@ fn forget_installed_on(j: &mut Jit, page: u64) {
         j.installed_mods.remove(&id);
     }
     j.obj_cursor.clear();
+}
+
+/// Clear dense slot mappings for retired page `page_key` and mark any runtime
+/// dense modules whose last live page just died so Workers reap them.
+fn retire_page_dense(j: &mut Jit, page_key: u64, entry: u32) {
+    if entry != 0 {
+        dense::clear_page(entry);
+        j.base_pages.remove(&entry);
+    }
+    if let Some(mods) = j.dense_on_page.remove(&page_key) {
+        for b in mods {
+            let Some(l) = j.dense_live.get_mut(&b) else { continue };
+            l.1 -= 1;
+            if l.1 == 0 {
+                let (n, _) = j.dense_live.remove(&b).unwrap_or_default();
+                dense_die(j, b, n);
+            }
+        }
+    }
+}
+
+/// Record an `IC IVAU` (single 64-byte line) or full-page invalidation (`None`).
+fn record_ivau(j: &mut Jit, page: u64, line: Option<usize>) {
+    j.ivau_seq = j.ivau_seq.wrapping_add(1).max(1);
+    let seq = j.ivau_seq;
+    if !j.ivau_lines.contains_key(&page) && j.ivau_lines.len() >= 8192 {
+        // Bound map memory across unbounded JIT arena churn; advancing
+        // `ivau_reset_seq` forces any older in-flight lift to drop once.
+        j.ivau_lines.clear();
+        j.ivau_reset_seq = seq;
+    }
+    let entry = j.ivau_lines.entry(page).or_insert_with(|| Box::new([0u64; 64]));
+    match line {
+        Some(idx) => entry[idx] = seq,
+        None => entry.fill(seq),
+    }
+}
+
+/// Return true if any lifted 64-byte cache line in `page_lines` saw an
+/// `IC IVAU` / `GUARD_HIT` after `since` (or `ivau_lines` was reset since then).
+fn ivau_overlaps(j: &Jit, since: u64, page_lines: &[(u64, u64)]) -> bool {
+    if since < j.ivau_reset_seq {
+        return true;
+    }
+    if j.ivau_seq == since {
+        return false;
+    }
+    for &(p, mut mask) in page_lines {
+        let Some(lines) = j.ivau_lines.get(&p) else {
+            continue;
+        };
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            if lines[idx] > since {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+    }
+    false
+}
+
+/// Return true if any 64-byte line on `page` saw an `IC IVAU` / `GUARD_HIT`
+/// after `since` (prevents overwriting newer `icache_snap` bytes with a stale
+/// pre-translation snapshot).
+fn ivau_page_touched(j: &Jit, since: u64, page: u64) -> bool {
+    if since < j.ivau_reset_seq {
+        return true;
+    }
+    if j.ivau_seq == since {
+        return false;
+    }
+    j.ivau_lines
+        .get(&page)
+        .is_some_and(|lines| lines.iter().any(|&s| s > since))
+}
+
+/// Mark `pages` as fully covered (`u64::MAX`) in `icache_lines` for translators
+/// (such as `fjit`) that lift whole functions without per-block line masks.
+pub(crate) fn icache_mark_all(pages: &[u64]) {
+    if pages.is_empty() {
+        return;
+    }
+    with_jit_only(|j| {
+        for &p in pages {
+            j.icache_lines.insert(p & !gex_abi::ALT_PAGE, u64::MAX);
+        }
+    });
+}
+
+/// Handle `IC_INVALIDATE` (`force == false`, guest `IC IVAU addr`) and
+/// `GUARD_HIT` (`force == true`, byte guard already proved code changed).
+/// When `!force`, skip retiring the page if no translated block ever touched
+/// the flushed 64-byte cache line (ART JIT appending into an unused hole) or
+/// if the flushed 64-byte cache line's bytes are unchanged. On retirement,
+/// clear dense slots and mark dead modules so Workers reap their V8 code.
+fn retire_icache_page(addr: u64, pc: u64, force: bool) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Verify 64-byte I-cache line granularity and DIC=0 match `CTR_EL0`.
+    const _: () = assert!((4u64 << (gex_abi::CTR_EL0 & 0xf)) == 64 && (gex_abi::CTR_EL0 & (1 << 29)) == 0);
+    let page = gex_abi::dispatch_page(addr);
+    let line = ((addr as usize) & 4095) >> 6;
+    let bit = 1u64 << line;
+    let line_lo = line * 64;
+    let line_hi = line_lo + 64;
+    let mut cur_line = [0u8; 64];
+    let have_line = !force
+        && guest()
+            .read(page * gex_abi::DISPATCH_PAGE + line_lo as u64, 64)
+            .map(|s| cur_line.copy_from_slice(s))
+            .is_ok();
+    with_jit_only(|j| {
+        if !force {
+            // Note: a concurrent thread writing `line` before another thread's
+            // miss takes `pre_snap` can match `cur_line` here (pre-existing
+            // snapshot race, now scoped to one 64-byte line).
+            let skip_untouched = j.icache_lines.get(&page).is_some_and(|&mask| mask & bit == 0);
+            let skip_unchanged = !skip_untouched
+                && have_line
+                && j.icache_snap
+                    .get(&page)
+                    .is_some_and(|prev| prev[line_lo..line_hi] == cur_line);
+            if skip_untouched || skip_unchanged {
+                if skip_untouched {
+                    if have_line {
+                        if let Some(snap) = j.icache_snap.get_mut(&page) {
+                            snap[line_lo..line_hi].copy_from_slice(&cur_line);
+                        }
+                    }
+                    // Notify in-flight `fjit` helpers only when new bytes may
+                    // have landed on an untouched line (not on unchanged skips).
+                    fjit::code_changed(page, page + 1);
+                }
+                record_ivau(j, page, Some(line));
+                return;
+            }
+        }
+        j.icache_snap.remove(&page);
+        j.icache_lines.remove(&page);
+        let key = page | gex_abi::ALT_PAGE;
+        let own = j.page_table.forget(page).is_some();
+        let alt = j.page_table.forget(key).is_some();
+        if !own && !alt {
+            record_ivau(j, page, if force { None } else { Some(line) });
+            return;
+        }
+        record_ivau(j, page, None);
+        fjit::code_changed(page, page + 1);
+        let home = if jit_diag() { sigs::home() } else { None };
+        for (k, gone) in [(page, own), (key, alt)] {
+            if !gone {
+                continue;
+            }
+            j.retired_pages.insert(k);
+            forget_installed_on(j, k);
+            note_page_retired(
+                home.as_ref().map(|h| h.mm()),
+                k,
+                &gex_kernel::RetireWhy { start: addr, end: addr.saturating_add(1), why: "guard", prot: 0, pc },
+            );
+            let at = dir_word(k);
+            let entry = if at != u64::MAX {
+                // SAFETY: `dir_word(k)` is in the shared dispatch directory,
+                // 4-byte aligned, read atomically by every Worker's dispatch.
+                unsafe { (*(at as usize as *const AtomicU32)).swap(0, Ordering::AcqRel) }
+            } else {
+                0
+            };
+            retire_page_dense(j, k, entry);
+        }
+        let lo = page * gex_abi::DISPATCH_PAGE;
+        let hi = lo + gex_abi::DISPATCH_PAGE;
+        j.translated.retain(|&a| !(lo..hi).contains(&(a & !gex_abi::ALT_ADDR)));
+        xlate_add(3, 1);
+        let n = SMC_INVALIDATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || tracing() {
+            trace_line(&format!(
+                "gex: self-modifying-code: re-lifting page {page:#x} \
+                 (addr={addr:#x}, {n} so far)\n",
+            ));
+        }
+    });
 }
 
 /// Note the pages an installed runtime module has blocks on (`dense_on_page`).
@@ -22731,6 +22890,7 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
             match shared_slot(j, page, key) {
                 Some(base) => {
                     j.page_table.assign(page, base);
+                    j.icache_lines.insert(page & !gex_abi::ALT_PAGE, u64::MAX);
                     // And the guest's directory, which `execve` cleared.
                     let mut gm = guest();
                     let _ = gm.write_u32(gex_abi::dispatch_dir() + page * 4, base);
@@ -22764,7 +22924,7 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
     // table the lift returns is the whole of the process's. (It used to be a
     // copy taken under the lock and written back over whatever a sibling's
     // miss had installed meanwhile.)
-    let (exec, page_table, known, intrinsics, epoch) = with_px(|px| with_jit_only(|j| {
+    let (exec, page_table, known, intrinsics, epoch, ivau_seq) = with_px(|px| with_jit_only(|j| {
         refresh_ident_snapshot(px);
         let exec: Vec<(u64, u64)> = px
             .mm
@@ -22784,6 +22944,7 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
             std::mem::take(&mut j.translated),
             std::mem::take(&mut j.intrinsics),
             epoch,
+            j.ivau_seq,
         );
         jitout::OUT.store(jit_me(), std::sync::atomic::Ordering::Release);
         out
@@ -22829,7 +22990,8 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
         let retired = retired_since(epoch.0);
         let execd = jitout::EXEC_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch.1;
         let barren = modules.iter().all(|m| m.exported_blocks.is_empty());
-        if retired.is_none() || execd || barren {
+        let ivau_stale = !execd && modules.iter().any(|m| ivau_overlaps(j, ivau_seq, &m.page_lines));
+        if retired.is_none() || execd || barren || ivau_stale {
             if !execd {
                 for m in &modules {
                     for (p, b) in &m.dir_entries {
@@ -22841,8 +23003,13 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
             }
             if !barren {
                 warn_line(&format!(
-                    "[gex] recompiling {}: program replaced (or too much retired) during its translation, dropped\n",
-                    map.path
+                    "[gex] recompiling {}: {} during its translation, dropped\n",
+                    map.path,
+                    if ivau_stale {
+                        "icache line invalidated"
+                    } else {
+                        "program replaced (or too much retired)"
+                    }
                 ));
             }
             return 0usize;
@@ -22873,7 +23040,17 @@ fn recompile_object(map: &gex_kernel::CodeMap) -> usize {
                 }
             }
         }
+        let stale = retired.as_ref().is_some_and(|r| !r.is_empty());
         for m in modules {
+            for &(p, mask) in &m.page_lines {
+                if let Some(cur) = j.icache_lines.get_mut(&p) {
+                    *cur |= mask;
+                } else if !stale && m.dir_entries.iter().any(|&(dp, _)| (dp & !gex_abi::ALT_PAGE) == p) {
+                    j.icache_lines.insert(p, mask);
+                } else {
+                    j.icache_lines.insert(p, u64::MAX);
+                }
+            }
             push_pending(j, m.dir_entries, m.table_slots, m.wasm, 0);
             note_module_dense(j, m.module_id);
         }
@@ -23604,7 +23781,11 @@ pub extern "C" fn gex_page_dump(out: u32, cap: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn gex_adopt_page(page: i64, entry: u32) {
     phase(3);
-    with_jit_only(|j| j.page_table.assign(page as u64, entry));
+    with_jit_only(|j| {
+        let p = page as u64;
+        j.page_table.assign(p, entry);
+        j.icache_lines.insert(p & !gex_abi::ALT_PAGE, u64::MAX);
+    });
 }
 
 /// How many pages the identity map answers for.

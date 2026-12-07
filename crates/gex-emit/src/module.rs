@@ -70,6 +70,12 @@ pub struct TranslatedModule {
     /// name each is reachable under, so the host can install them in the
     /// table.
     pub exported_blocks: Vec<(u64, String)>,
+    /// Per 4 KiB guest page touched by this module's blocks: a 64-bit mask of
+    /// the 64-byte cache lines (`(addr & 4095) >> 6`) covered by `[start, end)`.
+    /// Lets `IC IVAU` skip retiring a page when the flushed cache line holds no
+    /// translated instructions (e.g. ART JIT appending a new method to an
+    /// unused region of a code-cache page).
+    pub page_lines: Vec<(u64, u64)>,
 }
 
 impl TranslatedModule {
@@ -1089,6 +1095,7 @@ impl ModuleBuilder {
         });
         let module_id = NEXT_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut page_global_bases: Vec<u32> = Vec::new();
+        let mut lines_by_page: HashMap<u64, u64> = HashMap::new();
         let compiled: Vec<(u32, (Vec<u8>, Vec<u32>))> = {
             let gir: HashMap<u64, &Block> =
                 self.pending.iter().map(|(b, _)| (b.start, b)).collect();
@@ -1101,6 +1108,17 @@ impl ModuleBuilder {
                     if let Some(e) = self.page_table.lookup(page | alt) {
                         page_bases.insert(page | alt, e);
                     }
+                }
+                let mut a = b.start & !63;
+                let hi = last & !63;
+                loop {
+                    let p = dispatch_page(a);
+                    let bit = 1u64 << (((a as usize) & 4095) >> 6);
+                    *lines_by_page.entry(p).or_insert(0) |= bit;
+                    if a >= hi {
+                        break;
+                    }
+                    a = a.saturating_add(64);
                 }
             }
             // Under `with_instantiation_globals`, a global a page for the
@@ -1504,6 +1522,7 @@ impl ModuleBuilder {
             exported_blocks,
             page_globals: page_global_bases,
             dense_entries,
+            page_lines: lines_by_page.into_iter().collect(),
         }
     }
 
@@ -1719,5 +1738,52 @@ impl ModuleBuilder {
         f.local_set(entry);
         self.emit_table_call(&mut f, index, entry);
         f.finish()
+    }
+}
+
+#[cfg(test)]
+mod page_lines_tests {
+    use super::*;
+    use gex_ir::{Block, Term};
+
+    #[test]
+    fn page_lines_covers_single_multi_and_cross_page_blocks() {
+        let mut mb = ModuleBuilder::new(0x10000, 0x2000);
+        // Single cache line: [0x10000, 0x10010) -> page 0x10, bit 0.
+        mb.add_block(Block {
+            start: 0x10000,
+            end: 0x10010,
+            stmts: Vec::new(),
+            term: Term::Goto { target: 0x10000 },
+            n_values: 0,
+            call_return: None,
+            guard: None,
+        });
+        // Block ending right on page boundary: [0x10fc0, 0x11000) -> page 0x10 bit 63 only.
+        mb.add_block(Block {
+            start: 0x10fc0,
+            end: 0x11000,
+            stmts: Vec::new(),
+            term: Term::Goto { target: 0x10fc0 },
+            n_values: 0,
+            call_return: None,
+            guard: None,
+        });
+        // Cross-page block: [0x11fe0, 0x12050) -> page 0x11 bit 63, page 0x12 bits 0 and 1.
+        mb.add_block(Block {
+            start: 0x11fe0,
+            end: 0x12050,
+            stmts: Vec::new(),
+            term: Term::Goto { target: 0x11fe0 },
+            n_values: 0,
+            call_return: None,
+            guard: None,
+        });
+        let m = mb.finish();
+        let map: HashMap<u64, u64> = m.page_lines.into_iter().collect();
+        assert_eq!(map.get(&0x10), Some(&((1u64 << 0) | (1u64 << 63))));
+        assert_eq!(map.get(&0x11), Some(&(1u64 << 63)));
+        assert_eq!(map.get(&0x12), Some(&((1u64 << 0) | (1u64 << 1))));
+        assert_eq!(map.len(), 3);
     }
 }
