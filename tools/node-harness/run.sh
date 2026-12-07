@@ -67,10 +67,12 @@ if [ "$OS" = "Darwin" ]; then
     fi
 else
     # Linux: use the host's native Mesa (surfaceless EGL by default) and bound
-    # glibc malloc arenas (default 8*nproc causes multi-GiB RSS bloat across
-    # hundreds of Node Worker threads).
-    export EGL_PLATFORM=${EGL_PLATFORM:-surfaceless}
-    export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-4}
+    # glibc malloc arenas + mmap/trim thresholds so large fork-image buffers
+    # return to the OS instead of staying retained in per-arena heaps across
+    # hundreds of Node Worker threads.
+    export EGL_PLATFORM="${EGL_PLATFORM:-surfaceless}"
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+    export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.arena_max=${MALLOC_ARENA_MAX}:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=1048576}"
     if [ -n "${GEX_MESA_LIB:-}" ]; then
         export LD_LIBRARY_PATH="$GEX_MESA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
