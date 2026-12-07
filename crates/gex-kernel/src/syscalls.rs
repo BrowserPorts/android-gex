@@ -1541,6 +1541,23 @@ pub fn clock_ns(clock: ClockFn, clk: u64) -> u64 {
     secs * 1_000_000_000 + nanos as u64
 }
 
+fn monotonic_from_with((secs, nanos): (u64, u32), base: u64, held: u64, ts: u32, clock_scale_bits: u64) -> (u64, u32) {
+    let (mut secs, mut nanos) = (secs.saturating_sub(base), nanos);
+    if held != 0 {
+        // `MONOTONIC_HELD` is recorded in unscaled host nanoseconds, whereas
+        // when `time_scale() > 1` the caller's clock input (`browser_clock` /
+        // `system_clock`) has already divided elapsed host time by `ts`.
+        let held = if ts > 1 { held / ts as u64 } else { held };
+        let ns = (secs * 1_000_000_000 + nanos as u64).saturating_sub(held);
+        (secs, nanos) = (ns / 1_000_000_000, (ns % 1_000_000_000) as u32);
+    }
+    if clock_scale_bits == 0 {
+        return (secs, nanos);
+    }
+    let ns = ((secs as f64 * 1e9 + nanos as f64) * f64::from_bits(clock_scale_bits)) as u64;
+    (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+}
+
 fn monotonic_from((secs, nanos): (u64, u32)) -> (u64, u32) {
     use std::sync::atomic::Ordering;
     let mut base = MONOTONIC_BASE.load(Ordering::Relaxed);
@@ -1557,18 +1574,7 @@ fn monotonic_from((secs, nanos): (u64, u32)) -> (u64, u32) {
             Err(other) => other,
         };
     }
-    let (mut secs, mut nanos) = (secs.saturating_sub(base), nanos);
-    let held = MONOTONIC_HELD.load(Ordering::Relaxed);
-    if held != 0 {
-        let ns = (secs * 1_000_000_000 + nanos as u64).saturating_sub(held);
-        (secs, nanos) = (ns / 1_000_000_000, (ns % 1_000_000_000) as u32);
-    }
-    let scale = CLOCK_SCALE.load(Ordering::Relaxed);
-    if scale == 0 {
-        return (secs, nanos);
-    }
-    let ns = ((secs as f64 * 1e9 + nanos as f64) * f64::from_bits(scale)) as u64;
-    (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+    monotonic_from_with((secs, nanos), base, MONOTONIC_HELD.load(Ordering::Relaxed), time_scale(), CLOCK_SCALE.load(Ordering::Relaxed))
 }
 
 /// `getrusage`'s `who`: the process (`RUSAGE_SELF`, 0), its reaped
@@ -18725,6 +18731,43 @@ mod tests {
             let other = read(&mut k, &mut mem, clk);
             assert!(other.abs_diff(mono) <= 1, "clock {clk}: {other} vs {mono}");
         }
+    }
+
+    #[test]
+    fn monotonic_held_scales_with_time_scale_across_snapshot_restore() {
+        let base_s = 1_796_618_850u64;
+        let base_ns = base_s * 1_000_000_000;
+        let slowed = |host_ns: u64, ts: u32| -> (u64, u32) {
+            let ns = base_ns + host_ns.saturating_sub(base_ns) / ts as u64;
+            (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+        };
+        let to_ns = |(s, n): (u64, u32)| s * 1_000_000_000 + n as u64;
+
+        // With time_scale=8: 2040s uptime (255s guest), then 410s saved pause.
+        // Without scaling `held`, 306s - 410s underflowed to 0; with scaling,
+        // monotonic time continues smoothly from 255s (never backwards).
+        let t_save = base_ns + 2040 * 1_000_000_000 + 123_456_789;
+        let before = to_ns(monotonic_from_with(slowed(t_save, 8), base_s, 0, 8, 0));
+        let pause1 = 410 * 1_000_000_000 + 987_654_321;
+        let after1 = to_ns(monotonic_from_with(slowed(t_save + pause1, 8), base_s, pause1, 8, 0));
+        assert!(after1 >= before && after1 - before <= 1, "before={before} after1={after1}");
+
+        // Second pause + restore after 80s more host work (+10s guest).
+        let work = 80 * 1_000_000_000;
+        let pause2 = 600 * 1_000_000_000 + 555_555_555;
+        let before2 = to_ns(monotonic_from_with(slowed(t_save + pause1 + work, 8), base_s, pause1, 8, 0));
+        let after2 = to_ns(monotonic_from_with(slowed(t_save + pause1 + work + pause2, 8), base_s, pause1 + pause2, 8, 0));
+        assert!(after2 >= before2 && after2 - before2 <= 1, "before2={before2} after2={after2}");
+        assert!(before2 >= before + 10 * 1_000_000_000 - 1 && before2 <= before + 10 * 1_000_000_000 + 1);
+
+        // With time_scale=1 and benchmark clock_scale=2.0, `held` stays unscaled.
+        let t1 = (base_s + 50, 0);
+        let t2 = (base_s + 70, 0);
+        let held = 20 * 1_000_000_000;
+        assert_eq!(
+            monotonic_from_with(t1, base_s, 0, 1, 2.0f64.to_bits()),
+            monotonic_from_with(t2, base_s, held, 1, 2.0f64.to_bits()),
+        );
     }
 
     /// `writev` to a full blocking pipe parks on its first non-empty vector,
