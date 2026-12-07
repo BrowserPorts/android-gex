@@ -43,7 +43,7 @@
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
 import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -57,6 +57,7 @@ import { pageHosts } from './page-host.mjs';
 import { envOptions } from './options.mjs';
 import { makeGlChannel, serveGl } from './gl-bridge.mjs';
 import { makeGfxstreamChannel, serveGfxstream } from './gfxstream-bridge.mjs';
+import { makeVportChannel, serveVports, VPORT_BLUETOOTH, VPORT_MODEM } from './vport-bridge.mjs';
 
 /** GEX_PAGE_HOSTS's `name=DIR_OR_URL,...` as page-host.mjs's `pageHosts`,
  *  a directory against this one. */
@@ -499,7 +500,7 @@ const snapCpFilter = (src) => {
 };
 async function snapTake() {
   const resume = process.env.GEX_SNAP_RESUME === '1';
-  let gfxBytes = 0, pfHandles = 0, bindCount = 0;
+  let gfxBytes = 0, pfHandles = 0, bindCount = 0, vportCount = 0;
   const r = await host.snapshot({
     timeout: Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000),
     resume,
@@ -532,6 +533,14 @@ async function snapTake() {
           handles: snapHandles,
         }));
       }
+      const vpOut = join(SNAP_OUT, 'vports.json');
+      if (vportServer) {
+        const vp = vportServer.snapshot();
+        vportCount = vp.open.length;
+        writeFileSync(vpOut, JSON.stringify(vp));
+      } else {
+        rmSync(vpOut, { force: true });
+      }
     },
   });
   if (r.refused) {
@@ -551,7 +560,8 @@ async function snapTake() {
     + `stop ${r.stopMs.toFixed(1)} ms, copy ${r.copyMs.toFixed(1)} ms, write ${(performance.now() - t0).toFixed(1)} ms, ${(bytes / 1048576).toFixed(1)} MiB`
     + ` (and ${(byRef / 1048576).toFixed(1)} MiB of the kernel's by reference`
     + `${gfxBytes ? `, gfxstream ${(gfxBytes / 1048576).toFixed(1)} MiB` : ''}`
-    + `${pfHandles || bindCount ? `, pagefs ${pfHandles} handles / ${bindCount} bind dirs` : ''})\n`);
+    + `${pfHandles || bindCount ? `, pagefs ${pfHandles} handles / ${bindCount} bind dirs` : ''}`
+    + `${vportCount ? `, vports ${vportCount}` : ''})\n`);
   if (!resume) process.exit(0);
 }
 // A memory as the snapshot holds it (its nonzero runs): NAME.bin the runs'
@@ -677,6 +687,26 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   }
 } else if (process.env.GEX_GL_CHANNEL === '1') {
   glChannel = makeGlChannel();
+}
+
+// GEX_EMULATOR_MODEM=<unix-sock> / GEX_EMULATOR_BLUETOOTH=<host:port>: bridge
+// virtio-serial ports (`vport0pN`) when `GEX_EMULATOR_HOST=1`.
+let vportChannel = undefined;
+let vportMask = 0;
+let vportServer = null;
+if (process.env.GEX_EMULATOR_HOST === '1') {
+  const modem = process.env.GEX_EMULATOR_MODEM || undefined;
+  const bluetooth = process.env.GEX_EMULATOR_BLUETOOTH || undefined;
+  if (modem) vportMask |= VPORT_MODEM;
+  if (bluetooth) vportMask |= VPORT_BLUETOOTH;
+  if (vportMask) {
+    if (SINGLE) {
+      process.stderr.write('gex: GEX_EMULATOR_MODEM / GEX_EMULATOR_BLUETOOTH require worker threads (not GEX_SINGLE=1)\n');
+      process.exit(2);
+    }
+    vportChannel = makeVportChannel();
+    vportServer = serveVports({ modem, bluetooth }, vportChannel, { createConnection });
+  }
 }
 
 // --sysroot <hostDir> / --bind-dir <guest>=<host>: serve host directories on
@@ -1087,6 +1117,8 @@ const host = new ProcessHost({
     // serves it on the host GPU (metalgldrv on macOS, Mesa on Linux).
     glChannel,
     gfxstreamChannel,
+    vportChannel,
+    vportMask: vportMask || undefined,
     pageFs: pageFsHost?.control,
     bootconfig: bootconfig || undefined,
     emulatorHost: process.env.GEX_EMULATOR_HOST === '1' || undefined,
@@ -1607,6 +1639,18 @@ try {
       glAddon.gfxstreamRestore(gfxPath);
       process.stderr.write(`[gex] restore: gfxstream replayed in ${(performance.now() - g0).toFixed(1)} ms\n`);
     }
+    const vpPath = join(SNAP_IN, 'vports.json');
+    if (existsSync(vpPath)) {
+      const vp = JSON.parse(readFileSync(vpPath, 'utf8'));
+      if (vportServer) {
+        const res = await vportServer.restore(vp);
+        if (res.restored || res.skipped) {
+          process.stderr.write(`[gex] restore: vports ${res.restored} reconnected${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
+        }
+      } else if ((vp?.open?.length ?? 0) > 0) {
+        process.stderr.write(`[gex] restore: warning: snapshot had ${vp.open.length} open virtio port(s), but GEX_EMULATOR_MODEM/BLUETOOTH is not configured\n`);
+      }
+    }
     process.stderr.write(`[gex] restore: read in ${(performance.now() - t0).toFixed(1)} ms\n`);
     status = await host.restore(snap, {
       sources: snap.kernel.refs?.length ? await snapSourcesMake() : null,
@@ -1679,6 +1723,7 @@ try {
 // does not wait for them to drain. Setting the code lets node finish the writes.
 if (glServer) glServer.stop();
 if (gfxstreamServer) gfxstreamServer.stop();
+if (vportServer) vportServer.stop();
 if (pageFsHost) pageFsHost.stop();
 if (hostForwardConns.size > 0) {
   await Promise.all([...hostForwardConns].map((c) => c.flushAndClose()));

@@ -1571,7 +1571,7 @@ export class Gex {
    *  constructor is told. Per runtime, not a global: the single-thread
    *  build's processes of both flavours share one realm. */
   #wide = false;
-  #memory; #shim; #guest; #env; #u8; #imports; #net = null; #netShared = false; #gl = null; #d3d = false; #gfxstream = null; #emulatorHost = false; #bootconfig = null; #wl = null;
+  #memory; #shim; #guest; #env; #u8; #imports; #net = null; #netShared = false; #gl = null; #d3d = false; #gfxstream = null; #vports = null; #vportMask = 0; #emulatorHost = false; #bootconfig = null; #wl = null;
   // The channel `#turn` posts to itself on, made once and kept.
   #tick = null;
   // Translated modules this Worker has put into its own dispatch tables. Per
@@ -2642,6 +2642,15 @@ export class Gex {
           (this.#gfxstream ? this.#gfxstream.dmaWrite(this.#memory, offset, buf, len) : 0),
         gfxstream_dma_changes: () =>
           (this.#gfxstream ? this.#gfxstream.dmaChanges() : 0),
+        vport_open: (name, len) =>
+          (this.#vports ? this.#vports.open(this.#memory, name, len) : -5),
+        vport_write: (handle, buf, len) =>
+          (this.#vports ? this.#vports.write(this.#memory, handle, buf, len) : -32),
+        vport_read: (handle, buf, len) =>
+          (this.#vports ? this.#vports.read(this.#memory, handle, buf, len) : 0),
+        vport_close: (handle) => {
+          this.#vports?.close(handle);
+        },
         // This pump's scene: `count` surface records at `ptr` in this memory,
         // saying where each surface's pixels are rather than carrying them. The
         // compositor reads those addresses out of this same memory, so a frame
@@ -2736,6 +2745,7 @@ export class Gex {
     }
     this.#applyBootconfig();
     this.#shim.exports.gex_set_gfxstream?.(this.#gfxstream ? 1 : 0);
+    if (this.#vportMask) this.#shim.exports.gex_set_vports?.(this.#vportMask);
     // And `useCgen`, before the process boots: the exe and ntdll are mapped
     // there, and their units are looked up then.
     if (this.#cgenMode) this.#shim.exports.gex_cgen_set_mode?.(this.#cgenMode);
@@ -3403,6 +3413,7 @@ export class Gex {
       }
       this.#applyBootconfig();
       this.#shim.exports.gex_set_gfxstream?.(this.#gfxstream ? 1 : 0);
+      if (this.#vportMask) this.#shim.exports.gex_set_vports?.(this.#vportMask);
       this.#shim.exports.gex_set_wl?.(this.#wl ? 1 : 0);
       if (this.#wlOut) this.#shim.exports.gex_set_wl_output?.(...this.#wlOut);
       if (this.#wlOut) this.#shim.exports.gex_set_wl_scale?.(this.#wlScale);
@@ -9125,6 +9136,12 @@ export class Gex {
   useGfxstream(gfx) {
     this.#gfxstream = gfx;
     this.#shim?.exports?.gex_set_gfxstream?.(gfx ? 1 : 0);
+  }
+
+  useVports(vports, mask) {
+    this.#vports = vports;
+    this.#vportMask = vports ? (mask | 0) : 0;
+    if (this.#vportMask) this.#shim?.exports?.gex_set_vports?.(this.#vportMask);
   }
 
   useEmulatorHost(on) {

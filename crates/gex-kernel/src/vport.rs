@@ -250,6 +250,16 @@ impl FileHandle for Port {
         !self.host_connected()
     }
 
+    fn ready_in_ns(&self) -> Option<u64> {
+        // Host-backed virtio-serial sockets deliver bytes outside kernel wait
+        // queues. While the host end is connected, wake parked readers/pollers
+        // at ~2 ms wall-clock cadence (waitq::soonest_of scales by time_scale).
+        self.host_connected().then(|| {
+            let scale = crate::syscalls::time_scale().max(1) as u64;
+            (2_000_000 / scale).max(250_000)
+        })
+    }
+
     fn metadata(&self) -> Result<Metadata, Errno> {
         Ok((self.node)())
     }
@@ -338,6 +348,7 @@ mod tests {
         let mut buf = [0u8; 16];
         assert_eq!(p.read_at(0, &mut buf), Err(Errno::EAGAIN));
         assert!(!p.poll_readable() && p.poll_writable() && !p.poll_hup());
+        assert!(p.ready_in_ns().is_some());
         assert_eq!(p.write_at(0, b"ATE0Q0V1\r"), Ok(9));
         assert!(p.poll_readable());
         assert_eq!(p.read_at(0, &mut buf), Ok(3));
@@ -345,6 +356,7 @@ mod tests {
         gone.store(true, Ordering::SeqCst);
         assert_eq!(p.read_at(0, &mut buf), Ok(0));
         assert!(p.poll_readable() && !p.poll_writable() && p.poll_hup());
+        assert!(p.ready_in_ns().is_none());
         assert_eq!(p.write_at(0, b"AT\r"), Err(Errno::EAGAIN));
         drop(p);
         let p = open(1, Arc::clone(&node)).unwrap();
@@ -368,6 +380,7 @@ mod tests {
         assert_eq!(q.read_at(0, &mut buf), Ok(0));
         assert_eq!(q.write_at(0, b"x"), Err(Errno::EAGAIN));
         assert!(q.poll_hup());
+        assert!(q.ready_in_ns().is_none());
         assert_eq!(crate::vfs::sysfs::Attributes::read(&Attrs("modem".into()), "name"), Some((0o444, "modem\n".to_string())));
     }
 }

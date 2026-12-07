@@ -373,6 +373,7 @@ const runs = (carry?.runs ?? 0) + 1;
 const bridgeImports = {
   gl: () => import('./gl-bridge.mjs'),
   gfxstream: () => import('./gfxstream-bridge.mjs'),
+  vports: () => import('./vport-bridge.mjs'),
   wl: () => import('./wl-bridge.mjs'),
   net: () => import('./net-bridge.mjs'),
 };
@@ -1155,6 +1156,10 @@ async function handle(msg) {
   if (msg.gfxstreamChannel) {
     const { GfxstreamProxy } = await bridge('gfxstream');
     gex.useGfxstream(new GfxstreamProxy(msg.gfxstreamChannel));
+  }
+  if (msg.vportChannel && msg.vportMask) {
+    const { VportProxy } = await bridge('vports');
+    gex.useVports(new VportProxy(msg.vportChannel), msg.vportMask);
   }
   // The Wayland compositor: this process's window into the scene arena the
   // compositor worker draws from. `useWl` sets the flag `gex_set_wl` reads at
