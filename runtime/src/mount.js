@@ -16,6 +16,8 @@ const ERRNO = {
 };
 const TYPE = { file: 1, directory: 2, symlink: 3 };
 const STAT_BYTES = 40;
+const DEC = new TextDecoder();
+const ENC = new TextEncoder();
 
 /** An error a provider threw, as a negated errno: its `errno` (positive or
  *  negative), its `code` ('ENOENT'), a DOMException's name, else EIO. */
@@ -234,7 +236,7 @@ export class PageFsHost {
     let p = 32;
     const text = () => {
       const n = dv.getUint32(p, true);
-      const s = new TextDecoder().decode(req.subarray(p + 4, p + 4 + n));
+      const s = DEC.decode(req.subarray(p + 4, p + 4 + n));
       p += 4 + n;
       return s;
     };
@@ -323,7 +325,7 @@ export class PageFsHost {
         return [0, null];
       case OP.READLINK: {
         if (!fs.readlink) throw fail('EINVAL');
-        return this.#bytes(new TextEncoder().encode(await fs.readlink(path)));
+        return this.#bytes(ENC.encode(await fs.readlink(path)));
       }
       case OP.SYMLINK:
         if (!fs.symlink) throw fail('EPERM');
@@ -352,10 +354,10 @@ export class PageFsHost {
    *  error's text. */
   async #call1(req) {
     const z = req.indexOf(0);
-    const name = new TextDecoder().decode(req.subarray(0, z < 0 ? req.length : z));
-    const json = z < 0 ? '' : new TextDecoder().decode(req.subarray(z + 1));
+    const name = DEC.decode(req.subarray(0, z < 0 ? req.length : z));
+    const json = z < 0 ? '' : DEC.decode(req.subarray(z + 1));
     const { ok, text } = await this.#hostCall(name, json);
-    const body = new TextEncoder().encode(text);
+    const body = ENC.encode(text);
     const answer = new Uint8Array(1 + body.length);
     answer[0] = ok ? 0 : 1;
     answer.set(body, 1);
@@ -428,9 +430,8 @@ export class PageFsHost {
     const out = new Uint8Array(SLOT - DATA);
     let at = 0;
     let n = 0;
-    const enc = new TextEncoder();
     for (let i = from; i < list.length; i++) {
-      const name = enc.encode(list[i][0]);
+      const name = ENC.encode(list[i][0]);
       if (at + 3 + name.length > out.length) break;
       out[at] = list[i][1];
       out[at + 1] = name.length & 0xff;

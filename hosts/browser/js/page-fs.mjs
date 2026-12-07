@@ -14,7 +14,7 @@
 //   i32 [2] the request's length, [3] the answer's
 //   bytes DATA..: the request, then the answer in its place
 
-export const SLOTS = 8;
+export const SLOTS = 32;
 export const HEAD = 64;
 export const DATA = 16;
 /** pagefs.rs CHUNK, and room for the request's header and two paths. */
