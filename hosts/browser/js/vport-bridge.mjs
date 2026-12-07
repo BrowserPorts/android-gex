@@ -26,6 +26,7 @@ const OP_OPEN = 1;
 const OP_WRITE = 2;
 const OP_READ = 3;
 const OP_CLOSE = 4;
+const OP_POLL = 5;
 
 const EAGAIN = -11;
 const EIO = -5;
@@ -33,6 +34,9 @@ const EPIPE = -32;
 
 const CONNECT_TIMEOUT_MS = 5000;
 const MAX_INBOX_BYTES = 1024 * 1024;
+// Keep packed OP_POLL results strictly non-negative i32 (`(buffered << 2) | bits <= 0x7fffffff`)
+// so negative RPC errors (e.g. EIO = -5) are unambiguously detected by `VportProxy.poll`.
+const POLL_MAX_BUFFERED = 0x1fffffff;
 
 export const VPORT_DATA_BYTES = 64 * 1024;
 export const VPORT_MODEM = 1 << 0;
@@ -168,12 +172,15 @@ export function serveVports(config, channel, { createConnection } = {}) {
     });
     sock.on('end', () => {
       entry.closed = true;
+      entry.needDrain = false;
     });
     sock.on('close', () => {
       entry.closed = true;
+      entry.needDrain = false;
     });
     sock.on('error', () => {
       entry.closed = true;
+      entry.needDrain = false;
       sock.destroy();
     });
     if (onEarlyError) sock.off('error', onEarlyError);
@@ -214,7 +221,7 @@ export function serveVports(config, channel, { createConnection } = {}) {
             sock.destroy();
             reply(EIO);
           } else {
-            const entry = { name, sock, chunks: [], buffered: 0, closed: false, paused: false };
+            const entry = { name, sock, chunks: [], buffered: 0, closed: false, paused: false, needDrain: false };
             attachSocket(entry, sock, onEarlyError, hadEarlyError);
             handles.set(h, entry);
             reply(h);
@@ -238,11 +245,19 @@ export function serveVports(config, channel, { createConnection } = {}) {
         const entry = handles.get(arg0);
         if (!entry || entry.closed || !entry.sock || entry.sock.destroyed || !entry.sock.writable) {
           res = EPIPE;
+        } else if (entry.needDrain) {
+          res = EAGAIN;
         } else {
           const cap = Math.min(len, data.byteLength);
           // Copy out of the shared buffer before queuing async socket I/O.
           const copy = Buffer.from(data.subarray(0, cap));
-          entry.sock.write(copy);
+          const ok = entry.sock.write(copy);
+          if (!ok && !entry.closed) {
+            entry.needDrain = true;
+            entry.sock.once('drain', () => {
+              entry.needDrain = false;
+            });
+          }
           res = copy.length;
         }
       } else if (op === OP_READ) {
@@ -271,6 +286,16 @@ export function serveVports(config, channel, { createConnection } = {}) {
             entry.sock.resume();
           }
           res = off;
+        }
+      } else if (op === OP_POLL) {
+        const entry = handles.get(arg0);
+        if (!entry) {
+          res = 1; // closed, not writable, 0 buffered
+        } else {
+          const closedBit = entry.closed ? 1 : 0;
+          const writableBit = (!entry.closed && !entry.needDrain && entry.sock && !entry.sock.destroyed && entry.sock.writable) ? 2 : 0;
+          const buffered = Math.min(entry.buffered, POLL_MAX_BUFFERED);
+          res = ((buffered << 2) | writableBit | closedBit) | 0;
         }
       } else if (op === OP_CLOSE) {
         const entry = handles.get(arg0);
@@ -346,21 +371,21 @@ export function serveVports(config, channel, { createConnection } = {}) {
         const buffered = pendingBuf?.length ?? 0;
         if (item.closed) {
           if (chunks.length > 0) {
-            handles.set(handle, { name: item.name, sock: null, chunks, buffered, closed: true, paused: false });
+            handles.set(handle, { name: item.name, sock: null, chunks, buffered, closed: true, paused: false, needDrain: false });
           }
           skipped++;
           continue;
         }
         try {
           const { sock, onEarlyError, hadEarlyError } = await connectPort(item.name);
-          const entry = { name: item.name, sock, chunks, buffered, closed: false, paused: false };
+          const entry = { name: item.name, sock, chunks, buffered, closed: false, paused: false, needDrain: false };
           attachSocket(entry, sock, onEarlyError, hadEarlyError);
           handles.set(handle, entry);
           restored++;
         } catch (err) {
           console.error(`[gex-vport-bridge] restore port ${item.name} (${handle}): ${err?.message ?? err}`);
           if (chunks.length > 0) {
-            handles.set(handle, { name: item.name, sock: null, chunks, buffered, closed: true, paused: false });
+            handles.set(handle, { name: item.name, sock: null, chunks, buffered, closed: true, paused: false, needDrain: false });
           }
           skipped++;
         }
@@ -392,15 +417,15 @@ export class VportProxy {
     this.#data = new Uint8Array(channel.data);
   }
 
-  #call(op, arg0, len, fill, take) {
+  #call(op, arg0, len, fill, take, errVal = EIO) {
     const ctl = this.#ctl;
-    if (Atomics.load(ctl, HOST) <= 0) return EIO;
+    if (Atomics.load(ctl, HOST) <= 0) return errVal;
     while (Atomics.compareExchange(ctl, LOCK, 0, 1) !== 0) {
       Atomics.wait(ctl, LOCK, 1, 5);
-      if (Atomics.load(ctl, HOST) < 0) return EIO;
+      if (Atomics.load(ctl, HOST) < 0) return errVal;
     }
     try {
-      if (Atomics.load(ctl, HOST) <= 0) return EIO;
+      if (Atomics.load(ctl, HOST) <= 0) return errVal;
       if (fill) fill(this.#data);
       Atomics.store(ctl, OP, op);
       Atomics.store(ctl, ARG0, arg0 | 0);
@@ -409,9 +434,9 @@ export class VportProxy {
       Atomics.notify(ctl, STATE, 1);
       while (Atomics.load(ctl, STATE) === REQUEST) {
         Atomics.wait(ctl, STATE, REQUEST, 50);
-        if (Atomics.load(ctl, HOST) < 0) return EIO;
+        if (Atomics.load(ctl, HOST) < 0) return errVal;
       }
-      if (Atomics.load(ctl, HOST) < 0) return EIO;
+      if (Atomics.load(ctl, HOST) < 0) return errVal;
       const res = Atomics.load(ctl, RESULT);
       if (take && res > 0) take(this.#data, res);
       Atomics.store(ctl, STATE, IDLE);
@@ -447,6 +472,11 @@ export class VportProxy {
     return this.#call(OP_READ, handle >>> 0, n, null, (src, got) => {
       dst.set(src.subarray(0, got), 0);
     });
+  }
+
+  poll(handle) {
+    const r = this.#call(OP_POLL, handle >>> 0, 0, null, null, 1);
+    return r < 0 ? 1 : (r >>> 0);
   }
 
   close(handle) {

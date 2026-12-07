@@ -529,6 +529,14 @@ async function endUnstarted(msg) {
   else k.k_exit(pid, -9);
   k.k_pipe_forget?.(pid);
   k.k_pty_forget?.(pid);
+  k.k_vport_forget?.(pid);
+  if (k.k_vport_pop_dead && msg.vportChannel) {
+    const { VportProxy } = await import('./vport-bridge.mjs');
+    const vp = new VportProxy(msg.vportChannel);
+    for (let h = k.k_vport_pop_dead() >>> 0; h !== 0; h = k.k_vport_pop_dead() >>> 0) {
+      vp.close(h);
+    }
+  }
 }
 
 async function handle(msg) {

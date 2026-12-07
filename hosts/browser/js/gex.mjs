@@ -2648,6 +2648,8 @@ export class Gex {
           (this.#vports ? this.#vports.write(this.#memory, handle, buf, len) : -32),
         vport_read: (handle, buf, len) =>
           (this.#vports ? this.#vports.read(this.#memory, handle, buf, len) : 0),
+        vport_poll: (handle) =>
+          (this.#vports ? this.#vports.poll(handle) : 1),
         vport_close: (handle) => {
           this.#vports?.close(handle);
         },

@@ -16,7 +16,16 @@ extern "C" {
     fn vport_open(name: f64, len: u32) -> i32;
     fn vport_write(handle: u32, buf: f64, len: u32) -> i32;
     fn vport_read(handle: u32, buf: f64, len: u32) -> i32;
+    fn vport_poll(handle: u32) -> u32;
     fn vport_close(handle: u32);
+}
+
+/// Close any orphaned host bridge handles queued by the global kernel when a
+/// process died abnormally or an in-flight fd token was dropped.
+pub(crate) fn drain_dead() {
+    while let Some(h) = crate::vport_pop_dead() {
+        unsafe { vport_close(h) };
+    }
 }
 
 /// Register host-backed virtio-serial ports (`bit 0` = `modem`, `bit 1` = `bluetooth`).
@@ -53,12 +62,40 @@ impl Backend for HostPorts {
         if h <= 0 {
             return None;
         }
-        Some(Box::new(RemoteLink { handle: h as u32 }))
+        // When the global kernel owns exclusivity/refcounting, `HostPorts::release`
+        // closes the host handle once the final cross-process holder drops it.
+        let close_on_drop = !crate::vport_global_active();
+        Some(Box::new(RemoteLink { handle: h as u32, close_on_drop }))
     }
+
+    fn claim(&self, minor: u32) -> Option<Result<(), Errno>> {
+        drain_dead();
+        crate::vport_claim(minor)
+    }
+
+    fn note_handle(&self, minor: u32, host_handle: u32) {
+        crate::vport_set_handle(minor, host_handle);
+    }
+
+    fn release(&self, minor: u32, host_handle: Option<u32>) {
+        if crate::vport_release(minor) == 0 {
+            if let Some(h) = host_handle {
+                unsafe { vport_close(h) };
+            }
+        }
+        drain_dead();
+    }
+}
+
+/// Adopt an already-referenced host virtio-serial handle (inherited across
+/// `fork()` or passed over `SCM_RIGHTS` / Binder).
+pub fn adopt_link(handle: u32) -> Box<dyn Link> {
+    Box::new(RemoteLink { handle, close_on_drop: false })
 }
 
 struct RemoteLink {
     handle: u32,
+    close_on_drop: bool,
 }
 
 impl Link for RemoteLink {
@@ -69,6 +106,8 @@ impl Link for RemoteLink {
         let r = unsafe { vport_write(self.handle, data.as_ptr() as usize as f64, data.len() as u32) };
         if r >= 0 {
             Ok(r as usize)
+        } else if r == -11 {
+            Err(Errno::EAGAIN)
         } else {
             Err(Errno::EPIPE)
         }
@@ -89,10 +128,28 @@ impl Link for RemoteLink {
             Ok(Some(0))
         }
     }
+
+    fn shares_host_buffer(&self) -> bool {
+        true
+    }
+
+    fn status(&self) -> Option<(usize, bool, bool)> {
+        let bits = unsafe { vport_poll(self.handle) };
+        let closed = (bits & 1) != 0;
+        let writable = (bits & 2) != 0;
+        let buffered = (bits >> 2) as usize;
+        Some((buffered, writable, closed))
+    }
+
+    fn host_handle(&self) -> Option<u32> {
+        Some(self.handle)
+    }
 }
 
 impl Drop for RemoteLink {
     fn drop(&mut self) {
-        unsafe { vport_close(self.handle) };
+        if self.close_on_drop {
+            unsafe { vport_close(self.handle) };
+        }
     }
 }

@@ -3077,6 +3077,58 @@ pub extern "C" fn k_gfxpipe_unref(handle: u32) -> u32 {
     }
 }
 
+/// Cross-worker exclusivity and holder tracking for virtio-serial ports
+/// (`vport0pN`). Tracks holders by pid (and `IN_FLIGHT` for `SCM_RIGHTS` /
+/// Binder tokens) so abnormal exits, unstarted forks, and dropped tokens never
+/// strand a port in `EBUSY` or leak its host socket handle.
+fn vport_table() -> &'static Mutex<gex_kernel::vport::HolderTable> {
+    static T: OnceLock<Mutex<gex_kernel::vport::HolderTable>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(gex_kernel::vport::HolderTable::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn k_vport_claim(minor: u32, pid: i32) -> i32 {
+    match vport_table().lock().unwrap_or_else(|e| e.into_inner()).claim(minor, pid) {
+        Ok(()) => 0,
+        Err(e) => -e.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn k_vport_set_handle(minor: u32, handle: u32) {
+    vport_table().lock().unwrap_or_else(|e| e.into_inner()).set_handle(minor, handle);
+}
+
+#[no_mangle]
+pub extern "C" fn k_vport_dup(minor: u32, holder: i32) -> i32 {
+    match vport_table().lock().unwrap_or_else(|e| e.into_inner()).dup(minor, holder) {
+        Ok(()) => 0,
+        Err(e) => -e.0,
+    }
+}
+
+/// Release one holder reference. Returns `0` when the final holder dropped it
+/// (caller should close the host handle), `> 0` when other holders remain, or
+/// `u32::MAX` if `minor`/`pid` was not held (preventing double-close).
+#[no_mangle]
+pub extern "C" fn k_vport_release(minor: u32, pid: i32) -> u32 {
+    vport_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release(minor, pid)
+        .unwrap_or(u32::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn k_vport_forget(pid: i32) -> u32 {
+    vport_table().lock().unwrap_or_else(|e| e.into_inner()).forget(pid)
+}
+
+#[no_mangle]
+pub extern "C" fn k_vport_pop_dead() -> u32 {
+    vport_table().lock().unwrap_or_else(|e| e.into_inner()).pop_dead().unwrap_or(0)
+}
+
 /// What a process has used, said by the process itself
 /// (`ProcTable::set_usage`).
 #[no_mangle]
@@ -6185,6 +6237,10 @@ fn pipe_of(name: &str) -> Option<i32> {
     name.strip_prefix("pipe:[")?.strip_suffix(']')?.parse().ok()
 }
 
+fn vport_of(name: &str) -> Option<u32> {
+    name.strip_prefix("vport:")?.split(':').next()?.parse::<u32>().ok().filter(|&m| m > 0)
+}
+
 impl Drop for FdToken {
     fn drop(&mut self) {
         if taken().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.serial) {
@@ -6193,6 +6249,8 @@ impl Drop for FdToken {
         let (flags, name) = desc_name(&self.desc);
         if let Some(id) = pipe_of(name) {
             k_pipe_close_end(id, (flags & 3 != 0) as i32, IN_FLIGHT);
+        } else if let Some(minor) = vport_of(name) {
+            vport_table().lock().unwrap_or_else(|e| e.into_inner()).release_in_flight(minor, IN_FLIGHT);
         } else if let Some(id) = name.strip_prefix('#').and_then(|v| v.parse().ok()) {
             k_fs_close(id);
         } else if let Some(id) = name.strip_prefix("sock:").and_then(|v| v.split(':').next()?.parse().ok()) {
@@ -6239,6 +6297,8 @@ pub(crate) fn claim_fd_token(f: &std::sync::Arc<gex_kernel::file::OpenFile>, pid
             }
         }
         h.entry(pid).or_default().push((pipe, write));
+    } else if let Some(minor) = vport_of(name) {
+        vport_table().lock().unwrap_or_else(|e| e.into_inner()).transfer(minor, IN_FLIGHT, pid);
     }
     taken().lock().unwrap_or_else(|e| e.into_inner()).insert(serial);
     Some(desc.to_string())
@@ -6375,6 +6435,8 @@ fn sock_read_fds_inner(
                 }
             }
             h.entry(pid).or_default().push((pipe, write));
+        } else if let Some(minor) = vport_of(name) {
+            vport_table().lock().unwrap_or_else(|e| e.into_inner()).transfer(minor, IN_FLIGHT, pid);
         }
         taken().lock().unwrap_or_else(|e| e.into_inner()).insert(serial);
         text.push_str(desc);

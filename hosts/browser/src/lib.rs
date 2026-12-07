@@ -552,6 +552,12 @@ extern "C" {
     fn k_gas_ping(id: u32, off: u64, size: u64, meta: u64) -> u64;
     fn k_gfxpipe_ref(handle: u32);
     fn k_gfxpipe_unref(handle: u32) -> u32;
+    fn k_vport_claim(minor: u32, pid: i32) -> i32;
+    fn k_vport_set_handle(minor: u32, handle: u32);
+    fn k_vport_dup(minor: u32, holder: i32) -> i32;
+    fn k_vport_release(minor: u32, pid: i32) -> u32;
+    fn k_vport_forget(pid: i32) -> u32;
+    fn k_vport_pop_dead() -> u32;
     fn k_proc_set_usage(pid: i32, cpu_ns: u64, rss: u64, vsize: u64, start_ns: u64);
     fn k_proc_add_task_cpu(tid: i32, ns: u64);
     fn k_proc_set_task_name(tid: i32, at: gex_kernel::PAddr, len: u32);
@@ -1752,6 +1758,44 @@ pub(crate) fn gfxpipe_unref(handle: u32) -> u32 {
         unsafe { k_gfxpipe_unref(handle) }
     } else {
         0
+    }
+}
+pub(crate) fn vport_global_active() -> bool {
+    unsafe { k_present() != 0 }
+}
+pub(crate) fn vport_claim(minor: u32) -> Option<Result<(), Errno>> {
+    if unsafe { k_present() } == 0 {
+        return None;
+    }
+    let r = unsafe { k_vport_claim(minor, my_pid()) };
+    Some(if r == 0 { Ok(()) } else { Err(Errno(-r)) })
+}
+pub(crate) fn vport_set_handle(minor: u32, handle: u32) {
+    if unsafe { k_present() } != 0 {
+        unsafe { k_vport_set_handle(minor, handle) };
+    }
+}
+pub(crate) fn vport_dup(minor: u32, holder: i32) -> bool {
+    unsafe { k_present() != 0 && k_vport_dup(minor, holder) == 0 }
+}
+pub(crate) fn vport_release(minor: u32) -> u32 {
+    if unsafe { k_present() } != 0 {
+        unsafe { k_vport_release(minor, my_pid()) }
+    } else {
+        u32::MAX
+    }
+}
+pub(crate) fn vport_pop_dead() -> Option<u32> {
+    if unsafe { k_present() } == 0 {
+        return None;
+    }
+    let h = unsafe { k_vport_pop_dead() };
+    (h != 0).then_some(h)
+}
+fn vport_forget_and_close(pid: i32) {
+    if unsafe { k_present() } != 0 {
+        unsafe { k_vport_forget(pid) };
+        vports::drain_dead();
     }
 }
 
@@ -12562,6 +12606,20 @@ fn carry_name(file: &gex_kernel::file::OpenFile, holder: i32) -> Option<String> 
             return Some(format!("gpipe:{h}"));
         }
     }
+    if let Some(vp) = Arc::clone(&file.handle).as_vport() {
+        if vport_dup(vp.minor(), holder) {
+            let h = vp.host_handle().unwrap_or(0);
+            let gone = vp.is_host_gone() as u8;
+            return Some(format!("vport:{}:{h}:{gone}:{}:{}", vp.minor(), vp.name(), file.path));
+        }
+        warn_line(&format!(
+            "[gex] pid {}: failed to duplicate vport {} (minor {})\n",
+            my_pid(),
+            vp.name(),
+            vp.minor()
+        ));
+        return None;
+    }
     if let Some(sf) = Arc::clone(&file.handle).as_syncfile() {
         return Some(format!("syncfile:{}", sf.describe()));
     }
@@ -12880,6 +12938,52 @@ fn rebuild_carried(
             flags,
             true,
             true,
+        )
+    } else if let Some(rest) = path.strip_prefix("vport:") {
+        let mut it = rest.splitn(5, ':');
+        let minor = it.next().and_then(|s| s.parse::<u32>().ok()).filter(|&m| m > 0).ok_or("bad vport minor")?;
+        let handle = it.next().and_then(|s| s.parse::<u32>().ok()).ok_or("bad vport handle")?;
+        let gone = match it.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err("bad vport gone flag".into()),
+        };
+        let name = it.next().filter(|s| !s.is_empty()).ok_or("bad vport name")?.to_string();
+        let real_path = it
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("/dev/vport0p{minor}"));
+        let link = (handle != 0).then(|| vports::adopt_link(handle));
+        let fallback = gex_kernel::vfs::Metadata {
+            file_type: gex_kernel::vfs::FileType::CharDevice,
+            size: 0,
+            mode: 0o666,
+            ino: 1,
+            mtime: 0,
+            nlink: 1,
+            rdev: gex_kernel::vfs::devices::makedev(gex_kernel::vport::MAJOR, minor),
+            dev: 0,
+            times: Default::default(),
+            owner: None,
+        };
+        let meta = match ns.metadata(&real_path) {
+            Ok(m) => m,
+            Err(e) => {
+                warn_line(&format!(
+                    "[gex] pid {}: vport {real_path} metadata lookup failed ({e:?}); using fallback node\n",
+                    my_pid()
+                ));
+                fallback
+            }
+        };
+        let node: gex_kernel::vfs::devices::NodeMeta = Arc::new(move || meta.clone());
+        OpenFile::new(
+            gex_kernel::vport::adopt(minor, name, node, link, gone),
+            real_path,
+            flags,
+            acc != oflags::O_WRONLY,
+            acc != oflags::O_RDONLY,
         )
     } else if let Some(rest) = path.strip_prefix("syncfile:") {
         let sf = gex_kernel::syncfile::SyncFile::from_desc(rest).ok_or("bad syncfile")?;
@@ -14691,6 +14795,7 @@ fn end_process_once(home: &sigs::Home, code: i32) {
             // otherwise strands the master: the reader never sees EOF. And a
             // master gone this way must hang the slave up.
             let left = k_pty_forget(pid);
+            vport_forget_and_close(pid);
             if left > 0 {
                 pty_note("exit-sweeps", 0, 0, pid);
             }
@@ -24295,6 +24400,7 @@ pub extern "C" fn gex_abandon(code: i32) {
         if k_present() != 0 {
             k_pipe_forget(pid);
             k_pty_forget(pid);
+            vport_forget_and_close(pid);
         }
     }
     release_wakes();
@@ -24447,6 +24553,7 @@ pub extern "C" fn gex_process_gone(status: i32) -> u32 {
         if k_present() != 0 {
             let n = k_pipe_forget(pid);
             k_pty_forget(pid);
+            vport_forget_and_close(pid);
             n
         } else {
             0
