@@ -435,11 +435,11 @@ pub(crate) fn park_ns(now: u64) -> Option<u64> {
     let (soonest, all_blocked) = WAIT.with(|w| {
         let mut w = w.borrow_mut();
         let Some(m) = w.as_mut().filter(|m| m.thread == cur()) else { return (None, false) };
-        // Past the clock it registered with and still not ready (the turn
-        // that parks found it so): when the clock says now.
-        if m.soonest.is_some_and(|s| s <= now) {
-            m.soonest = soonest_of(&m.waiting, &m.blocked_on, now);
-        }
+        // Recompute the soonest descriptor/wait deadline on every park:
+        // another thread may arm a previously disarmed timerfd (soonest was
+        // None) or move an armed timer earlier and wake this waiter so it
+        // adopts the new expiry.
+        m.soonest = soonest_of(&m.waiting, &m.blocked_on, now);
         (m.soonest, m.all_blocked)
     });
     let timer = TIMER_AT.load(std::sync::atomic::Ordering::Relaxed);

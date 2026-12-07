@@ -10,7 +10,8 @@
 // - a futex wait with a timeout (ETIMEDOUT);
 // - rt_sigtimedwait for a signal nobody sends (EAGAIN);
 // - a read of a timerfd set to go off once;
-// - a sleep an interval timer's SIGALRM ends (EINTR), at the timer's time.
+// - a sleep an interval timer's SIGALRM ends (EINTR), at the timer's time;
+// - epoll_wait(-1) on a timerfd armed or moved earlier by another thread.
 // And the realtime clock goes at the monotonic clock's rate.
 //
 // gex can run a program with its time slowed (GEX_TIME_SCALE), and then
@@ -20,6 +21,7 @@
 #include <errno.h>
 #include <linux/futex.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,6 +57,82 @@ static struct timespec ms(long n) {
 
 static void on_alarm(int sig) {
     (void)sig;
+}
+
+struct rearm_arg {
+    int tfd;
+    long delay_ms;
+    long arm_ms;
+    volatile int64_t arm_at;
+};
+
+static void sleep_all(long duration_ms) {
+    struct timespec rem = ms(duration_ms), req;
+    do {
+        req = rem;
+    } while (nanosleep(&req, &rem) == -1 && errno == EINTR);
+}
+
+static void *rearm_thread(void *p) {
+    struct rearm_arg *a = p;
+    sleep_all(a->delay_ms);
+    a->arm_at = now(CLOCK_MONOTONIC);
+    struct itimerspec its = {.it_value = ms(a->arm_ms)};
+    if (timerfd_settime(a->tfd, 0, &its, NULL)) die("rearm timerfd_settime", errno, 0);
+    return NULL;
+}
+
+struct watchdog_arg {
+    const char *what;
+    int cancel_rd;
+};
+
+static void *rearm_watchdog(void *p) {
+    struct watchdog_arg *w = p;
+    struct pollfd pf = {.fd = w->cancel_rd, .events = POLLIN};
+    int r;
+    do {
+        r = poll(&pf, 1, 5000);
+    } while (r == -1 && errno == EINTR);
+    if (r == 0) {
+        printf("waits: %s (timed out after 5000 ms)\n", w->what);
+        fflush(stdout);
+        _exit(1);
+    }
+    return NULL;
+}
+
+static void check_rearm(const char *what, long initial_ms, long delay_ms, long arm_ms) {
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int cancel[2];
+    struct epoll_event ev = {.events = EPOLLIN}, got;
+    if (tfd < 0 || ep < 0 || pipe(cancel) || epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev)) die(what, errno, 0);
+    if (initial_ms > 0) {
+        struct itimerspec init = {.it_value = ms(initial_ms)};
+        if (timerfd_settime(tfd, 0, &init, NULL)) die(what, errno, initial_ms);
+    }
+    struct rearm_arg arg = {.tfd = tfd, .delay_ms = delay_ms, .arm_ms = arm_ms, .arm_at = 0};
+    struct watchdog_arg warg = {.what = what, .cancel_rd = cancel[0]};
+    int64_t t = now(CLOCK_MONOTONIC);
+    pthread_t th, wd;
+    if (pthread_create(&th, NULL, rearm_thread, &arg)) die(what, errno, 1);
+    if (pthread_create(&wd, NULL, rearm_watchdog, &warg)) die(what, errno, 2);
+    int n = epoll_wait(ep, &got, 1, -1);
+    if (n != 1) die(what, n, errno);
+    uint64_t fired = 0;
+    if (read(tfd, &fired, 8) != 8 || fired != 1) die(what, (long)fired, errno);
+    int64_t done = now(CLOCK_MONOTONIC);
+    long total_ms = (long)((done - t) / 1000000);
+    if (total_ms < delay_ms + arm_ms) die(what, total_ms, delay_ms + arm_ms);
+    pthread_join(th, NULL);
+    long since_arm_ms = (long)((done - arg.arm_at) / 1000000);
+    if (since_arm_ms < arm_ms || since_arm_ms > arm_ms * 3 + 500) die(what, since_arm_ms, arm_ms);
+    close(cancel[1]);
+    pthread_join(wd, NULL);
+    close(cancel[0]);
+    close(ep);
+    close(tfd);
 }
 
 int main(void) {
@@ -116,6 +194,12 @@ int main(void) {
     if (setitimer(ITIMER_REAL, &it, NULL)) die("setitimer", errno, 0);
     if (nanosleep(&d, NULL) != -1 || errno != EINTR) die("a sleep an alarm ends", errno, 0);
     took("an interval timer", t, 150);
+
+    // A thread parked in epoll_wait(-1) on a disarmed timerfd, or on one armed
+    // far out, must adopt the new expiry when another thread arms or moves it
+    // earlier (SurfaceFlinger's scheduler Timer pattern).
+    check_rearm("epoll timerfd armed while waiting", 0, 40, 50);
+    check_rearm("epoll timerfd moved earlier while waiting", 10000, 40, 50);
 
     printf("waits ok\n");
     return 0;
