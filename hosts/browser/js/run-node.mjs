@@ -923,7 +923,29 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
       },
       getxattr(p, name) {
         if (overlayOf(p)) return null;
-        return readHostXattr(toPath(p), name);
+        const full = toPath(p);
+        // Mirror `hostfs::xattr` on unprivileged hosts (e.g. non-root Linux)
+        // where `security.*` / `system.*` xattrs are stored under `user.gex.*`.
+        if (name === 'security.selinux') {
+          return readHostXattr(full, 'user.gex.selinux') ?? readHostXattr(full, name);
+        }
+        if (name === 'system.posix_acl_access') {
+          return readHostXattr(full, 'user.gex.posix_acl_access');
+        }
+        if (name === 'system.posix_acl_default') {
+          return readHostXattr(full, 'user.gex.posix_acl_default');
+        }
+        if (
+          name === 'user.gex.selinux' ||
+          name === 'user.gex.posix_acl_access' ||
+          name === 'user.gex.posix_acl_default' ||
+          name === 'user.gex.owner' ||
+          name === 'user.gex.fileattr' ||
+          name === 'user.gex.fsverity'
+        ) {
+          return null;
+        }
+        return readHostXattr(full, name);
       },
       readlink(p) {
         if (overlayOf(p)) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
