@@ -934,7 +934,7 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
             }
           }
           const id = pageFsHost.add(makeNodeDirProvider(full, sysroot, false, overlays));
-          pageFsMounts.push([gpath, id]);
+          pageFsMounts.push([gpath, id, true]);
         }
       } else if (st.isFile()) {
         if (!(gpath in files)) {
@@ -973,7 +973,7 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
   }
   for (const [gpath, hdir] of bindDirs) {
     const id = pageFsHost.add(makeNodeDirProvider(hdir, null, true, null));
-    pageFsMounts.push([gpath, id]);
+    pageFsMounts.push([gpath, id, false]);
   }
   // Mount each pagefs directory into the global kernel before pid 1 starts.
   const scratch = new WebAssembly.Memory(MEM64
@@ -992,10 +992,11 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
   kernelThread(kExp, helperStackTop(kExp, 'hostFwd'));
   const enc = new TextEncoder();
   const sptr = MEM64 ? 0n : 0;
-  for (const [gpath, id] of pageFsMounts) {
+  for (const [gpath, id, ro] of pageFsMounts) {
     const b = enc.encode(gpath);
     new Uint8Array(scratch.buffer, 0, b.length).set(b);
-    kExp.k_pagefs_mount(sptr, b.length, id);
+    if (ro && kExp.k_pagefs_mount_ro) kExp.k_pagefs_mount_ro(sptr, b.length, id);
+    else kExp.k_pagefs_mount(sptr, b.length, id);
   }
 }
 

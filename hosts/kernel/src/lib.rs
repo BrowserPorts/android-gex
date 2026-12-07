@@ -4451,6 +4451,19 @@ pub extern "C" fn k_pagefs_mount(path: gex_kmem::PAddr, path_len: u32, id: u32) 
     0
 }
 
+/// Mount an immutable read-only page filesystem `id` at `path` (enables
+/// in-kernel stat/lstat/readlink/readdir caching across all processes).
+#[no_mangle]
+pub extern "C" fn k_pagefs_mount_ro(path: gex_kmem::PAddr, path_len: u32, id: u32) -> i32 {
+    let p = path_of(path, path_len);
+    if p.is_empty() {
+        return -16; // EBUSY: the root stays the root
+    }
+    rootfs().add_dir(&p);
+    pagefs::mount_ro(&p, id);
+    0
+}
+
 /// Unmount what the page mounted at `path`: 0, or `-EINVAL` for nothing there.
 #[no_mangle]
 pub extern "C" fn k_pagefs_unmount(path: gex_kmem::PAddr, path_len: u32) -> i32 {

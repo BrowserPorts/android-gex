@@ -41,6 +41,45 @@ fn mode_store() -> &'static Mutex<HashMap<(u32, String), u32>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn ro_stat_cache() -> &'static RwLock<HashMap<(u32, String), Result<[u8; STAT_BYTES], Errno>>> {
+    static C: OnceLock<RwLock<HashMap<(u32, String), Result<[u8; STAT_BYTES], Errno>>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn ro_lstat_cache() -> &'static RwLock<HashMap<(u32, String), Result<[u8; STAT_BYTES], Errno>>> {
+    static C: OnceLock<RwLock<HashMap<(u32, String), Result<[u8; STAT_BYTES], Errno>>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn ro_readlink_cache() -> &'static RwLock<HashMap<(u32, String), Result<String, Errno>>> {
+    static C: OnceLock<RwLock<HashMap<(u32, String), Result<String, Errno>>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn ro_readdir_cache() -> &'static RwLock<HashMap<(u32, String), Result<Vec<DirEntry>, Errno>>> {
+    static C: OnceLock<RwLock<HashMap<(u32, String), Result<Vec<DirEntry>, Errno>>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn purge_ro_caches(id: u32) {
+    ro_stat_cache().write().unwrap_or_else(|e| e.into_inner()).retain(|(k, _), _| *k != id);
+    ro_lstat_cache().write().unwrap_or_else(|e| e.into_inner()).retain(|(k, _), _| *k != id);
+    ro_readlink_cache().write().unwrap_or_else(|e| e.into_inner()).retain(|(k, _), _| *k != id);
+    ro_readdir_cache().write().unwrap_or_else(|e| e.into_inner()).retain(|(k, _), _| *k != id);
+}
+
+fn cacheable_ro_err(e: Errno, allow_einval: bool) -> bool {
+    matches!(e, Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP) || (allow_einval && e == Errno::EINVAL)
+}
+
+fn hash_ino(id: u32, rel: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((id as u64) << 32);
+    for c in rel.trim_matches('/').bytes() {
+        h = (h ^ c as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    (h >> 2) | 2
+}
+
 fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
     const XATTR_CREATE: u32 = 1;
     const XATTR_REPLACE: u32 = 2;
@@ -174,24 +213,65 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// (`root`, `home/user/files`), longest first.
 static MOUNTS: RwLock<Vec<(String, Arc<PageFs>)>> = RwLock::new(Vec::new());
 
-/// Mount the page's filesystem `id` at `at` (relative to the root).
-pub fn mount(at: &str, id: u32) {
+fn mount_inner(at: &str, id: u32, readonly: bool) {
     let at = at.trim_matches('/').to_string();
+    let mut removed = Vec::new();
     let mut m = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
-    m.retain(|(a, _)| *a != at);
-    m.push((at, Arc::new(PageFs { id })));
+    m.retain(|(a, fs)| {
+        if *a == at {
+            if fs.readonly {
+                removed.push(fs.id);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    m.push((at, Arc::new(PageFs { id, readonly })));
     m.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     ANY.store(true, Ordering::Release);
+    drop(m);
+    for old_id in removed {
+        purge_ro_caches(old_id);
+    }
+}
+
+/// Mount the page's filesystem `id` at `at` (relative to the root).
+pub fn mount(at: &str, id: u32) {
+    mount_inner(at, id, false);
+}
+
+/// Mount an immutable read-only page filesystem `id` at `at`, enabling
+/// in-kernel metadata/readlink/readdir caching across all processes.
+/// Callers must only use this for trees whose host contents never change
+/// (including across snapshot save and restore).
+pub fn mount_ro(at: &str, id: u32) {
+    mount_inner(at, id, true);
 }
 
 /// Unmount what is at `at`; whether something was.
 pub fn unmount(at: &str) -> bool {
     let at = at.trim_matches('/');
+    let mut removed = Vec::new();
     let mut m = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
     let n = m.len();
-    m.retain(|(a, _)| a != at);
+    m.retain(|(a, fs)| {
+        if a == at {
+            if fs.readonly {
+                removed.push(fs.id);
+            }
+            false
+        } else {
+            true
+        }
+    });
     ANY.store(!m.is_empty(), Ordering::Release);
-    m.len() != n
+    let changed = m.len() != n;
+    drop(m);
+    for old_id in removed {
+        purge_ro_caches(old_id);
+    }
+    changed
 }
 
 #[inline]
@@ -352,6 +432,7 @@ fn file_type(t: u32) -> FileType {
 /// One mount: the page's filesystem `id`.
 pub struct PageFs {
     id: u32,
+    readonly: bool,
 }
 
 impl PageFs {
@@ -360,6 +441,26 @@ impl PageFs {
     }
 
     fn stat(&self, op: u32, rel: &str) -> Result<Metadata, Errno> {
+        if self.readonly {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            let cache = if op == STAT { ro_stat_cache() } else { ro_lstat_cache() };
+            if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+                return hit.map(|raw| self.meta(&raw, rel));
+            }
+            let mut out = [0u8; STAT_BYTES];
+            match self.req(op).paths(&abs(rel), "").call(&mut out) {
+                Ok(_) => {
+                    cache.write().unwrap_or_else(|e| e.into_inner()).insert(key, Ok(out));
+                    return Ok(self.meta(&out, rel));
+                }
+                Err(e) => {
+                    if cacheable_ro_err(e, false) {
+                        cache.write().unwrap_or_else(|e| e.into_inner()).insert(key, Err(e));
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let mut out = [0u8; STAT_BYTES];
         self.req(op).paths(&abs(rel), "").call(&mut out)?;
         Ok(self.meta(&out, rel))
@@ -371,11 +472,7 @@ impl PageFs {
         if ino == 0 {
             // The page keeps none: one from the name, the same for the
             // file's life under it, apart from every other mount's.
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((self.id as u64) << 32);
-            for c in rel.trim_matches('/').bytes() {
-                h = (h ^ c as u64).wrapping_mul(0x100_0000_01b3);
-            }
-            ino = (h >> 2) | 2;
+            ino = hash_ino(self.id, rel);
         }
         let uid = u32_at(b, 32);
         let gid = u32_at(b, 36);
@@ -407,13 +504,35 @@ impl PageFs {
     }
 
     fn list(&self, rel: &str) -> Result<Vec<DirEntry>, Errno> {
+        let ro_key = if self.readonly {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            if let Some(hit) = ro_readdir_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+                return hit;
+            }
+            Some(key)
+        } else {
+            None
+        };
         let path = abs(rel);
         let mut out = vec![0u8; CHUNK];
         let mut entries = Vec::new();
         // In pages: each answer is the entries from `offset` on that fit.
         loop {
-            let n = self.req(READDIR).offset(entries.len() as u64).paths(&path, "").call(&mut out)?;
+            let n = match self.req(READDIR).offset(entries.len() as u64).paths(&path, "").call(&mut out) {
+                Ok(n) => n,
+                Err(e) => {
+                    if let Some(key) = ro_key {
+                        if cacheable_ro_err(e, false) {
+                            ro_readdir_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, Err(e));
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             if n == 0 {
+                if let Some(key) = ro_key {
+                    ro_readdir_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, Ok(entries.clone()));
+                }
                 return Ok(entries);
             }
             let mut at = 0;
@@ -423,7 +542,7 @@ impl PageFs {
                 let name = String::from_utf8_lossy(&out[at + 3..at + 3 + len]).into_owned();
                 at += 3 + len;
                 let child = format!("{}/{}", rel.trim_matches('/'), name);
-                let ino = self.meta(&[0u8; STAT_BYTES], &child).ino;
+                let ino = hash_ino(self.id, &child);
                 entries.push(DirEntry { name, file_type: file_type(t), ino });
             }
         }
@@ -436,11 +555,30 @@ impl FileSystem for PageFs {
     }
 
     fn open(&self, rel: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let ro_cache_ok = self.readonly
+            && (flags & oflags::ACCMODE == oflags::O_RDONLY)
+            && (flags & (oflags::O_CREAT | oflags::O_NOFOLLOW | oflags::O_TRUNC) == 0);
+        let ro_key = if ro_cache_ok {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            if let Some(Err(e)) = ro_stat_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+                return Err(e);
+            }
+            Some(key)
+        } else {
+            None
+        };
         let created = (flags & oflags::O_CREAT != 0) && self.stat(LSTAT, rel).is_err();
         let host_mode = if flags & oflags::O_CREAT != 0 { (mode & 0o7777) | 0o600 } else { mode & 0o7777 };
         let mut out = [0u8; STAT_BYTES + 4];
         // The page opens a file; a directory it only stats (handle -1).
-        self.req(OPEN).flags(flags as u32).mode(host_mode).paths(&abs(rel), "").call(&mut out)?;
+        if let Err(e) = self.req(OPEN).flags(flags as u32).mode(host_mode).paths(&abs(rel), "").call(&mut out) {
+            if let Some(key) = ro_key {
+                if cacheable_ro_err(e, false) {
+                    ro_stat_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, Err(e));
+                }
+            }
+            return Err(e);
+        }
         if created {
             let key = (self.id, rel.trim_matches('/').to_string());
             mode_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), mode & 0o7777);
@@ -449,6 +587,10 @@ impl FileSystem for PageFs {
             }
         }
         let meta = self.meta(&out, rel);
+        if let Some(key) = ro_key {
+            let raw: [u8; STAT_BYTES] = out[..STAT_BYTES].try_into().unwrap();
+            ro_stat_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, Ok(raw));
+        }
         let h = i32::from_le_bytes(out[STAT_BYTES..].try_into().unwrap());
         if meta.file_type == FileType::Directory {
             if flags & oflags::ACCMODE != oflags::O_RDONLY {
@@ -460,7 +602,7 @@ impl FileSystem for PageFs {
             }
             return Err(Errno::ENOTDIR);
         }
-        Ok(Arc::new(PageFile { fs: PageFs { id: self.id }, rel: rel.to_string(), h, meta: std::sync::Mutex::new(meta) }))
+        Ok(Arc::new(PageFile { fs: PageFs { id: self.id, readonly: self.readonly }, rel: rel.to_string(), h, meta: std::sync::Mutex::new(meta) }))
     }
 
     fn metadata(&self, rel: &str) -> Result<Metadata, Errno> {
@@ -472,6 +614,28 @@ impl FileSystem for PageFs {
     }
 
     fn read_link(&self, rel: &str) -> Result<String, Errno> {
+        if self.readonly {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            if let Some(hit) = ro_readlink_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+                return hit;
+            }
+            let mut out = vec![0u8; 4096];
+            let res = self
+                .req(READLINK)
+                .paths(&abs(rel), "")
+                .call(&mut out)
+                .map(|n| String::from_utf8_lossy(&out[..n.min(out.len())]).into_owned());
+            match &res {
+                Ok(_) => {
+                    ro_readlink_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, res.clone());
+                }
+                Err(e) if cacheable_ro_err(*e, true) => {
+                    ro_readlink_cache().write().unwrap_or_else(|e| e.into_inner()).insert(key, Err(*e));
+                }
+                Err(_) => {}
+            }
+            return res;
+        }
         let mut out = vec![0u8; 4096];
         let n = self.req(READLINK).paths(&abs(rel), "").call(&mut out)?;
         Ok(String::from_utf8_lossy(&out[..n.min(out.len())]).into_owned())
