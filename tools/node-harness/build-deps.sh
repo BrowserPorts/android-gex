@@ -83,7 +83,7 @@ build_node() {
         git clone --depth 50 https://github.com/nodejs/node.git "$NSRC"
     fi
     if ! (cd "$NSRC" && git apply --reverse --check "$HERE/patches/0001-node-gex.patch" 2>/dev/null); then
-        (cd "$NSRC" && git checkout -- deps/v8/src/wasm/wasm-limits.h deps/v8/src/wasm/wasm-code-manager.cc lib/module.js 2>/dev/null || true)
+        (cd "$NSRC" && git checkout -- deps/v8/src/wasm/wasm-limits.h deps/v8/src/wasm/wasm-code-manager.cc deps/v8/include/v8-internal.h deps/v8/src/codegen/x64/macro-assembler-x64.cc lib/module.js 2>/dev/null || true)
         (cd "$NSRC" && git apply "$HERE/patches/0001-node-gex.patch")
     fi
     (cd "$NSRC" && python3 configure.py --ninja && ninja -C out/Release -j "$JOBS" node)
