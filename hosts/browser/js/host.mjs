@@ -288,13 +288,58 @@ export function snapLength(m) {
 }
 /** A restored session's answer to a snapshot request. */
 const SNAP_RESTORED = 'a restored session takes no snapshot: a new one comes from a fresh boot that records';
-/** A memory's nonzero pages, copied, as `{ length, runs }`, less any 64 KiB
- *  pages in `skip` (by offset). When `dirtyRuns` (`[[at, len], ...]`, e.g.
- *  from `gex_image_runs64`) is given, only those ranges are scanned (in 4 KiB
- *  pages) so untouched `PROT_NONE` high-arena reservations in a 64 GiB
- *  memory64 are never read or faulted. */
 const SNAP_MAX_RUN = 256 << 20;
-export function snapTake(buffer, skip = null, dirtyRuns = null) {
+const SNAP_SCAN_CHUNK = 64 << 20;
+/** Byte-wise zero check fallback for unaligned or sub-word slices. */
+function isZeroSlice(buffer, offset, len) {
+  const u8 = new Uint8Array(buffer, offset, len);
+  for (let i = 0; i < len; i++) if (u8[i] !== 0) return false;
+  return true;
+}
+/** Scan a contiguous `[start, end)` region in `P`-byte pages, appending
+ *  nonzero `[at, len]` runs into `spans` using chunked `Int32Array` views so
+ *  zero per-page TypedArray allocations happen and offsets > 4 GiB stay exact. */
+function scanRange(buffer, start, end, P, skip, spans) {
+  for (let chunkStart = start; chunkStart < end; chunkStart += SNAP_SCAN_CHUNK) {
+    const chunkEnd = Math.min(end, chunkStart + SNAP_SCAN_CHUNK);
+    const alignedLen = ((chunkEnd - chunkStart) >>> 2) << 2;
+    const words = alignedLen > 0 ? new Int32Array(buffer, chunkStart, alignedLen >>> 2) : null;
+    for (let p = chunkStart; p < chunkEnd; p += P) {
+      if (skip?.has(P === 65536 ? p : Math.floor(p / 65536) * 65536)) continue;
+      const n = Math.min(P, chunkEnd - p);
+      let z = true;
+      if (words && (p & 3) === 0 && n >= 4) {
+        const a = (p - chunkStart) >>> 2;
+        const wcount = n >>> 2;
+        const b = a + wcount;
+        let i = a;
+        for (; i + 3 < b; i += 4) {
+          if ((words[i] | words[i + 1] | words[i + 2] | words[i + 3]) !== 0) { z = false; break; }
+        }
+        if (z) {
+          for (; i < b; i++) if (words[i] !== 0) { z = false; break; }
+        }
+        const rem = n & 3;
+        if (z && rem) {
+          const u8 = new Uint8Array(buffer, p + (wcount << 2), rem);
+          for (let j = 0; j < rem; j++) if (u8[j] !== 0) { z = false; break; }
+        }
+      } else {
+        z = isZeroSlice(buffer, p, n);
+      }
+      if (z) continue;
+      const last = spans.at(-1);
+      if (last && last[0] + last[1] === p && last[1] + n <= SNAP_MAX_RUN) last[1] += n;
+      else spans.push([p, n]);
+    }
+  }
+}
+/** Locate nonzero page spans `[at, len]` of `buffer` without copying bytes,
+ *  less any 64 KiB pages in `skip` (by offset). When `dirtyRuns` is given
+ *  (e.g. from `gex_image_runs64`), only those ranges are scanned in 4 KiB
+ *  pages so untouched `PROT_NONE` high-arena reservations in a 64 GiB
+ *  memory64 are never read or faulted. */
+export function snapScan(buffer, skip = null, dirtyRuns = null) {
   const length = buffer.byteLength;
   const spans = [];
   if (dirtyRuns) {
@@ -313,32 +358,15 @@ export function snapTake(buffer, skip = null, dirtyRuns = null) {
       else ranges.push([a, b]);
     }
     for (const [start, end] of ranges) {
-      for (let p = start; p < end; p += P) {
-        if (skip?.has(Math.floor(p / 65536) * 65536)) continue;
-        const n = Math.min(P, end - p);
-        const words = new Int32Array(buffer, p, Math.floor(n / 4));
-        let z = true;
-        for (let i = 0; i < words.length; i++) if (words[i] !== 0) { z = false; break; }
-        if (z) continue;
-        const last = spans.at(-1);
-        if (last && last[0] + last[1] === p && last[1] + n <= SNAP_MAX_RUN) last[1] += n;
-        else spans.push([p, n]);
-      }
+      scanRange(buffer, start, end, P, skip, spans);
     }
-    return { length, runs: spans.map(([at, len]) => [at, new Uint8Array(buffer, at, len).slice()]) };
+    return { length, spans };
   }
-  const P = 65536;
-  for (let p = 0; p < length; p += P) {
-    if (skip?.has(p)) continue;
-    const n = Math.min(P, length - p);
-    const words = new Int32Array(buffer, p, Math.floor(n / 4));
-    let z = true;
-    for (let i = 0; i < words.length; i++) if (words[i] !== 0) { z = false; break; }
-    if (z) continue;
-    const last = spans.at(-1);
-    if (last && last[0] + last[1] === p && last[1] + n <= SNAP_MAX_RUN) last[1] += n;
-    else spans.push([p, n]);
-  }
+  scanRange(buffer, 0, length, 65536, skip, spans);
+  return { length, spans };
+}
+export function snapTake(buffer, skip = null, dirtyRuns = null) {
+  const { length, spans } = snapScan(buffer, skip, dirtyRuns);
   return { length, runs: spans.map(([at, len]) => [at, new Uint8Array(buffer, at, len).slice()]) };
 }
 /** Nanoseconds since the epoch, as every Worker's clock reads it (gex.mjs
@@ -347,6 +375,10 @@ function snapNow() {
   return String(BigInt(Math.round(performance.timeOrigin * 1000)) * 1000n + BigInt(Math.round(performance.now() * 1e6)));
 }
 export function snapFill(memory, m, sources = null) {
+  if (typeof m.fillInto === 'function') {
+    m.fillInto(memory, sources);
+    return;
+  }
   if (!m.runs) {
     new Uint8Array(memory.buffer, 0, m.length).set(m);
   } else {
@@ -1104,10 +1136,11 @@ export class ProcessHost {
    * host's Workers; a Worker whose thread does not stop within `timeout` ms
    * (one in a call that is not left so, computing, or not built so) refuses
    * the snapshot, and the threads go on. `{ kernel, memories, stores, meta,
-   * stopMs, copyMs }` (a memory as its nonzero runs, `snapTake`), or
+   * stopMs, copyMs }` (or `{ kernel: null, memories, stores, meta, procCount,
+   * stopMs, copyMs }` when `stream` writes memories directly while parked), or
    * `{ refused, stopMs }`.
    */
-  async snapshot({ timeout = 10000, resume = true, sources = null, onParked = null } = {}) {
+  async snapshot({ timeout = 10000, resume = true, sources = null, onParked = null, stream = null } = {}) {
     if (this.#restored) return { refused: SNAP_RESTORED, stopMs: 0 };
     const st = this.#stacks;
     if (!this.#kernel?.memory || (st && !st.snapWord)) throw new Error('snapshot: no global kernel with a snapshot word');
@@ -1241,32 +1274,53 @@ export class ProcessHost {
           }
         }
         // The kernel's pages that still hold a source's bytes (the page's
-        // bundle, its lazy files' chunks), by reference; the rest copied.
+        // bundle, its lazy files' chunks), by reference; the rest copied (or
+        // streamed directly from parked shared memory when `stream` is set).
         const kb = this.#kernel.memory.buffer;
         const byRef = snapRefs(kb, snapExtents(kb, st.extents), sources);
-        const kernel = snapTake(kb, byRef.skip);
-        kernel.refs = byRef.refs;
-        kernel.sources = byRef.sources;
-        for (const [at, bytes] of kernel.runs) {
-          const dv = new DataView(bytes.buffer);
-          if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
-          if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
+        const zeroRanges = [[st.snapWord, 4]];
+        if (st.extents) zeroRanges.push([st.extents, 16]);
+        zeroRanges.sort((a, b) => a[0] - b[0]);
+        let kernel = null;
+        if (stream) {
+          const { length, spans } = snapScan(kb, byRef.skip);
+          await stream.onKernel(kb, length, spans, byRef.refs, byRef.sources, zeroRanges);
+        } else {
+          kernel = snapTake(kb, byRef.skip);
+          kernel.refs = byRef.refs;
+          kernel.sources = byRef.sources;
+          for (const [at, bytes] of kernel.runs) {
+            const dv = new DataView(bytes.buffer);
+            if (st.snapWord >= at && st.snapWord < at + bytes.length) dv.setInt32(st.snapWord - at, 0, true);
+            if (st.extents) for (let i = 0; i < 16; i += 4) if (st.extents + i >= at && st.extents + i < at + bytes.length) dv.setInt32(st.extents + i - at, 0, true);
+          }
         }
+        const seenPids = new Set();
         const memories = new Map(), stores = new Map(), maxPages = {}, procMem64 = {};
         const threads = [];
         for (const key of want) {
           const m = parked.get(key);
           if (m.fjitHelper) continue;
           const pid = Number(key.split(':')[0]);
-          if (!memories.has(pid)) {
+          if (!seenPids.has(pid)) {
+            seenPids.add(pid);
             const sk = scannerKeyOfPid.get(pid);
             const dirty = sk ? (scanRuns.get(sk) ?? null) : null;
-            memories.set(pid, snapTake(m.memory.buffer, null, dirty));
+            if (stream) {
+              const { length, spans } = snapScan(m.memory.buffer, null, dirty);
+              await stream.onMemory(pid, m.memory.buffer, length, spans);
+            } else {
+              memories.set(pid, snapTake(m.memory.buffer, null, dirty));
+            }
             maxPages[pid] = m.maxPages;
             procMem64[pid] = m.mem64 ?? this.#mem64(pid);
             if (m.moduleStore) {
               const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
-              stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
+              if (stream) {
+                await stream.onStore(pid, m.moduleStore, used);
+              } else {
+                stores.set(pid, new Uint8Array(m.moduleStore, 0, used).slice());
+              }
             }
           }
           threads.push({
@@ -1290,7 +1344,7 @@ export class ProcessHost {
           flavourOf: [...this.#flavourOf],
           at,
           // what the references are to (`restore` takes only the same)
-          bundle: kernel.refs.length ? sources.id ?? null : null,
+          bundle: byRef.refs.length ? sources.id ?? null : null,
           door: this.#door ? { ...this.#door, memory: undefined, module: undefined } : null,
         };
         const copyMs = performance.now() - t0 - stopMs;
@@ -1300,7 +1354,7 @@ export class ProcessHost {
         settled = true;
         if (resume) release();
         else this.stop();
-        return { kernel, memories, stores, meta, stopMs, copyMs };
+        return { kernel, memories, stores, meta, procCount: seenPids.size, stopMs, copyMs };
       } finally {
         if (!settled) {
           if (this.#snapScanTable) Atomics.store(this.#snapScanTable, 0, 0);
@@ -1399,7 +1453,8 @@ export class ProcessHost {
           } catch {}
         }
         if (!moduleStore) moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: initBytes });
-        new Uint8Array(moduleStore).set(sb);
+        if (typeof sb.fillInto === 'function') sb.fillInto(moduleStore);
+        else new Uint8Array(moduleStore).set(sb);
       }
       if (MEMORIES) (globalThis.__gexMemories ??= new Map()).set(pid, memory);
       const main = ts.find((t) => t.main);

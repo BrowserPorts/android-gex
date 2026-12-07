@@ -501,12 +501,48 @@ const snapCpFilter = (src) => {
 async function snapTake() {
   const resume = process.env.GEX_SNAP_RESUME === '1';
   let gfxBytes = 0, pfHandles = 0, bindCount = 0, vportCount = 0;
+  let streamedBytes = 0, byRef = 0, writeMs = 0, dirPrepared = false;
+  const prepareDir = () => {
+    if (dirPrepared) return;
+    dirPrepared = true;
+    mkdirSync(SNAP_OUT, { recursive: true });
+    // Remove `meta.json` (the commit marker written last) and stale per-PID
+    // files so a failed/partial snapshot can never restore inconsistently.
+    rmSync(join(SNAP_OUT, 'meta.json'), { force: true });
+    for (const f of readdirSync(SNAP_OUT)) {
+      if (/^(mem|store)-\d+\.(bin|map)$/.test(f)) {
+        rmSync(join(SNAP_OUT, f), { force: true });
+      }
+    }
+  };
   const r = await host.snapshot({
     timeout: Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000),
     resume,
     sources: await snapSourcesMake(),
+    stream: {
+      onKernel(buffer, length, spans, refs, sources, zeroRanges) {
+        prepareDir();
+        const w0 = performance.now();
+        streamedBytes += snapWriteBuffer(join(SNAP_OUT, 'kernel'), buffer, length, spans, zeroRanges);
+        writeFileSync(join(SNAP_OUT, 'kernel.refs.json'), JSON.stringify({ refs, sources }));
+        byRef = refs.reduce((n, x) => n + x[1], 0);
+        writeMs += performance.now() - w0;
+      },
+      onMemory(pid, buffer, length, spans) {
+        prepareDir();
+        const w0 = performance.now();
+        streamedBytes += snapWriteBuffer(join(SNAP_OUT, `mem-${pid}`), buffer, length, spans, null);
+        writeMs += performance.now() - w0;
+      },
+      onStore(pid, sab, used) {
+        prepareDir();
+        const w0 = performance.now();
+        streamedBytes += snapWriteRaw(join(SNAP_OUT, `store-${pid}.bin`), sab, used);
+        writeMs += performance.now() - w0;
+      },
+    },
     onParked: () => {
-      mkdirSync(SNAP_OUT, { recursive: true });
+      prepareDir();
       if (glAddon?.gfxstreamSnapshot) {
         gfxBytes = Number(glAddon.gfxstreamSnapshot(join(SNAP_OUT, 'gfxstream.bin')));
       }
@@ -547,17 +583,14 @@ async function snapTake() {
     process.stderr.write(`[gex] snapshot refused after ${r.stopMs.toFixed(1)} ms: ${r.refused}\n`);
     process.exit(3);
   }
-  const t0 = performance.now();
-  mkdirSync(SNAP_OUT, { recursive: true });
-  let bytes = snapWrite(join(SNAP_OUT, 'kernel'), r.kernel);
-  writeFileSync(join(SNAP_OUT, 'kernel.refs.json'), JSON.stringify({ refs: r.kernel.refs, sources: r.kernel.sources }));
-  const byRef = r.kernel.refs.reduce((n, x) => n + x[1], 0);
-  for (const [pid, b] of r.memories) bytes += snapWrite(join(SNAP_OUT, `mem-${pid}`), b);
-  for (const [pid, b] of r.stores) { writeFileSync(join(SNAP_OUT, `store-${pid}.bin`), b); bytes += b.length; }
+  const scanMs = Math.max(0, r.copyMs - writeMs);
+  const tMeta = performance.now();
+  prepareDir();
   writeFileSync(join(SNAP_OUT, 'meta.json'), JSON.stringify(r.meta, (k, v) => (typeof v === 'bigint' ? `${v}n` : v)));
-  bytes += gfxBytes;
-  process.stderr.write(`[gex] snapshot: ${r.meta.threads.length} threads of ${r.memories.size} processes, `
-    + `stop ${r.stopMs.toFixed(1)} ms, copy ${r.copyMs.toFixed(1)} ms, write ${(performance.now() - t0).toFixed(1)} ms, ${(bytes / 1048576).toFixed(1)} MiB`
+  writeMs += performance.now() - tMeta;
+  const bytes = streamedBytes + gfxBytes;
+  process.stderr.write(`[gex] snapshot: ${r.meta.threads.length} threads of ${r.procCount} processes, `
+    + `stop ${r.stopMs.toFixed(1)} ms, copy ${scanMs.toFixed(1)} ms, write ${writeMs.toFixed(1)} ms, ${(bytes / 1048576).toFixed(1)} MiB`
     + ` (and ${(byRef / 1048576).toFixed(1)} MiB of the kernel's by reference`
     + `${gfxBytes ? `, gfxstream ${(gfxBytes / 1048576).toFixed(1)} MiB` : ''}`
     + `${pfHandles || bindCount ? `, pagefs ${pfHandles} handles / ${bindCount} bind dirs` : ''}`
@@ -568,44 +601,134 @@ async function snapTake() {
 // bytes one after another, NAME.map `{ length, runs: [[offset, length]] }`.
 // Chunked at 64 MiB so single runs above 2 GiB stay under Node's syscall cap.
 const SNAP_IO_CHUNK = 64 << 20;
-function snapWrite(name, m) {
-  const fd = openSync(`${name}.bin`, 'w');
-  let n = 0;
-  for (const [, bytes] of m.runs) {
-    for (let pos = 0; pos < bytes.length;) {
-      const chunk = Math.min(bytes.length - pos, SNAP_IO_CHUNK);
-      pos += writeSync(fd, bytes, pos, chunk);
+const SNAP_ZEROS = new Uint8Array(4096);
+function writeDirect(fd, buffer, offset, len) {
+  let written = 0;
+  while (written < len) {
+    const chunk = Math.min(len - written, SNAP_IO_CHUNK);
+    const view = new Uint8Array(buffer, offset + written, chunk);
+    let pos = 0;
+    while (pos < chunk) {
+      const n = writeSync(fd, view, pos, chunk - pos);
+      if (n <= 0) throw new Error(`snapshot: short write at offset ${offset + written + pos}`);
+      pos += n;
     }
-    n += bytes.length;
+    written += chunk;
   }
-  closeSync(fd);
-  writeFileSync(`${name}.map`, JSON.stringify({
-    length: Number(m.length),
-    runs: m.runs.map(([at, b]) => [Number(at), b.length]),
-  }));
-  return n;
+  return written;
 }
-function snapMem(name) {
-  const map = JSON.parse(readFileSync(`${name}.map`, 'utf8'));
-  // Run by run, chunked so both kernel and mem64 runs stay under Node's 2 GiB readSync cap.
-  const fd = openSync(`${name}.bin`, 'r');
+function writeZeros(fd, len) {
+  let rem = len;
+  while (rem > 0) {
+    const chunk = Math.min(rem, SNAP_ZEROS.length);
+    let pos = 0;
+    while (pos < chunk) {
+      const n = writeSync(fd, SNAP_ZEROS, pos, chunk - pos);
+      if (n <= 0) throw new Error('snapshot: short zero write');
+      pos += n;
+    }
+    rem -= chunk;
+  }
+  return len;
+}
+function snapWriteRaw(filePath, buffer, len) {
+  const fd = openSync(filePath, 'w');
   try {
-    let off = 0;
-    const runs = map.runs.map(([at, len]) => {
-      const b = Buffer.allocUnsafe(len);
-      for (let got = 0; got < len;) {
-        const chunk = Math.min(len - got, SNAP_IO_CHUNK);
-        const n = readSync(fd, b, got, chunk, off + got);
-        if (n <= 0) throw new Error(`snapshot: truncated ${name}.bin at offset ${off + got} (expected ${len - got} more bytes)`);
-        got += n;
-      }
-      off += len;
-      return [Number(at), b];
-    });
-    return { length: Number(map.length), runs };
+    return writeDirect(fd, buffer, 0, len);
   } finally {
     closeSync(fd);
   }
+}
+function snapWriteBuffer(name, buffer, length, spans, zeroRanges) {
+  const fd = openSync(`${name}.bin`, 'w');
+  let n = 0;
+  try {
+    for (const [at, len] of spans) {
+      if (zeroRanges?.length) {
+        let cur = at;
+        const runEnd = at + len;
+        for (const [zAt, zLen] of zeroRanges) {
+          const zEnd = zAt + zLen;
+          if (zEnd <= cur || zAt >= runEnd) continue;
+          const ovStart = Math.max(cur, zAt);
+          const ovEnd = Math.min(runEnd, zEnd);
+          if (ovStart > cur) writeDirect(fd, buffer, cur, ovStart - cur);
+          writeZeros(fd, ovEnd - ovStart);
+          cur = ovEnd;
+        }
+        if (cur < runEnd) writeDirect(fd, buffer, cur, runEnd - cur);
+      } else {
+        writeDirect(fd, buffer, at, len);
+      }
+      n += len;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  writeFileSync(`${name}.map`, JSON.stringify({
+    length: Number(length),
+    runs: spans.map(([at, len]) => [Number(at), len]),
+  }));
+  return n;
+}
+function snapMemLazy(name) {
+  const map = JSON.parse(readFileSync(`${name}.map`, 'utf8'));
+  const length = Number(map.length);
+  const expectedBytes = map.runs.reduce((sum, [, rawLen]) => sum + Number(rawLen), 0);
+  const actualBytes = statSync(`${name}.bin`).size;
+  if (actualBytes !== expectedBytes) {
+    throw new Error(`snapshot: ${name}.bin size mismatch (got ${actualBytes} bytes, expected ${expectedBytes})`);
+  }
+  return {
+    length,
+    fillInto(memory, sources = null) {
+      const fd = openSync(`${name}.bin`, 'r');
+      try {
+        let off = 0;
+        for (const [rawAt, rawLen] of map.runs) {
+          const at = Number(rawAt);
+          const len = Number(rawLen);
+          for (let got = 0; got < len;) {
+            const chunk = Math.min(len - got, SNAP_IO_CHUNK);
+            const view = new Uint8Array(memory.buffer, at + got, chunk);
+            const n = readSync(fd, view, 0, chunk, off + got);
+            if (n <= 0) throw new Error(`snapshot: truncated ${name}.bin at offset ${off + got} (expected ${len - got} more bytes)`);
+            got += n;
+          }
+          off += len;
+        }
+      } finally {
+        closeSync(fd);
+      }
+      for (const [rawAt, rawLen, si, rawOff] of this.refs ?? []) {
+        const at = Number(rawAt), len = Number(rawLen), off = Number(rawOff);
+        const [kind, srcName] = this.sources[si];
+        const b = sources?.read(kind, srcName, off, len);
+        if (!b || b.length !== len) throw new Error(`restore: ${srcName} has no ${len} bytes at ${off} (the snapshot's source)`);
+        new Uint8Array(memory.buffer, at, len).set(b);
+      }
+    },
+  };
+}
+function snapStoreLazy(filePath) {
+  const length = statSync(filePath).size;
+  return {
+    length,
+    fillInto(moduleStore) {
+      const fd = openSync(filePath, 'r');
+      try {
+        for (let got = 0; got < length;) {
+          const chunk = Math.min(length - got, SNAP_IO_CHUNK);
+          const view = new Uint8Array(moduleStore, got, chunk);
+          const n = readSync(fd, view, 0, chunk, got);
+          if (n <= 0) throw new Error(`snapshot: truncated ${filePath} at offset ${got} (expected ${length - got} more bytes)`);
+          got += n;
+        }
+      } finally {
+        closeSync(fd);
+      }
+    },
+  };
 }
 // What a snapshot's kernel pages may be by reference to (host.mjs
 // `snapRefs`): this run's bundled files (kind 0, by guest path) and its lazy
@@ -653,11 +776,14 @@ function snapRead(dir) {
   for (const f of readdirSync(dir)) {
     const m = /^(mem|store)-(\d+)\.(bin|map)$/.exec(f);
     if (!m) continue;
-    if (m[1] === 'mem' && m[3] === 'map') memories.set(Number(m[2]), snapMem(join(dir, `mem-${m[2]}`)));
-    if (m[1] === 'store') stores.set(Number(m[2]), readFileSync(join(dir, f)));
+    if (m[1] === 'mem' && m[3] === 'map') memories.set(Number(m[2]), snapMemLazy(join(dir, `mem-${m[2]}`)));
+    if (m[1] === 'store') stores.set(Number(m[2]), snapStoreLazy(join(dir, f)));
   }
-  const kernel = snapMem(join(dir, 'kernel'));
-  try { Object.assign(kernel, JSON.parse(readFileSync(join(dir, 'kernel.refs.json'), 'utf8'))); } catch {}
+  const kernel = snapMemLazy(join(dir, 'kernel'));
+  const refsPath = join(dir, 'kernel.refs.json');
+  if (existsSync(refsPath)) {
+    Object.assign(kernel, JSON.parse(readFileSync(refsPath, 'utf8')));
+  }
   return { kernel, memories, stores, meta };
 }
 
