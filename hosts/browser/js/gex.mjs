@@ -1578,6 +1578,12 @@ export class Gex {
   // Worker, not per process: tables belong to an instance, so every thread
   // starts empty however much the process has translated.
   #installed = 0;
+  /** Registry indices this Worker already installed into its own tables while
+   *  siblings added earlier entries (so catch-up skips re-instantiating them). */
+  #selfInstalled = new Set();
+  /** Last observed `gex_registry_epoch` (null until first observed), so an
+   *  in-Worker exec resets `#installed` even without a growable module store. */
+  #registryEpoch = null;
   // This process narrates its syscalls (`?strace=1`): the shim's debug lines are wanted.
   #traced = false;
   // What compiling and instantiating shared modules costs. See
@@ -5156,6 +5162,7 @@ export class Gex {
     let n = 0, reused = 0;
     for (; this.#installed < have; this.#installed++) {
       const i = this.#installed;
+      if (this.#selfInstalled.delete(i)) continue;
       if (this.#leaveDense(i)) continue;
       // Copied out before compiling: the registry is in the guest's memory,
       // and another thread allocating can move it.
@@ -11003,11 +11010,15 @@ export class Gex {
   #programStore(make) {
     const e = this.#shim.exports;
     const epoch = e.gex_registry_epoch?.() ?? 0;
-    if (this.#moduleStore && new Int32Array(this.#moduleStore, 8, 1)[0] !== epoch) {
-      this.#moduleStore = null;
+    const epochChanged = this.#registryEpoch !== null && epoch !== this.#registryEpoch;
+    const storeStale = this.#moduleStore && new Int32Array(this.#moduleStore, 8, 1)[0] !== epoch;
+    this.#registryEpoch = epoch;
+    if (epochChanged || storeStale) {
+      if (storeStale) this.#moduleStore = null;
       // This Worker's place in the registry is the old one's: what is there
       // now this Worker installed itself.
       this.#installed = e.gex_module_count?.() >>> 0;
+      this.#selfInstalled.clear();
       this.#rowMemo = null;
     }
     if (make) this.#moduleStore ??= makeModuleStore(epoch);
@@ -11129,26 +11140,47 @@ export class Gex {
   /** `#installTranslation` without yielding, for the nested loops. */
   #installTranslationSync() {
     const e = this.#shim.exports;
-    // The queue's front now, not whenever this Worker last pushed or popped:
-    // a module a sibling installed since may have been freed.
+    // The queue's front now, pinned until `gex_jit_pending_release`, so a
+    // sibling pop or `execve` cannot free the bytes while we slice them.
     e.gex_jit_pending_refresh?.();
     const ptr = e.gex_jit_pending_ptr() >>> 0;
     const len = e.gex_jit_pending_len() >>> 0;
     if (len === 0) return;
-    const bytes = this.#bytes().slice(ptr, ptr + len);
+    let bytes;
+    try {
+      bytes = this.#bytes().slice(ptr, ptr + len);
+    } finally {
+      e.gex_jit_pending_release?.();
+    }
     const [key, ukey] = this.#pendingKeys(bytes);
     this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'nt-callback', this.#unitGet(ukey), true);
     this.#unitShare(ukey);
     this.#noteExternal(bytes, key);
-    e.gex_jit_installed();
-    const count = e.gex_module_count ? e.gex_module_count() >>> 0 : this.#installed;
-    this.#installed = count;
-    if (count) {
-      const mod = this.#compiled[this.#compiled.length - 1]?.mod;
-      if (mod && key && !this.#sharedModules.has(key)) {
-        this.#sharedModules.set(key, mod);
-        this.#deadKeys.delete(key);
-        this.#shareRegistry(count - 1, key, mod);
+    const regIdx = e.gex_jit_installed();
+    if (typeof regIdx === 'number') {
+      if (regIdx >= 0) {
+        if (this.#installed === regIdx) this.#installed = regIdx + 1;
+        else if (this.#installed < regIdx) this.#selfInstalled.add(regIdx);
+        const mod = this.#compiled[this.#compiled.length - 1]?.mod;
+        if (mod && key && !this.#sharedModules.has(key)) {
+          this.#sharedModules.set(key, mod);
+          this.#deadKeys.delete(key);
+          this.#shareRegistry(regIdx, key, mod);
+        }
+      } else if (regIdx === -2) {
+        this.#installed = e.gex_module_count ? e.gex_module_count() >>> 0 : 0;
+        this.#selfInstalled.clear();
+      }
+    } else {
+      const count = e.gex_module_count ? e.gex_module_count() >>> 0 : this.#installed;
+      this.#installed = count;
+      if (count) {
+        const mod = this.#compiled[this.#compiled.length - 1]?.mod;
+        if (mod && key && !this.#sharedModules.has(key)) {
+          this.#sharedModules.set(key, mod);
+          this.#deadKeys.delete(key);
+          this.#shareRegistry(count - 1, key, mod);
+        }
       }
     }
   }
@@ -11222,6 +11254,7 @@ export class Gex {
     const need = (e.gex_jit_slots_total?.() ?? 0) >>> 0;
     for (; this.#installed < have; this.#installed++) {
       const i = this.#installed;
+      if (this.#selfInstalled.delete(i)) continue;
       if (this.#leaveDense(i)) continue;
       const bytes = this.#registryBytes(i, true);
       if (!bytes) continue;
@@ -11240,8 +11273,8 @@ export class Gex {
 
   async #installTranslation() {
     const e = this.#shim.exports;
-    // The queue's front now, not whenever this Worker last pushed or popped:
-    // a module a sibling installed since may have been freed.
+    // The queue's front now, pinned until `gex_jit_pending_release`, so a
+    // sibling pop or `execve` cannot free the bytes while we slice them.
     e.gex_jit_pending_refresh?.();
     const ptr = e.gex_jit_pending_ptr() >>> 0;
     const len = e.gex_jit_pending_len() >>> 0;
@@ -11261,14 +11294,19 @@ export class Gex {
     // trace. Checked only when nothing is left to install: the queue is FIFO
     // and a served module ahead of the unit legitimately lacks the block.
     const check = globalThis.GEX_CHECK_INSTALL || (typeof process !== 'undefined' && process.env?.GEX_CHECK_INSTALL);
-    const bytes = this.#bytes().slice(ptr, ptr + len);
+    let bytes;
+    try {
+      bytes = this.#bytes().slice(ptr, ptr + len);
+    } finally {
+      e.gex_jit_pending_release?.();
+    }
     // A module another process compiled (a served unit) comes from the
     // page's unit cache: instantiated, not compiled again.
     const [key, ukey] = this.#pendingKeys(bytes);
     await this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'jit2878', this.#unitGet(ukey));
     this.#unitShare(ukey);
     this.#noteExternal(bytes, key);
-    e.gex_jit_installed();
+    const regIdx = e.gex_jit_installed();
     if (check && e.gex_miss_pc && e.gex_dispatch_slot && (e.gex_jit_pending_len() >>> 0) === 0) {
       try {
         const raw = e.gex_miss_pc();
@@ -11288,20 +11326,33 @@ export class Gex {
         if (what) console.error(`[install-check] pid ${e.gex_my_pid?.() ?? '?'} miss pc 0x${mpc.toString(16)}: ${what}; dir entry t${dir >>> 24} s${dir & 0xffffff}, pt ${packed >= 0 ? `t${packed >>> 24} s${(packed & 0xffffff) - Number(mpc & 0xfffn)}` : '-'}`);
       } catch (err) { console.error(`[install-check] failed: ${err}`); }
     }
-    // This Worker translated it, so the entry `gex_jit_installed` just added is
-    // the newest here and must not be replayed on top of itself.
-    const count = e.gex_module_count ? e.gex_module_count() >>> 0 : this.#installed;
-    this.#installed = count;
-    // Hand the module this Worker just translated to the sibling cache -- the
-    // main thread translates almost everything, and a thread that spawns later
-    // then reuses it (from its start message) instead of recompiling the whole
-    // registry. Its index is the newest entry.
-    if (count) {
-      const mod = this.#compiled[this.#compiled.length - 1]?.mod;
-      if (mod && key && !this.#sharedModules.has(key)) {
-        this.#sharedModules.set(key, mod);
-        this.#deadKeys.delete(key);
-        this.#shareRegistry(count - 1, key, mod);
+    // Advance `#installed` only when this Worker added the entry right at our
+    // cursor (never jumping past sibling entries added while we compiled), and
+    // share the compiled module under its exact registry index.
+    if (typeof regIdx === 'number') {
+      if (regIdx >= 0) {
+        if (this.#installed === regIdx) this.#installed = regIdx + 1;
+        else if (this.#installed < regIdx) this.#selfInstalled.add(regIdx);
+        const mod = this.#compiled[this.#compiled.length - 1]?.mod;
+        if (mod && key && !this.#sharedModules.has(key)) {
+          this.#sharedModules.set(key, mod);
+          this.#deadKeys.delete(key);
+          this.#shareRegistry(regIdx, key, mod);
+        }
+      } else if (regIdx === -2) {
+        this.#installed = e.gex_module_count ? e.gex_module_count() >>> 0 : 0;
+        this.#selfInstalled.clear();
+      }
+    } else {
+      const count = e.gex_module_count ? e.gex_module_count() >>> 0 : this.#installed;
+      this.#installed = count;
+      if (count) {
+        const mod = this.#compiled[this.#compiled.length - 1]?.mod;
+        if (mod && key && !this.#sharedModules.has(key)) {
+          this.#sharedModules.set(key, mod);
+          this.#deadKeys.delete(key);
+          this.#shareRegistry(count - 1, key, mod);
+        }
       }
     }
   }

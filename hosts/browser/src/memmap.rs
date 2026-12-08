@@ -244,21 +244,39 @@ pub fn guest_owns(start: u64, end: u64) -> Option<bool> {
     Some(true)
 }
 
+/// Snapshot all non-guest `(start, end)` entries with the output `Vec`
+/// allocated outside the memmap spinlock so a heap refill (`memmap::claim`)
+/// can never re-enter `Held::take`. Returns `None` when the table overflowed.
+fn non_guest_regions() -> Option<Vec<(u64, u64)>> {
+    let mut cap = (T.len.load(Ordering::Acquire) as usize).max(16);
+    loop {
+        let mut out = Vec::with_capacity(cap);
+        let h = Held::take();
+        if T.full_said.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let n = T.len.load(Ordering::Relaxed) as usize;
+        if n > cap {
+            drop(h);
+            cap = n;
+            continue;
+        }
+        for i in 0..n {
+            if !Kind::from(T.tag[i].load(Ordering::Relaxed) >> 32).guests() {
+                out.push((T.start[i].load(Ordering::Relaxed), T.end[i].load(Ordering::Relaxed)));
+            }
+        }
+        return Some(out);
+    }
+}
+
 /// The parts of `[start, end)` that only the guest owns (no shim heap,
 /// stack, thread-local block, foreign growth or fixed runtime region overlaps
 /// them), in order. `None` when the table has overflowed and so cannot say.
 pub fn guest_only(start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
-    let _h = Held::take();
-    if T.full_said.load(Ordering::Relaxed) != 0 {
-        return None;
-    }
-    let n = T.len.load(Ordering::Relaxed) as usize;
+    let non_guest = non_guest_regions()?;
     let mut out = vec![(start, end)];
-    for i in 0..n {
-        if Kind::from(T.tag[i].load(Ordering::Relaxed) >> 32).guests() {
-            continue;
-        }
-        let (s, e) = (T.start[i].load(Ordering::Relaxed), T.end[i].load(Ordering::Relaxed));
+    for (s, e) in non_guest {
         let mut next = Vec::with_capacity(out.len() + 1);
         for (a, b) in out {
             if e <= a || s >= b {
@@ -365,18 +383,25 @@ pub fn claim_island(start: u64, end: u64, cursor: &AtomicU64, what: &'static str
 
 /// Collect all `Kind::Island` `(start, end)` ranges carrying `what`, allocating
 /// the output vector before taking the table lock so no heap refill can
-/// re-enter `Held::take`.
+/// re-enter `Held::take`. Retries if the table grew before the lock was acquired.
 pub fn islands(what: &'static str) -> Vec<(u64, u64)> {
-    let cap = T.len.load(Ordering::Acquire) as usize;
-    let mut out = Vec::with_capacity(cap);
-    let _h = Held::take();
-    let n = (T.len.load(Ordering::Relaxed) as usize).min(cap);
-    for r in 0..n {
-        if Kind::from(T.tag[r].load(Ordering::Relaxed) >> 32) == Kind::Island && what_of(r) == what {
-            out.push((T.start[r].load(Ordering::Relaxed), T.end[r].load(Ordering::Relaxed)));
+    let mut cap = (T.len.load(Ordering::Acquire) as usize).max(16);
+    loop {
+        let mut out = Vec::with_capacity(cap);
+        let h = Held::take();
+        let n = T.len.load(Ordering::Relaxed) as usize;
+        if n > cap {
+            drop(h);
+            cap = n;
+            continue;
         }
+        for r in 0..n {
+            if Kind::from(T.tag[r].load(Ordering::Relaxed) >> 32) == Kind::Island && what_of(r) == what {
+                out.push((T.start[r].load(Ordering::Relaxed), T.end[r].load(Ordering::Relaxed)));
+            }
+        }
+        return out;
     }
-    out
 }
 
 /// Remove all `Kind::Island` entries carrying `what` (used on `exec` to release
@@ -446,15 +471,5 @@ fn skip_locked(mut at: u64, len: u64) -> u64 {
 /// thread-local blocks, foreign growth), for the exit line's resident count.
 /// `None` when the table overflowed, and so cannot say.
 pub fn runtime_regions() -> Option<Vec<(u64, u64)>> {
-    let _h = Held::take();
-    if T.full_said.load(Ordering::Relaxed) != 0 {
-        return None;
-    }
-    let n = T.len.load(Ordering::Relaxed) as usize;
-    Some(
-        (0..n)
-            .filter(|&i| !Kind::from(T.tag[i].load(Ordering::Relaxed) >> 32).guests())
-            .map(|i| (T.start[i].load(Ordering::Relaxed), T.end[i].load(Ordering::Relaxed)))
-            .collect(),
-    )
+    non_guest_regions()
 }

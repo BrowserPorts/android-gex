@@ -5731,7 +5731,10 @@ impl Waiting {
 /// lift and encode a module but not compile one (nothing in wasm can hand bytes
 /// to the engine), so a miss produces it here and leaves it for JS.
 struct PendingModule {
-    wasm: Vec<u8>,
+    wasm: std::sync::Arc<Vec<u8>>,
+    /// Monotonic queue entry id, used by `gex_jit_installed` so a Worker only
+    /// pops the exact module it refreshed and installed.
+    seq: u64,
     /// The pages it is the first to claim, published only once its blocks are
     /// actually in the table.
     dirs: Vec<(u64, u32)>,
@@ -5745,6 +5748,10 @@ struct PendingModule {
     key: u64,
     unit_key: u64,
 }
+
+/// Monotonic id for `PendingModule::seq` (starts at 1; 0 means none).
+/// Process-wide so a stale per-Worker seq can never collide across `execve`.
+static NEXT_PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Queue a module for JavaScript to install, numbering its dense blocks;
 /// `id` is its id in the shared store, if it has one.
@@ -5762,7 +5769,16 @@ fn push_pending(j: &mut Jit, dirs: Vec<(u64, u32)>, slots: u64, mut wasm: Vec<u8
         j.module_dense.insert(d.base, d.span());
     }
     let (key, unit_key) = content_keys(&wasm, gex_emit::dense::locate(&wasm).map(|l| l.section.0));
-    j.pending.push_back(PendingModule { dirs, slots, wasm: exact(wasm), dense, key, unit_key });
+    let seq = NEXT_PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    j.pending.push_back(PendingModule {
+        dirs,
+        slots,
+        wasm: std::sync::Arc::new(exact(wasm)),
+        seq,
+        dense,
+        key,
+        unit_key,
+    });
 }
 
 /// `GEX_JIT_DIAG`: stale checks from a module numbered elsewhere whose id one
@@ -5900,21 +5916,16 @@ struct Jit {
     /// belongs to a module instance and is not shared between Workers, so a
     /// joining Worker instantiates these into its own tables to catch up. Order
     /// matters: each module's page assignments seed the next's.
-    registry: Vec<Vec<u8>>,
+    registry: Vec<Option<std::sync::Arc<Vec<u8>>>>,
     /// Per registry entry: where its bytes are in the process's JS-side module
     /// store (`Gex#moduleStore`) as `(offset, len)`, or `None` when they are in
     /// `registry` itself. An entry kept there holds no bytes in this module's
     /// heap: the registry grew without bound in a long fjit run (980 MiB of
     /// a game's 1670 MiB heap at the 2 GiB arena's OOM).
     registry_ext: Vec<Option<(u64, u32, u64)>>,
-    /// The bytes of the last modules kept in the JS-side store, still alive:
-    /// a sibling Worker that read the pending queue's front just before this
-    /// one popped it is copying them out (`gex_jit_pending_refresh`).
-    store_grace: std::collections::VecDeque<Vec<u8>>,
-    /// Separate grace queue for heap-held modules retired by `dense_die`: kept
-    /// separate from `store_grace` so a burst of retired pages cannot flush
-    /// pending-queue entries that another Worker is still copying.
-    dense_grace: std::collections::VecDeque<Vec<u8>>,
+    /// Grace queue for heap-held modules retired by `dense_die`, keeping their
+    /// backing bytes alive while lockless `regview` readers finish copying.
+    dense_grace: std::collections::VecDeque<std::sync::Arc<Vec<u8>>>,
     /// Per registry module, a hash of each 256-byte chunk as it was pushed,
     /// so a stray write into the bytes can be found (`verify_registry`).
     registry_sums: Vec<Vec<u64>>,
@@ -7373,6 +7384,9 @@ pub extern "C" fn gex_note_inherited_range(start: u64, end: u64) {
 #[cfg(feature = "shared-memory")]
 #[no_mangle]
 pub extern "C" fn gex_worker_release() {
+    PENDING_PIN.with(|p| p.borrow_mut().take());
+    PENDING_SEQ.with(|s| s.set(0));
+    NEXT_EXTERNAL.with(|n| n.set(None));
     if !CLAIMED.with(|c| c.replace(false)) {
         return;
     }
@@ -14589,7 +14603,6 @@ fn fresh_jit(meta: &gex_xlate::Metadata) -> Jit {
         coverage_snap: Vec::new(),
         registry: Vec::new(),
         registry_ext: Vec::new(),
-        store_grace: std::collections::VecDeque::new(),
         dense_grace: std::collections::VecDeque::new(),
         registry_sums: Vec::new(),
         registry_dense: Vec::new(),
@@ -16497,12 +16510,12 @@ fn backfill_registry(j: &mut Jit) {
             }
         }
         push_registry_dense(j, range);
-        wasm.shrink_to_fit();
+        let wasm = std::sync::Arc::new(exact(wasm));
         #[cfg(feature = "shared-memory")]
         REGISTRY_BYTES.fetch_add(wasm.len() as u64, std::sync::atomic::Ordering::Relaxed);
         j.registry_sums.push(chunk_sums(&wasm));
         regview::publish_module(j.registry.len(), wasm.as_ptr() as u32, wasm.len() as u32, None, content_key(&wasm));
-        j.registry.push(wasm);
+        j.registry.push(Some(wasm));
         j.registry_ext.push(None);
     }
 }
@@ -16515,7 +16528,7 @@ fn reset_registry(j: &mut Jit) {
     regview::reset();
     REGISTRY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     #[cfg(feature = "shared-memory")]
-    REGISTRY_BYTES.fetch_sub(j.registry.iter().map(|w| w.len() as u64).sum(), std::sync::atomic::Ordering::Relaxed);
+    REGISTRY_BYTES.fetch_sub(j.registry.iter().flatten().map(|w| w.len() as u64).sum(), std::sync::atomic::Ordering::Relaxed);
     EXTERNAL_BYTES.fetch_sub(
         j.registry_ext.iter().flatten().map(|&(_, len, _)| len as u64).sum(),
         std::sync::atomic::Ordering::Relaxed,
@@ -16525,7 +16538,6 @@ fn reset_registry(j: &mut Jit) {
     j.registry_sums = Vec::new();
     j.registry_dense = Vec::new();
     j.registry_dense_by_base = Vec::new();
-    j.store_grace.clear();
     j.dense_grace.clear();
     j.ever_threaded = false;
 }
@@ -23001,15 +23013,17 @@ fn dense_die(j: &mut Jit, base: u32, n: u32) {
         // the backing buffer alive through `dense_grace` so a reader already
         // copying out of the shim heap cannot observe freed/zeroed memory.
         regview::clear_module(i);
-        let bytes = std::mem::take(&mut j.registry[i]);
+        let bytes = j.registry[i].take();
         #[cfg(feature = "shared-memory")]
-        REGISTRY_BYTES.fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ref b) = bytes {
+            REGISTRY_BYTES.fetch_sub(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some((_, ext_len, _)) = j.registry_ext[i].take() {
             EXTERNAL_BYTES.fetch_sub(ext_len as u64, std::sync::atomic::Ordering::Relaxed);
         }
         j.registry_sums[i] = Vec::new();
         j.registry_dense[i] = (0, 0);
-        if !bytes.is_empty() {
+        if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
             j.dense_grace.push_back(bytes);
             if j.dense_grace.len() > STORE_GRACE {
                 j.dense_grace.pop_front();
@@ -24281,20 +24295,22 @@ pub extern "C" fn gex_slots_left_k() -> u32 {
 /// Deliberately last: until the directory entry points at real slots, a guest
 /// branch into one of these pages must keep reaching the miss stub.
 #[no_mangle]
-pub extern "C" fn gex_jit_installed() {
-    with_jit_only(|j| {
-        let Some(done) = j.pending.pop_front() else {
-            // Empty, but this Worker's published view may still name a module a
-            // sibling already took: the queue is shared between a process's
-            // Workers, so another can empty it between this one's peek and pop.
-            // Without re-publishing here, `gex_jit_pending_len` keeps returning
-            // the stale length and the JS install loop
-            // (`while (gex_jit_pending_len()) …`) spins forever on a module that
-            // is gone -- the thread never resumes and the process wedges. Clear
-            // the view (front is `None`, so this stores zero) and stop.
+pub extern "C" fn gex_jit_installed() -> i32 {
+    let want_seq = PENDING_SEQ.with(|s| s.replace(0));
+    // Drop any leftover pin outside `with_jit_only` so freeing the last `Arc`
+    // never runs allocator work while holding the JIT lock.
+    let _old_pin = PENDING_PIN.with(|p| p.borrow_mut().take());
+    let mut drop_outside: Option<std::sync::Arc<Vec<u8>>> = None;
+    let reg_idx = with_jit_only(|j| {
+        let ext = NEXT_EXTERNAL.with(|n| n.take());
+        // Pop only the exact module this Worker refreshed and installed: if a
+        // sibling already popped it (or `execve` cleared the queue), leave the
+        // new front untouched and republish so the JS loop installs it next.
+        if want_seq == 0 || !j.pending.front().is_some_and(|m| m.seq == want_seq) {
             publish_pending(j);
-            return;
-        };
+            return -1;
+        }
+        let done = j.pending.pop_front().unwrap();
         // Its slots point at its blocks (`dense`), before the directory
         // names its pages.
         if let Some(d) = &done.dense {
@@ -24349,44 +24365,44 @@ pub extern "C" fn gex_jit_installed() {
         // rest on the ordinary miss path, which is exactly what a fresh process
         // does -- so a plain, single-threaded run keeps nothing, as it did
         // before sharing existed.
-        //
-        // Shrunk before keeping: `encode_with_custom` starts each module at a
-        // 1 MiB capacity, and a batch averages ~26 KB, so a retained module
-        // held a megabyte for twenty-six kilobytes.
-        let ext = NEXT_EXTERNAL.with(|n| n.take());
+        let mut out: i32 = -2;
         if j.ever_threaded {
-            // Already in the JS-side store, and the same module (a sibling can
-            // take the front of the shared queue between this Worker's read and
-            // this pop, so the note is checked against what was popped): keep
-            // only where it is.
+            // Already in the JS-side store, and the same module: keep only
+            // where it is. Any sibling copying from `pending` holds its own
+            // `Arc` in `PENDING_PIN`, so `done.wasm` is safe to drop outside
+            // the lock once the last reader finishes.
             if let Some((off, len, key)) = ext.filter(|&(_, len, key)| len as usize == done.wasm.len() && key == done.key) {
                 EXTERNAL_BYTES.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                let idx = j.registry.len();
                 j.registry_sums.push(Vec::new());
-                regview::publish_module(j.registry.len(), Vec::<u8>::new().as_ptr() as u32, len, Some(off), key);
-                j.registry.push(Vec::new());
+                regview::publish_module(idx, Vec::<u8>::new().as_ptr() as u32, len, Some(off), key);
+                j.registry.push(None);
                 j.registry_ext.push(Some((off, len, key)));
                 push_registry_dense(j, done.dense.as_ref().map_or((0, 0), |d| (d.base, d.span())));
-                j.store_grace.push_back(done.wasm);
-                if j.store_grace.len() > STORE_GRACE {
-                    j.store_grace.pop_front();
-                }
+                drop_outside = Some(done.wasm);
                 publish_pending(j);
-                return;
+                return idx as i32;
             }
-            let mut wasm = done.wasm;
-            wasm.shrink_to_fit();
+            let wasm = done.wasm;
             // Counted for the arena report (which cannot borrow the host,
             // running in the allocator's refill path). Nothing trims `registry`.
             #[cfg(feature = "shared-memory")]
             REGISTRY_BYTES.fetch_add(wasm.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let idx = j.registry.len();
             j.registry_sums.push(chunk_sums(&wasm));
-            regview::publish_module(j.registry.len(), wasm.as_ptr() as u32, wasm.len() as u32, None, done.key);
-            j.registry.push(wasm);
+            regview::publish_module(idx, wasm.as_ptr() as u32, wasm.len() as u32, None, done.key);
+            j.registry.push(Some(wasm));
             j.registry_ext.push(None);
             push_registry_dense(j, done.dense.as_ref().map_or((0, 0), |d| (d.base, d.span())));
+            out = idx as i32;
+        } else {
+            drop_outside = Some(done.wasm);
         }
         publish_pending(j);
+        out
     });
+    drop(drop_outside);
+    reg_idx
 }
 
 /// Say where the guest was when everything stopped.
@@ -24770,11 +24786,10 @@ fn set_exited(v: bool) {
 /// handing the wasm stack back and taking it again, without touching the kernel
 /// (which the reads cannot safely borrow).
 ///
-/// Thread-local, not a shared static: `Jit::pending` lives in the per-Worker
-/// `Host`, so each Worker has its own queue, and each export runs on the Worker
-/// whose queue it asks about. A shared slot let two translating Workers
-/// overwrite each other's `(ptr, len, slots)` between the JS length check and
-/// the pointer read, reaching `WebAssembly.compile` as an empty buffer.
+/// Thread-local, not a shared static: `Jit::pending` is process-wide behind
+/// the JIT lock, and each Worker keeps its own refreshed snapshot here so two
+/// translating Workers cannot overwrite each other's `(ptr, len, slots, keys)`
+/// between the JS length check and the pointer read.
 thread_local! {
     static PENDING: [std::sync::atomic::AtomicU32; 7] =
         const { [const { std::sync::atomic::AtomicU32::new(0) }; 7] };
@@ -24809,20 +24824,46 @@ thread_local! {
     /// The JS-side store slot (`offset, len, content key`) of the module this
     /// Worker is about to report installed: `gex_jit_note_external`.
     static NEXT_EXTERNAL: std::cell::Cell<Option<(u64, u32, u64)>> = const { std::cell::Cell::new(None) };
+    /// `PendingModule::seq` captured by this Worker's last `gex_jit_pending_refresh`.
+    static PENDING_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Refcounted pin keeping the front pending module's bytes alive while JS
+    /// slices them out of linear memory (`gex_jit_pending_refresh` ->
+    /// `gex_jit_pending_release`).
+    static PENDING_PIN: std::cell::RefCell<Option<std::sync::Arc<Vec<u8>>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// How many popped modules' bytes stay alive after going to the JS-side store.
-/// A Worker's view of the queue (`gex_jit_pending_ptr`) is refreshed right
-/// before it copies the bytes out, so only a pop in that instant can free them
-/// under it, and it would take this many more pops to reuse the memory.
+/// How many retired heap-held registry modules stay alive in `dense_grace` for
+/// lockless `regview` readers.
 const STORE_GRACE: usize = 256;
 
 /// Make this Worker's view of the pending queue (`gex_jit_pending_*`) the
-/// queue's front now. The view is set only by this Worker's own pushes and
-/// pops, so it may name a module a sibling installed long ago.
+/// queue's front now, and pin its backing bytes until `gex_jit_pending_release`
+/// (or the next refresh / `gex_jit_installed`) so neither sibling pops nor
+/// `execve` can free them while JS copies them out.
 #[no_mangle]
 pub extern "C" fn gex_jit_pending_refresh() {
-    with_jit_only(|j| publish_pending(j));
+    let front = with_jit_only(|j| {
+        publish_pending(j);
+        j.pending.front().map(|m| (m.seq, std::sync::Arc::clone(&m.wasm)))
+    });
+    match front {
+        Some((seq, pin)) => {
+            PENDING_SEQ.with(|s| s.set(seq));
+            let _old = PENDING_PIN.with(|p| p.borrow_mut().replace(pin));
+        }
+        None => {
+            PENDING_SEQ.with(|s| s.set(0));
+            let _old = PENDING_PIN.with(|p| p.borrow_mut().take());
+        }
+    }
+}
+
+/// Drop this Worker's pin on the pending module's bytes once JS has copied them.
+/// Keeps `PENDING_SEQ` so `gex_jit_installed` still pops only the module we
+/// refreshed.
+#[no_mangle]
+pub extern "C" fn gex_jit_pending_release() {
+    let _old = PENDING_PIN.with(|p| p.borrow_mut().take());
 }
 
 /// Bytes of registry entries kept in the JS-side store instead of this heap.
