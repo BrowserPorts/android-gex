@@ -1717,6 +1717,7 @@ export class Gex {
   /** This instance made its memory (a process's first Worker): `releaseWorker`
    *  takes it off the tab's count. */
   #ownsMemory = false;
+  #memoryId = 0n;
   /** The single-thread build: the fiber this runtime runs on (single.mjs
    *  `FiberWorker`), whose waits and turns end with it. */
   #fiber = null;
@@ -1841,7 +1842,7 @@ export class Gex {
     });
   }
 
-  constructor(env = new Env(), { shared = false, memory = null, kernel = null, moduleStore = null, modules = null, fiber = null, mem64 = !!globalThis.GEX_MEM64 } = {}) {
+  constructor(env = new Env(), { shared = false, memory = null, ownsMemory = undefined, memoryId = undefined, kernel = null, moduleStore = null, modules = null, fiber = null, mem64 = !!globalThis.GEX_MEM64 } = {}) {
     this.#wide = mem64;
     this.#fiber = fiber;
     this.#env = env;
@@ -1855,14 +1856,18 @@ export class Gex {
     // memory, seeing the same guest and kernel. A new memory is a new process.
     // (counted in the tab's memories, `wasmMemory`, until this instance's
     // Worker is released)
-    this.#ownsMemory = !memory;
+    this.#ownsMemory = ownsMemory ?? !memory;
     this.#memory =
       memory ??
       (this.#wide
         ? wasmMemory({ address: 'i64', initial: BigInt(INITIAL_PAGES), maximum: BigInt(LIMIT64_BYTES / 65536), shared }, 'a process memory64', kernel?.spare)
         : wasmMemory({ initial: INITIAL_PAGES, maximum: memCapPages() ?? PAGES, shared }, 'a process memory', kernel?.spare));
+    this.#memoryId = memoryId ?? (this.#ownsMemory ? (this.#env.memId?.() ?? 0n) : 0n);
     this.#kernelSpec = kernel;
   }
+
+  /** Monotonic host-addon ID for this process's `WebAssembly.Memory` (0n when unavailable). */
+  get memoryId() { return this.#memoryId; }
 
   /**
    * Where this Worker's shim stack goes. Each Worker needs its own, since two
@@ -2166,27 +2171,33 @@ export class Gex {
 
   /** `threw`: after a throw (worker.mjs), which may have left the shim's
    *  heap mid-call, so nothing more is asked of it. */
-  releaseWorker(threw = false) {
-    if (this.#stackTop === null) return;
-    // The census first: its timer calls into this instance every 3 s
-    // (gex_alloc, gex_wait_census). An ordinary exit has `close` stop it
-    // first, but a run that threw (worker.mjs) goes straight here, and its
-    // Worker, alive until the host ends it, would tick on the stack and
-    // thread-locals the slot's next holder already runs on. Pairs with the
-    // slot claim in `gex_worker_init`.
-    if (this.#census) {
-      clearInterval(this.#census);
-      this.#census = null;
+  releaseWorker(threw = false, forgetMem = undefined) {
+    if (this.#stackTop !== null) {
+      // The census first: its timer calls into this instance every 3 s
+      // (gex_alloc, gex_wait_census). An ordinary exit has `close` stop it
+      // first, but a run that threw (worker.mjs) goes straight here, and its
+      // Worker, alive until the host ends it, would tick on the stack and
+      // thread-locals the slot's next holder already runs on. Pairs with the
+      // slot claim in `gex_worker_init`.
+      if (this.#census) {
+        clearInterval(this.#census);
+        this.#census = null;
+      }
+      this.#released = true;
+      // this Worker's late-call flags (`#lateFlagsAt`): no thunk reads them now
+      const chunks = threw ? null : this.#cgen?.lateChunks;
+      if (chunks) {
+        this.#cgen.lateChunks = null;
+        try { for (const [at, n] of chunks) this.#shim.exports.gex_free?.(at, n); } catch {}
+      }
+      try { this.#shim?.exports?.gex_worker_release?.(); } catch {}
+      this.#stackTop = null;
     }
-    this.#released = true;
-    // this Worker's late-call flags (`#lateFlagsAt`): no thunk reads them now
-    const chunks = threw ? null : this.#cgen?.lateChunks;
-    if (chunks) {
-      this.#cgen.lateChunks = null;
-      try { for (const [at, n] of chunks) this.#shim.exports.gex_free?.(at, n); } catch {}
+    const doForget = forgetMem ?? this.#ownsMemory;
+    if (doForget) {
+      const span = this.#wide ? BigInt(LIMIT64_BYTES) : 0x1_0000_0000n;
+      try { this.#env.memForget?.(this.#bytes(), this.#memoryId, span); } catch {}
     }
-    try { this.#shim?.exports?.gex_worker_release?.(); } catch {}
-    this.#stackTop = null;
     if (this.#ownsMemory) {
       this.#ownsMemory = false;
       wasmMemoryGone(this.#wide ? 'a process memory64' : 'a process memory', this.#kernelSpec?.spare);
@@ -2368,10 +2379,11 @@ export class Gex {
             done?.();
           }
         },
-        // Host OS page-discard and `mincore` hooks (Node via `gex_node_gl.node`;
-        // absent in browsers, where they report 0 / 0 / -1n).
+        // Host OS page-discard, page-move, and `mincore` hooks (Node via
+        // `gex_node_gl.node`; absent in browsers, where they report 0 / 0 / 0 / -1n).
         host_page: () => BigInt(this.#env.memPage?.() ?? 0),
         host_discard: (start, len) => (this.#env.memDiscard?.(this.#bytes(), Number(start), Number(len)) ? 1 : 0),
+        host_move: (dst, src, len) => (this.#env.memMove?.(this.#bytes(), Number(dst), Number(src), Number(len)) ? 1 : 0),
         host_resident: (start, end) => BigInt(this.#env.memResident?.(this.#bytes(), Number(start), Number(end)) ?? -1),
         // `ptr` is an i64 (a BigInt) from the wasm64 shim, whose thread
         // stacks sit above 4 GiB: cut to 32 bits, a thread's stderr printed
@@ -3395,6 +3407,9 @@ export class Gex {
    *  (`preattach`). */
   setEnv(env) {
     this.#env = env;
+    if (!this.#memoryId && this.#ownsMemory) {
+      this.#memoryId = env?.memId?.() ?? 0n;
+    }
   }
 
   /**
@@ -3634,14 +3649,117 @@ export class Gex {
     // walking the thread list there (fork-maps-threads).
     const blob = this.#vmaBlob();
     this.#forkVmaBlob = blob;
+    if (this.#forkCowMemory) {
+      try {
+        this.#env.memForget?.(new Uint8Array(this.#forkCowMemory.buffer), this.#forkCowMemoryId, BigInt(LIMIT64_BYTES));
+      } catch {}
+      wasmMemoryGone('a process memory64', this.#kernelSpec?.spare);
+      this.#forkCowMemory = null;
+      this.#forkCowMemoryId = 0n;
+    }
     const regions = blob ? vmaRegions(blob) : this.#vmaRegionsEach();
+    // On Node with the native addon (`memCowFrom`), pre-allocate the child's
+    // shared memory64 and copy-on-write map coalesced accessible guest spans
+    // (>= 256 KiB, host-page aligned, verified guest-only by `gex_guest_owns`).
+    // `PROT_NONE` reservations stay out of COW so `runs` -> `gex_image_runs64`
+    // skips them via `dirty_parts` and preserves `gex_mark_clean` in the child.
+    const cowSkipOver = typeof globalThis.GEX_FORK_SKIP_MIB === 'number'
+      ? globalThis.GEX_FORK_SKIP_MIB * (1 << 20)
+      : Infinity;
+    const cowPage = this.#wide && isShared(this.#memory.buffer)
+      && typeof this.#env.memCowFrom === 'function'
+      && typeof e.gex_guest_owns === 'function'
+      && !globalThis.GEX_DEBUG_EXIT
+      && cowSkipOver === Infinity
+      ? (this.#env.memPage?.() ?? 0)
+      : 0;
+    const cowSpans = [];
+    if (cowPage >= 4096 && (cowPage & (cowPage - 1)) === 0) {
+      const parentLen = this.#memory.buffer.byteLength;
+      const accessible = [];
+      for (const { start, end, prot } of regions) {
+        if (end > start && prot !== 0) accessible.push([start, end]);
+      }
+      accessible.sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const [s, en] of accessible) {
+        const last = merged.length ? merged[merged.length - 1] : null;
+        if (last && s <= last[1]) {
+          if (en > last[1]) last[1] = en;
+        } else {
+          merged.push([s, en]);
+        }
+      }
+      const COW_MIN = 256 * 1024;
+      const candidates = [];
+      for (const [s, en] of merged) {
+        const clamped = Math.min(en, parentLen);
+        const lo = Math.ceil(s / cowPage) * cowPage;
+        const hi = Math.floor(clamped / cowPage) * cowPage;
+        if (hi - lo >= COW_MIN && lo >= LOW_END && e.gex_guest_owns(BigInt(lo), BigInt(hi)) === 1) {
+          candidates.push([lo, hi]);
+        }
+      }
+      if (candidates.length > 0) {
+        let childMem = null;
+        let childMemId = 0n;
+        try {
+          childMem = wasmMemory(
+            { address: 'i64', initial: BigInt(INITIAL_PAGES), maximum: BigInt(LIMIT64_BYTES / 65536), shared: true },
+            'a process memory64',
+            this.#kernelSpec?.spare,
+          );
+          childMemId = this.#env.memId?.() ?? 0n;
+          const maxHi = candidates[candidates.length - 1][1];
+          const curPages = Math.floor(childMem.buffer.byteLength / 65536);
+          const needPages = Math.ceil(maxHi / 65536);
+          if (needPages > curPages) childMem.grow(BigInt(needPages - curPages));
+          const childU8 = new Uint8Array(childMem.buffer);
+          const parentU8 = this.#bytes();
+          for (const [lo, hi] of candidates) {
+            if (this.#env.memCowFrom(childU8, parentU8, lo, hi - lo, this.#memoryId, childMemId)) {
+              cowSpans.push([lo, hi]);
+            }
+          }
+          if (cowSpans.length > 0) {
+            this.#forkCowMemory = childMem;
+            this.#forkCowMemoryId = childMemId;
+          } else {
+            this.#env.memForget?.(childU8, childMemId, BigInt(LIMIT64_BYTES));
+            wasmMemoryGone('a process memory64', this.#kernelSpec?.spare);
+          }
+        } catch {
+          // If pre-allocating or growing `childMem` fails (e.g. memory cap),
+          // release any partial state and fall back cleanly to the plain copy.
+          cowSpans.length = 0;
+          if (childMem) {
+            try { this.#env.memForget?.(new Uint8Array(childMem.buffer), childMemId, BigInt(LIMIT64_BYTES)); } catch {}
+            wasmMemoryGone('a process memory64', this.#kernelSpec?.spare);
+          }
+        }
+      }
+    }
     for (const { start, end, prot } of regions) {
       // `prot` travels with the bytes: the child rebuilds its memory *map* from
       // these, and a map is not recoverable from the memory it describes.
       if (end > start) {
         const r = { at: start, end, prot, bytes: new Uint8Array(0), zeros: 0 };
         out.push(r);
-        r.zeros = runs(start, end);
+        if (cowSpans.length === 0) {
+          r.zeros = runs(start, end);
+        } else {
+          // Only scan/copy pieces of `[start, end)` not already COW-mapped into
+          // `this.#forkCowMemory` (typically tiny unaligned edges or small VMAs).
+          let cur = start;
+          for (let i = 0; i < cowSpans.length && cur < end; i++) {
+            const [clo, chi] = cowSpans[i];
+            if (chi <= cur) continue;
+            if (clo >= end) break;
+            if (clo > cur) r.zeros += runs(cur, clo);
+            cur = Math.min(end, chi);
+          }
+          if (cur < end) r.zeros += runs(cur, end);
+        }
       }
     }
     if (runsCap) e.gex_free?.(runsAt, runsCap * runsStride);
@@ -3680,6 +3798,10 @@ export class Gex {
   /// The map `#processImage` read for the fork being built: the child gets
   /// these bytes, so its map is the one its image was copied by.
   #forkVmaBlob = null;
+  /// Pre-allocated child `WebAssembly.Memory` whose large accessible guest
+  /// spans were COW-mapped by `#processImage` (`null` when COW is unused).
+  #forkCowMemory = null;
+  #forkCowMemoryId = 0n;
 
   /** The map a region at a time, for a shim with no blob. */
   #vmaRegionsEach() {
@@ -5025,11 +5147,17 @@ export class Gex {
         // with (one parked at a safepoint is not "out", and was waited for).
         if (!(SP_CODE && single.on)) e.gex_fork_hold?.();
         let img;
+        let cowMemory = null;
+        let cowMemoryId = 0n;
         try {
           this.#dropPreExecModules();
           e.gex_fork_copy_holds?.(pid);
           wasm32Link = this.#wasmprogLink();
           img = this.#processImage();
+          cowMemory = this.#forkCowMemory;
+          cowMemoryId = this.#forkCowMemoryId;
+          this.#forkCowMemory = null;
+          this.#forkCowMemoryId = 0n;
           forkSlots = e.gex_jit_slots_total?.() ?? 0;
           forkPages = this.#pageMap();
           forkShared = this.#sharedMap();
@@ -5038,9 +5166,21 @@ export class Gex {
             ...this.#lazyInherited.filter((l) => !l.inst),
             ...this.#compiled,
           ];
+        } catch (err) {
+          const orphan = cowMemory ?? this.#forkCowMemory;
+          const orphanId = cowMemory ? cowMemoryId : this.#forkCowMemoryId;
+          this.#forkCowMemory = null;
+          this.#forkCowMemoryId = 0n;
+          if (orphan) {
+            try { this.#env.memForget?.(new Uint8Array(orphan.buffer), orphanId, BigInt(LIMIT64_BYTES)); } catch {}
+            wasmMemoryGone('a process memory64', this.#kernelSpec?.spare);
+          }
+          throw err;
         } finally {
           e.gex_fork_release?.();
         }
+        this.#forkCowMemory = cowMemory;
+        this.#forkCowMemoryId = cowMemoryId;
         this.#imageMs = performance.now() - t0;
         this.#imageBytes = img.reduce((n, r) => n + imageLen(r), 0);
         this.#imageRegions = img.length;
@@ -5049,6 +5189,17 @@ export class Gex {
       // Where the image's runs are staged, in the global kernel's memory (0:
       // they travel as `bytes`). The child copies them out and frees it.
       imageStage: this.#imageStage,
+      // Pre-allocated child memory with COW-mapped guest spans (undefined when off).
+      cowMemory: (() => {
+        const m = this.#forkCowMemory;
+        this.#forkCowMemory = null;
+        return m ?? undefined;
+      })(),
+      cowMemoryId: (() => {
+        const id = this.#forkCowMemoryId;
+        this.#forkCowMemoryId = 0n;
+        return id || undefined;
+      })(),
       // The map, separately from the bytes: names and code identities the child
       // needs to recognise a page as belonging to an already-translated library.
       vmaBlob: this.#forkVmaBlob,

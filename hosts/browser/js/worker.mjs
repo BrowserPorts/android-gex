@@ -83,7 +83,7 @@ async function channel() {
 /// counts against its isolate's external memory, and at a fork's thousands of
 /// modules that ran one full collection after another on the thread every
 /// process waits on. The single-thread build and Node keep the one message.
-const FORK_BULK = ['modules', 'image', 'vmaBlob', 'pages', 'shared'];
+const FORK_BULK = ['modules', 'image', 'vmaBlob', 'pages', 'shared', 'cowMemory', 'cowMemoryId'];
 const forkDirect = () => !(SP_CODE && single.on) && typeof MessageChannel === 'function' && typeof WorkerGlobalScope !== 'undefined';
 /** How far a record's image reaches (host.mjs `imageExtent`), said in the
  *  record that travels without it. */
@@ -130,6 +130,8 @@ function releaseForkChild(child) {
   child.fds = null;
   child.state = null;
   child.wasm32Link = null;
+  child.cowMemory = null;
+  child.cowMemoryId = null;
 }
 
 /** A fork record's bulk, when it came apart from the record: awaited from
@@ -148,7 +150,7 @@ async function forkBulkIn(child) {
 // Static, not a run-time specifier: a bundler cannot resolve `import(msg.url)`,
 // so the built Worker chunk 404'd on a bare `./gex.mjs` and rejected where
 // nobody listened. This file and `gex.mjs` are siblings everywhere.
-import { setFill, fillFile, lazyReady, kernelThread, lazyFetch, lazyStats, processMemories } from './lazy-fetch.mjs';
+import { setFill, fillFile, lazyReady, kernelThread, lazyFetch, lazyStats, processMemories, wasmMemoryGone } from './lazy-fetch.mjs';
 import { blockIo } from './blocks.mjs';
 import { lateZstd } from './zstd-late.mjs';
 import { forkTransfer } from './fork-transfer.mjs';
@@ -743,12 +745,24 @@ async function handle(msg) {
   }
   const addon = msg.hostAddon ? loadHostAddon(msg.hostAddon) : null;
   const allowDiscard = !msg.noDiscard;
+  const allowCow = allowDiscard && !msg.noCow && typeof addon?.memCowFrom === 'function';
   class WorkerEnv extends Env {
     memPage() {
       return allowDiscard && addon?.memPage ? addon.memPage() : 0;
     }
+    memId() {
+      return addon?.memId ? addon.memId() : 0n;
+    }
     memDiscard(bytes, start, len) {
       return allowDiscard && addon?.memDiscard ? addon.memDiscard(bytes, start, len) === 1 : false;
+    }
+    memMove(bytes, dst, src, len) {
+      return allowDiscard && addon?.memMove ? addon.memMove(bytes, dst, src, len) === 1 : false;
+    }
+    memForget(bytes, memId = 0n, spanBytes = undefined) {
+      if (!addon?.memForget) return;
+      if (spanBytes !== undefined) addon.memForget(bytes, memId, spanBytes);
+      else addon.memForget(bytes, memId);
     }
     memResident(bytes, start, end) {
       return addon?.memResident ? addon.memResident(bytes, start, end) : -1;
@@ -1103,7 +1117,7 @@ async function handle(msg) {
   // The runtime made in the pool, when this process runs on a fresh memory
   // of its own as that one does, on the same kernel stack.
   const pre = preattached && msg.kind === 'adopt' && msg.child?.exec && !msg.memory
-    && !msg.recycledMemory && !msg.moduleStore ? await preattached.catch(() => null) : null;
+    && !msg.child?.cowMemory && !msg.recycledMemory && !msg.moduleStore ? await preattached.catch(() => null) : null;
   // Made for an exec'd child and taken by something else: its memory is
   // dropped unused, and stays committed until this Worker's isolate collects
   // (host.mjs `#preattach`; a test counts these).
@@ -1119,17 +1133,29 @@ async function handle(msg) {
   }
   // Back to the process's own type, should the pool's have been the other.
   if (pre && pre.mem64 && !msg.mem64 && !(SP_CODE && single.on)) delete globalThis.GEX_MEM64;
+  const makeWorkerEnv = () => {
+    const env = new WorkerEnv();
+    if (allowCow) {
+      env.memCowFrom = (childBytes, parentBytes, at, len, parentId = 0n, childId = 0n) =>
+        addon.memCowFrom(childBytes, parentBytes, at, len, parentId, childId) === 1;
+    }
+    return env;
+  };
+  const cowMem = msg.child?.cowMemory ?? null;
+  const cowMemId = msg.child?.cowMemoryId ?? undefined;
   let gex;
   try {
   gex = fits
     ? pre.gex
-    : new Gex(new WorkerEnv(), {
+    : new Gex(makeWorkerEnv(), {
       kernel: msg.kernel ? { ...msg.kernel, stackTop: msg.kernelStack } : null,
       // A thread joins its process's memory; a process makes one. `shared` only
       // decides whether the memory a process builds can have threads later.
-      // A fork child may be given an exited process's memory, zeroed
-      // (`recycledMemory`, host.mjs): the same as a new one, its pages touched.
-      memory: msg.memory ?? msg.recycledMemory ?? null,
+      // A fork child may arrive with a COW-mapped memory (`child.cowMemory`) or
+      // an exited process's memory, zeroed (`recycledMemory`, host.mjs).
+      memory: msg.memory ?? cowMem ?? msg.recycledMemory ?? null,
+      ownsMemory: !msg.memory && !msg.recycledMemory,
+      memoryId: cowMemId,
       moduleStore: msg.moduleStore ?? null,
       shared: !!msg.shared,
       modules: new Map(pooled),
@@ -1137,6 +1163,11 @@ async function handle(msg) {
       mem64: !!msg.mem64,
     });
   } catch (e) {
+    if (cowMem) {
+      const span = BigInt(msg.mem64 ? ((globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1') ? 64 : 16) : 4) * (1n << 30n);
+      try { addon?.memForget?.(new Uint8Array(cowMem.buffer), cowMemId ?? 0n, span); } catch {}
+      wasmMemoryGone('a process memory64', msg.kernel?.spare);
+    }
     // No memory for the process (`wasmMemory`: the tab holds as many as it
     // can): it ends as a crash, said plainly (handle's caller), and the
     // kernel hears of it here, since there is no runtime to say it.
@@ -1144,7 +1175,7 @@ async function handle(msg) {
     throw e;
   }
   if (gex === pre?.gex) {
-    gex.setEnv(new WorkerEnv());
+    gex.setEnv(makeWorkerEnv());
     for (const [key, mod] of pooled) gex.addSharedModule(key, mod);
   }
   // A runtime made ahead of the message (`preattach`) has its shim already.
@@ -1171,6 +1202,10 @@ async function handle(msg) {
     msg.unitFiles = null;
     msg.memory = null;
     msg.recycledMemory = null;
+    if (msg.child) {
+      msg.child.cowMemory = null;
+      msg.child.cowMemoryId = null;
+    }
   }
 
   // The GL device (gles-gears): the page's GlDevice, reached over a ring in a
@@ -1669,6 +1704,21 @@ async function handle(msg) {
         gex.memory.grow(0n);
       }
     }
+    // Report host VA span + memoryId whenever the native addon is loaded so
+    // `host.mjs` can always release fork snapshots when the last Worker of a
+    // process exits (even on `threadGone`, crash, or `terminate()`), and so
+    // `GEX_MEM_CENSUS_SECS` can attribute Linux `smaps` entries by pid.
+    if (!asThread && addon?.memBase && gex.memory) {
+      try {
+        const lo = addon.memBase(new Uint8Array(gex.memory.buffer));
+        if (lo > 0n) {
+          const maxBytes = BigInt(msg.mem64 ? ((globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1') ? 64 : 16) : 4) * (1n << 30n);
+          const myPid = Number(ex.gex_my_pid?.() ?? msg.child?.pid ?? msg.pid ?? 1);
+          const label = String(gex.cmdline || msg.child?.exe || msg.args?.[0] || '').split('\0')[0];
+          port.post({ kind: 'memRange', pid: myPid, lo, hi: lo + maxBytes, memId: gex.memoryId ?? 0n, label });
+        }
+      } catch {}
+    }
     let status = gone ? 0 : await gex.run(entry, ctx, { blocked: startBlocked });
     // A thread that ended while its process runs on as the same program:
     // its Worker waits for one of the process's next threads, as a spare
@@ -1892,7 +1942,10 @@ async function handle(msg) {
         : null,
     };
     // Last: nothing calls into this instance after (`releaseWorker`).
-    gex.releaseWorker?.();
+    // Keep fork-snapshot tracking alive if another thread Worker took over this
+    // process's memory (`threadGone`); drop it when the process actually exits.
+    const procExiting = !(thread && !asThread) && (!thread || carries);
+    gex.releaseWorker?.(false, procExiting);
     // This process's memory, zeroed, for the host to give the next fork child
     // (`Gex#recycleMemory`): its pages are touched, which a fresh memory's are
     // not. After the kernel has the process gone, so no parent waits on it.

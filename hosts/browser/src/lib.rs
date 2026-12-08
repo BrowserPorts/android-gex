@@ -103,6 +103,10 @@ extern "C" {
     /// Give host-page-aligned guest range `[start, start + len)` back to the
     /// OS as fresh zero pages (1 on success, 0 on failure/unavailable).
     fn host_discard(start: u64, len: u64) -> i32;
+    /// Move host-page-aligned guest range `[src, src + len)` to
+    /// `[dst, dst + len)` leaving fresh zero pages at `src` (1 on success,
+    /// 0 on failure/unavailable).
+    fn host_move(dst: u64, src: u64, len: u64) -> i32;
     /// Host-resident bytes in `[start, end)` via `mincore`, or `-1` when
     /// unavailable (caller falls back to scanning linear memory).
     fn host_resident(start: u64, end: u64) -> i64;
@@ -6313,6 +6317,71 @@ fn wire_host_pages(mm: &mut gex_kernel::mem::MemoryMap) {
         }
         memmap::claim_fixed(core::ptr::addr_of!(__heap_base) as u64);
     }
+    static MOVE_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let move_ok = *MOVE_OK.get_or_init(|| {
+        let p = page as usize;
+        let Some(total) = p.checked_mul(4) else { return false };
+        let mut buf = vec![0xA5u8; total];
+        let base = buf.as_ptr() as u64;
+        // Two adjacent host-page-aligned pages strictly inside `buf` with guard
+        // bytes on both sides.
+        let src_a = ((base + 1) + page - 1) & !(page - 1);
+        let dst_a = src_a + page;
+        let src_off = (src_a - base) as usize;
+        let dst_off = (dst_a - base) as usize;
+        if src_off == 0 || dst_off + p >= total {
+            return false;
+        }
+        buf[src_off..src_off + p].fill(0x5A);
+        buf[dst_off..dst_off + p].fill(0x3C);
+        // SAFETY: `src_a..src_a+page` and `dst_a..dst_a+page` are disjoint
+        // host-page-aligned slices strictly inside our private `buf`.
+        let moved = unsafe { host_move(dst_a, src_a, page) != 0 };
+        let mut good = moved;
+        if good {
+            let ptr = buf.as_ptr();
+            // SAFETY: volatile reads prevent the compiler from eliding loads
+            // across the opaque `host_move` import.
+            unsafe {
+                for i in 0..src_off {
+                    if core::ptr::read_volatile(ptr.add(i)) != 0xA5 {
+                        good = false;
+                        break;
+                    }
+                }
+                if good {
+                    for i in src_off..(src_off + p) {
+                        if core::ptr::read_volatile(ptr.add(i)) != 0 {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+                if good {
+                    for i in dst_off..(dst_off + p) {
+                        if core::ptr::read_volatile(ptr.add(i)) != 0x5A {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+                if good {
+                    for i in (dst_off + p)..total {
+                        if core::ptr::read_volatile(ptr.add(i)) != 0xA5 {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !good {
+            let msg = "[gex] host page move self-test failed; keeping copy fallback";
+            // SAFETY: `msg` lives in linear memory below 4 GiB.
+            unsafe { warn(msg.as_ptr() as u32, msg.len() as u32) };
+        }
+        good
+    });
     mm.set_host_pages(gex_kernel::mem::HostPages::new(
         page,
         Arc::new(move |start, len| {
@@ -6360,7 +6429,29 @@ fn wire_host_pages(mm: &mut gex_kernel::mem::MemoryMap) {
                 }
             }
         }),
-        Arc::new(|_, _, _| false),
+        if move_ok {
+            Arc::new(move |dst, src, len| {
+                // On 4 KiB-page hosts (Linux), each `MREMAP_DONTUNMAP` splits
+                // kernel VMAs that never merge back; only move large ranges
+                // (>= 2 MiB, e.g. ART CMC GC heaps) and let small mappings copy.
+                if page == 4096 && len < 2 * 1024 * 1024 {
+                    return false;
+                }
+                let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else {
+                    return false;
+                };
+                if !matches!(memmap::guest_owns(dst, dst_end), Some(true))
+                    || !matches!(memmap::guest_owns(src, src_end), Some(true))
+                {
+                    return false;
+                }
+                // SAFETY: both ranges are host-page-aligned, disjoint (checked
+                // by `MemoryMap::move_pages`), and verified guest-only.
+                unsafe { host_move(dst, src, len) != 0 }
+            })
+        } else {
+            Arc::new(|_, _, _| false)
+        },
     ));
 }
 
@@ -8136,6 +8227,27 @@ pub extern "C" fn gex_image_runs(start: u32, end: u32, out: u32, cap: u32) -> i3
         n += 1;
     }
     n as i32
+}
+
+/// Whether `[start, end)` lies strictly inside guest-owned memory (no overlap
+/// with shim data, heap, stacks, or dispatch tables). Used by JS fork COW to
+/// verify spans before `memCowFrom`.
+#[no_mangle]
+pub extern "C" fn gex_guest_owns(start: u64, end: u64) -> i32 {
+    if end <= start {
+        return 0;
+    }
+    // SAFETY: `__heap_base` is a linker symbol; `claim_fixed` is idempotent.
+    unsafe {
+        extern "C" {
+            static __heap_base: u8;
+        }
+        memmap::claim_fixed(core::ptr::addr_of!(__heap_base) as u64);
+    }
+    match memmap::guest_owns(start, end) {
+        Some(true) => 1,
+        _ => 0,
+    }
 }
 
 /// 64-bit counterpart of [`gex_image_runs`] for `mem64` processes: skips ranges

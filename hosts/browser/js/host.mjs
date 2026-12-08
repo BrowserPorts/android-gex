@@ -543,8 +543,12 @@ export class ProcessHost {
     }, OUTPUT_GAP_MS);
     this.#outputGap.unref?.();
   }
-  #onOutput; #onFork; #onExit; #readStdin; #onOther; #onNote;
+  #onOutput; #onFork; #onExit; #readStdin; #onOther; #onNote; #onMemGone;
   #workers = new Map();
+  /** Live process `WebAssembly.Memory` host VA spans (`pid -> { lo, hi, memId, label }`). */
+  #memRanges = new Map();
+  /** Undelivered fork COW memories (`pid -> { mem, id }`) released if spawn fails before `postMessage`. */
+  #cowPending = new Map();
   /** The wineserver's door, once published (`doorPublish`). */
   #door = null;
   /** The pid of the server whose door is current, shared with every Worker
@@ -914,6 +918,9 @@ export class ProcessHost {
     // `(note, pid)`: each note a process's Worker says (fetch-note.mjs: a
     // fetch, an image installed), besides the page's channel.
     onNote = null,
+    // `(lo, len, memId, cowMem)`: host-side snapshot cleanup when a process's
+    // last Worker exits or a forked child fails to spawn.
+    onMemGone = null,
   }) {
     this.#other = other;
     if (typeof other === 'function' && typeof SharedArrayBuffer === 'function') this.#otherGate = new Int32Array(new SharedArrayBuffer(4));
@@ -931,6 +938,7 @@ export class ProcessHost {
     this.#extra = extra;
     this.#onOther = onMessage;
     this.#onNote = onNote;
+    this.#onMemGone = onMemGone;
   }
 
   /**
@@ -1053,6 +1061,14 @@ export class ProcessHost {
 
   /** Every live process, by pid. Pid 1 is the one `start` was given. */
   get pids() { return [...this.#workers.keys()]; }
+
+  /** Live Worker counts (`total` includes `spares`; `warm` is the idle pool). */
+  get workerStats() {
+    return { total: this.#workers.size, spares: this.#spares.length, warm: this.#warm.length };
+  }
+
+  /** Registered process `WebAssembly.Memory` VA ranges for Linux `smaps` census. */
+  get memRanges() { return this.#memRanges; }
 
   /**
    * Where the global kernel's per-Worker stacks are (`Gex#kernelStacks`'s
@@ -1523,6 +1539,14 @@ export class ProcessHost {
     this.#pendingEvict.clear();
     for (const w of this.#workers.values()) w.terminate();
     this.#workers.clear();
+    for (const { mem, id } of this.#cowPending.values()) {
+      try { this.#onMemGone?.(0n, 0n, id, mem); } catch {}
+    }
+    this.#cowPending.clear();
+    for (const r of this.#memRanges.values()) {
+      try { this.#onMemGone?.(r.lo, r.hi - r.lo, r.memId ?? 0n, null); } catch {}
+    }
+    this.#memRanges.clear();
     // Including the warm ones nobody claimed.
     for (const w of this.#warm) w.terminate();
     this.#warm = [];
@@ -2035,6 +2059,11 @@ export class ProcessHost {
       left.length = 0;
     }
     if (!left.length) {
+      const mr = this.#memRanges.get(Number(proc));
+      if (mr) {
+        this.#memRanges.delete(Number(proc));
+        try { this.#onMemGone?.(mr.lo, mr.hi - mr.lo, mr.memId ?? 0n, null); } catch {}
+      }
       this.#moduleCache.delete(proc);
       // Drop the spare record (which holds a strong ref to the process's
       // WebAssembly.Memory and moduleStore) even when no spare Worker is left
@@ -2198,12 +2227,17 @@ export class ProcessHost {
             snapScanTable: this.#snapScanTable?.buffer,
             memories: MEMORIES || undefined,
             // A fork child's memory: an exited process's, zeroed, if one fits.
-            recycledMemory: msg.kind === 'adopt' && msg.child && !msg.child.exec && !this.#foreign(pid)
+            recycledMemory: msg.kind === 'adopt' && msg.child && !msg.child.exec && !msg.child.cowMemory && !this.#foreign(pid)
               ? this.#takeMemory(imageExtent(msg.child))
               : undefined,
           // `transfer`: buffers the caller gives up (the page's bundle), moved
           // rather than copied, and freed by the Worker once loaded.
           }, [...forkTransfer(msg.child), ...(msg.child?.bulk ? [msg.child.bulk] : []), ...(msg.bulk ? [msg.bulk] : []), ...(msg.transfer ?? [])]);
+          this.#cowPending.delete(pid);
+          if (msg.child) {
+            msg.child.cowMemory = null;
+            msg.child.cowMemoryId = null;
+          }
           if (tPost >= 0) console.warn(`[host-post] ${pid} ${msg.kind}: ${(performance.now() - tPost).toFixed(1)} ms`);
           // Timed separately: the fork-to-adopt gap is 549ms and unaccounted --
           // this `postMessage` (the 15.4 MiB image copy) or the closure below.
@@ -2230,6 +2264,16 @@ export class ProcessHost {
       case 'note':
         relayNote(m.note, pid);
         this.#onNote?.(m.note, pid);
+        break;
+      case 'memRange':
+        if (typeof m.lo === 'bigint' && typeof m.hi === 'bigint' && m.hi > m.lo) {
+          this.#memRanges.set(Number(m.pid ?? pid), {
+            lo: m.lo,
+            hi: m.hi,
+            memId: typeof m.memId === 'bigint' ? m.memId : 0n,
+            label: String(m.label || ''),
+          });
+        }
         break;
       case 'loadOther':
         // An exec waits on the gate (`#otherGate`) for the answer.
@@ -2490,9 +2534,17 @@ export class ProcessHost {
         // outlives this call by the child's whole life, so it holds the pid
         // alone, and the message is let go (see `#spawn`).
         const child = m.child.pid;
+        if (m.child.cowMemory) {
+          this.#cowPending.set(child, { mem: m.child.cowMemory, id: m.child.cowMemoryId ?? 0n });
+        }
         const syncFork = !m.child.exec;
         if (syncFork) this.#forkReady.set(child, w);
         this.#spawn(child, { kind: 'adopt', child: m.child }).catch((e) => {
+          const orphan = this.#cowPending.get(child);
+          if (orphan) {
+            this.#cowPending.delete(child);
+            try { this.#onMemGone?.(0n, 0n, orphan.id, orphan.mem); } catch {}
+          }
           if (syncFork) {
             const p = this.#forkReady.get(child);
             this.#forkReady.delete(child);

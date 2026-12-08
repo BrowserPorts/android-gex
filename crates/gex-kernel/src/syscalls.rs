@@ -6057,9 +6057,12 @@ impl MapIo<'_> {
         if !addr.is_multiple_of(crate::mem::PAGE_SIZE) || new_len == 0 {
             return Err(Errno::EINVAL);
         }
+        let Some(old_end) = addr.checked_add(old_len) else {
+            return Err(Errno::EINVAL);
+        };
         // A shared file mapping is written back from where it was mapped,
         // which a move would have to carry too.
-        if self.mem.lock().log.shared_maps.iter().any(|s| s.start < addr + old_len && addr < s.start + s.len) {
+        if self.mem.lock().log.shared_maps.iter().any(|s| s.start < old_end && addr < s.start + s.len) {
             eprintln!("[gex] mremap: moving a shared file mapping to a fixed address is not implemented -> ENOMEM");
             return Err(Errno::ENOMEM);
         }
@@ -6068,6 +6071,22 @@ impl MapIo<'_> {
         // Code at either end is no longer what was translated.
         self.retire_code_why(addr, old_len, "mremap", prot);
         let mut mm = self.mem.lock();
+        // Validate source VMA coverage and destination bounds BEFORE allocating
+        // a destination VMA (`mm.mmap(0, ...)`) or calling `mm.move_pages`, so
+        // an invalid call neither leaks a mapping nor mutates source pages.
+        let limit = mm.limit();
+        if let Some(fixed_to) = to {
+            if !fixed_to.is_multiple_of(crate::mem::PAGE_SIZE)
+                || new_len > limit
+                || fixed_to > limit - new_len
+                || (old_end > fixed_to && fixed_to + new_len > addr)
+            {
+                return Err(Errno::EINVAL);
+            }
+        }
+        if !mm.vmas().iter().any(|v| v.start <= addr && v.end >= old_end) {
+            return Err(Errno::EFAULT);
+        }
         let to = match to {
             Some(to) => to,
             None => {
@@ -6091,24 +6110,31 @@ impl MapIo<'_> {
         } else {
             vec![(0, keep as u64)]
         };
-        // Read only the host pages the host holds: one it never gave reads
-        // as zero, and reading it makes the host give it (on macOS), so a
-        // Java heap's collector, which moves its whole space every
-        // collection, made all of it the process's.
-        // Not for a file's mapping: a page of one the host never gave is
-        // the file's bytes (a mapping of its pages, `GEX_MAP_FILES`), not
-        // zero.
+        // Read only ranges the kernel does not already know to be clean zeros
+        // (`MemoryMap::dirty_parts`): never trust a host residency hint
+        // (`holds_any` / `mincore`) to skip copying live bytes, because a
+        // negative hint would cause the clear below to destroy live data (e.g.
+        // compressed/paged-out pages on macOS). File-backed mappings may hold
+        // non-zero file bytes even in clean ranges, so read them in full.
         let anon = mm.vma_at(addr).is_some_and(|v| v.origin.is_none());
-        let g = mm.host_page().unwrap_or(crate::mem::PAGE_SIZE).max(crate::mem::PAGE_SIZE);
+        const CHUNK: u64 = 1 << 20;
         let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
         for &(lo, hi) in &copied {
-            let mut s = lo;
-            while s < hi {
-                let e = ((addr + s) / g * g + g - addr).min(hi);
-                if !anon || mm.holds_any(addr + s, addr + e) != Some(false) {
-                    chunks.push((s, m.read(addr + s, (e - s) as usize)?.to_vec()));
+            let ranges = if anon {
+                mm.dirty_parts(addr + lo, addr + hi)
+            } else {
+                vec![(addr + lo, addr + hi)]
+            };
+            for (rlo, rhi) in ranges {
+                let mut s = rlo;
+                while s < rhi {
+                    let e = (s + CHUNK).min(rhi);
+                    let slice = m.read(s, (e - s) as usize)?;
+                    if slice.iter().any(|&b| b != 0) {
+                        chunks.push((s - addr, slice.to_vec()));
+                    }
+                    s = e;
                 }
-                s = e;
             }
         }
         let dst = mm.mremap_to(addr, old_len, new_len, to, keep_old)?;
@@ -6129,6 +6155,15 @@ impl MapIo<'_> {
                 zeroed.push((b, addr + old_len));
             } else {
                 zeroed.push((addr, addr + old_len));
+            }
+        } else {
+            // Unmapped source: return unmoved whole host pages to the host as
+            // `munmap` does (`dst..dst+new_len` is disjoint per `mremap_to`).
+            if a < b {
+                let _ = mm.discard_pages(addr, a);
+                let _ = mm.discard_pages(b, addr + old_len);
+            } else {
+                let _ = mm.discard_pages(addr, addr + old_len);
             }
         }
         for (lo, hi) in zeroed {
@@ -6189,6 +6224,8 @@ impl MapIo<'_> {
             let keep = old_al.min(new_al) as usize;
             let bytes = m.read(addr, keep)?.to_vec();
             m.write(dst, &bytes)?;
+            // Return the unmapped old range's whole host pages as `munmap` does.
+            let _ = mm.discard_pages(addr, addr + old_al);
             // The grown tail at the new location is fresh anonymous memory,
             // which Linux exposes as zero -- but `dst` may be a reused hole
             // holding stale bytes, and only `keep` of them were overwritten.
@@ -18331,6 +18368,59 @@ fn rw_len(m: &GuestMem<'_>, buf: u64, len: u64) -> usize {
 mod tests {
     use super::*;
     use crate::vfs::TmpFs;
+
+    /// `mremap(MREMAP_DONTUNMAP)` must copy dirty source bytes even when the
+    /// host residency hint (`mincore`) reports zero pages resident (e.g.
+    /// compressed or paged-out pages on macOS).
+    #[test]
+    fn mremap_dontunmap_preserves_data_even_when_resident_hint_returns_zero() {
+        let mut backing = vec![0u8; 0x60_0000];
+        let mut k = Kernel::new(0x1000, 0x10000, "/prog".into());
+        k.vfs.mount("/", Arc::new(TmpFs::new()));
+        {
+            let mut mm = k.mem.lock();
+            // Simulate a residency hint (`mincore`) that reports 0 bytes resident
+            // (e.g. compressed/paged-out pages on macOS).
+            mm.set_resident(crate::mem::Resident(Arc::new(|_, _| Some(0))));
+            // 16 KiB host pages whose discard/move decline so the copy +
+            // zero_dirty path runs in full.
+            mm.set_host_pages(crate::mem::HostPages::new(
+                0x4000,
+                Arc::new(|_, _| false),
+                Arc::new(|_, _, _| false),
+            ));
+        }
+        let mut gm = GuestMem::new(&mut backing);
+        let src = k
+            .mem
+            .lock()
+            .mmap(
+                0x30_0000,
+                0x1_0000,
+                crate::mem::prot::READ | crate::mem::prot::WRITE,
+                crate::mem::flags::FIXED | crate::mem::flags::PRIVATE | crate::mem::flags::ANONYMOUS,
+                "src",
+            )
+            .unwrap();
+        let dst_addr = 0x40_0000u64;
+        // Write a non-zero pattern across every 4 KiB page of the 64 KiB mapping.
+        let pattern: Vec<u8> = (0..0x1_0000usize).map(|i| ((i ^ (i >> 8)) as u8) | 1).collect();
+        gm.write(src, &pattern).unwrap();
+        const MREMAP_MAYMOVE: u64 = 1;
+        const MREMAP_FIXED: u64 = 2;
+        const MREMAP_DONTUNMAP: u64 = 4;
+        let got = k
+            .map_io()
+            .mremap(&mut gm, [src, 0x1_0000, 0x1_0000, MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, dst_addr, 0])
+            .unwrap();
+        assert_eq!(got, dst_addr);
+        // Destination must retain the exact pattern; source must be zeroed.
+        let dst_bytes = gm.read(dst_addr, 0x1_0000).unwrap();
+        for (i, &b) in dst_bytes.iter().enumerate() {
+            assert_eq!(b, ((i ^ (i >> 8)) as u8) | 1, "mismatch at offset {i:#x}");
+        }
+        assert!(gm.read(src, 0x1_0000).unwrap().iter().all(|&b| b == 0));
+    }
 
     /// Linux's 64-bit `struct statfs`: seven 8-byte counts and sizes, the
     /// 8-byte fsid, then f_namelen, f_frsize, f_flags. The name length was

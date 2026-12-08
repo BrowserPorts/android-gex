@@ -1407,7 +1407,7 @@ impl MemoryMap {
     }
 
     /// The highest address a mapping may end at, exclusive.
-    fn limit(&self) -> u64 {
+    pub(crate) fn limit(&self) -> u64 {
         self.high.map_or(GUEST_LIMIT, |(_, hi)| hi)
     }
 

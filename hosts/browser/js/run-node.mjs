@@ -49,7 +49,7 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { ProcessHost } from './host.mjs';
 import { enableSingle, FiberWorker, sched } from './single.mjs';
-import { helperStackTop, kernelThread, lazyFetch, processMemories, spareMemories } from './lazy-fetch.mjs';
+import { helperStackTop, kernelThread, lazyFetch, processMemories, spareMemories, wasmMemoryGone } from './lazy-fetch.mjs';
 import { blockIo } from './blocks.mjs';
 import { pageFs, setPageFs } from './page-fs.mjs';
 import { PageFsHost } from '../../../runtime/src/mount.js';
@@ -795,7 +795,10 @@ function snapRead(dir) {
 const defaultAddonPath = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release/gex_node_gl.node');
 const candidateAddonPath = process.env.GEX_GL_ADDON || (existsSync(defaultAddonPath) ? defaultAddonPath : undefined);
 const noDiscard = process.env.GEX_NO_DISCARD !== undefined;
+const noCow = process.env.GEX_NO_COW !== undefined;
+const censusSecs = process.env.GEX_MEM_CENSUS_SECS ? Number(process.env.GEX_MEM_CENSUS_SECS) : 0;
 let glAddon = null;
+let hostAddon = null;
 let glChannel = undefined;
 let glServer = null;
 let gfxstreamChannel = undefined;
@@ -806,6 +809,7 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   const mod = { exports: {} };
   process.dlopen(mod, addonPath);
   glAddon = mod.exports;
+  hostAddon = glAddon;
   if (typeof glAddon.memPage === 'function' && typeof glAddon.memDiscard === 'function') {
     hostAddonPath = addonPath;
   } else if (!noDiscard) {
@@ -827,6 +831,7 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
     try {
       const mod = { exports: {} };
       process.dlopen(mod, candidateAddonPath);
+      hostAddon = mod.exports;
       if (typeof mod.exports.memPage === 'function' && typeof mod.exports.memDiscard === 'function') {
         hostAddonPath = candidateAddonPath;
       } else if (!noDiscard) {
@@ -1294,6 +1299,8 @@ const host = new ProcessHost({
     // matching the native host) disables only page discard.
     hostAddon: hostAddonPath,
     noDiscard: noDiscard || undefined,
+    noCow: noCow || undefined,
+    census: censusSecs > 0 || undefined,
     // GEX_GL_CHANNEL=1: every process gets a GL ring; GEX_GL_ADDON / GEX_GL_NATIVE=1
     // serves it on the host GPU (metalgldrv on macOS, Mesa on Linux).
     glChannel,
@@ -1419,6 +1426,17 @@ const host = new ProcessHost({
     // Anything the program leaves behind, read out by the Worker that owns its
     // address space -- this thread has no view of it.
     extract: extract.map(([guest]) => guest),
+  },
+  onMemGone: (lo, len, memId, cowMem) => {
+    if (cowMem) {
+      const span = BigInt(MEM64 ? (process.env.GEX_BIG64 === '1' ? 64 : 16) : 4) * (1n << 30n);
+      try { hostAddon?.memForget?.(new Uint8Array(cowMem.buffer), memId ?? 0n, span); } catch {}
+      wasmMemoryGone('a process memory64', kernel?.spare);
+      return;
+    }
+    if (lo > 0n && len > 0n) {
+      try { hostAddon?.memForgetAddr?.(lo, len, memId ?? 0n); } catch {}
+    }
   },
   onOutput: (fd, text, pid, m) => {
     snapWatch(m?.bytes ? Buffer.from(m.bytes).toString() : String(text));
@@ -1775,6 +1793,90 @@ const onSnapSignal = () => {
   process.stderr.write('[gex] snapshot: SIGUSR2 received\n');
   triggerSnap();
 };
+
+let censusTimer = null;
+const logMemCensus = () => {
+  try {
+    const mu = process.memoryUsage();
+    const ws = host.workerStats;
+    const mib = (b) => (b / 1048576).toFixed(0);
+    if (process.platform !== 'linux') {
+      process.stderr.write(
+        `[census] rss=${mib(mu.rss)}M heap=${mib(mu.heapUsed)}M ext=${mib(mu.external)}M ab=${mib(mu.arrayBuffers)}M `
+        + `workers=${ws.total} spares=${ws.spares} warm=${ws.warm}\n`,
+      );
+      return;
+    }
+    const rollup = readFileSync('/proc/self/smaps_rollup', 'utf8');
+    const rk = (name) => {
+      const m = rollup.match(new RegExp(`^${name}:\\s+(\\d+)\\s+kB`, 'm'));
+      return m ? Number(m[1]) : 0;
+    };
+    const ranges = [...host.memRanges.entries()].map(([pid, r]) => ({ pid, ...r, rssKb: 0, swapKb: 0, pssKb: 0 }));
+    const smaps = readFileSync('/proc/self/smaps', 'utf8');
+    let curLo = 0n, curHi = 0n, curPerms = '', curName = '', curProc = null;
+    let wasmCodeKb = 0, memfdKb = 0, v8AnonKb = 0, fileKb = 0, guestRssKb = 0, guestPssKb = 0, guestSwapKb = 0;
+    let curRss = 0, curPss = 0, curSwap = 0;
+    const flushVma = () => {
+      if (curHi <= curLo) return;
+      if (curName.includes('memfd:gex-fork')) memfdKb += curPss;
+      if (curProc) {
+        curProc.rssKb += curRss;
+        curProc.pssKb += curPss;
+        curProc.swapKb += curSwap;
+        guestRssKb += curRss;
+        guestPssKb += curPss;
+        guestSwapKb += curSwap;
+      } else if (curPerms.includes('x') && (!curName || curName.startsWith('['))) {
+        wasmCodeKb += curRss;
+      } else if (curName && !curName.startsWith('[')) {
+        fileKb += curRss;
+      } else {
+        v8AnonKb += curRss;
+      }
+    };
+    for (const line of smaps.split('\n')) {
+      const hdr = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s+(\S+)\s+\S+\s+\S+\s+\d+\s*(.*)$/);
+      if (hdr) {
+        flushVma();
+        curLo = BigInt('0x' + hdr[1]);
+        curHi = BigInt('0x' + hdr[2]);
+        curPerms = hdr[3];
+        curName = hdr[4].trim();
+        curRss = 0; curPss = 0; curSwap = 0;
+        curProc = null;
+        for (const r of ranges) {
+          if (curLo >= r.lo && curHi <= r.hi) { curProc = r; break; }
+        }
+        continue;
+      }
+      if (line.startsWith('Rss:')) curRss = parseInt(line.slice(4), 10) || 0;
+      else if (line.startsWith('Pss:')) curPss = parseInt(line.slice(4), 10) || 0;
+      else if (line.startsWith('Swap:')) curSwap = parseInt(line.slice(5), 10) || 0;
+    }
+    flushVma();
+    const kbM = (k) => (k / 1024).toFixed(0);
+    ranges.sort((a, b) => (b.rssKb + b.swapKb) - (a.rssKb + a.swapKb));
+    const top = ranges.slice(0, 12).map((r) => {
+      const tag = (r.label.split('/').pop() || '?').slice(0, 20);
+      return `${r.pid}:${tag}=${kbM(r.rssKb)}M${r.swapKb ? `+${kbM(r.swapKb)}S` : ''}(pss${kbM(r.pssKb)}M)`;
+    }).join(' ');
+    process.stderr.write(
+      `[census] rss=${kbM(rk('Rss'))}M pss=${kbM(rk('Pss'))}M privDirty=${kbM(rk('Private_Dirty'))}M `
+      + `sharedClean=${kbM(rk('Shared_Clean'))}M swap=${kbM(rk('Swap'))}M swapPss=${kbM(rk('SwapPss'))}M | `
+      + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S wasmCode=${kbM(wasmCodeKb)}M `
+      + `v8Anon=${kbM(v8AnonKb)}M file=${kbM(fileKb)}M | `
+      + `workers=${ws.total} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
+      + (top ? `[census] top: ${top}\n` : ''),
+    );
+  } catch (err) {
+    process.stderr.write(`[census] error: ${err?.message ?? err}\n`);
+  }
+};
+if (censusSecs > 0 && Number.isFinite(censusSecs)) {
+  censusTimer = setInterval(logMemCensus, Math.max(5, censusSecs) * 1000);
+  censusTimer.unref?.();
+}
 try {
   if (SNAP_IN) {
     const t0 = performance.now();
@@ -1896,6 +1998,7 @@ try {
   // otherwise keep node alive until the caller's timeout.
   host.stop();
 } finally {
+  if (censusTimer) clearInterval(censusTimer);
   if (snapAfterTimer) clearTimeout(snapAfterTimer);
   if (SNAP_OUT && !SNAP_IN) process.off('SIGUSR2', onSnapSignal);
 }

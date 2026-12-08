@@ -82,6 +82,13 @@ mod napi {
         pub fn napi_create_int32(env: NapiEnv, value: i32, result: *mut NapiValue) -> NapiStatus;
         pub fn napi_create_uint32(env: NapiEnv, value: u32, result: *mut NapiValue) -> NapiStatus;
         pub fn napi_create_double(env: NapiEnv, value: f64, result: *mut NapiValue) -> NapiStatus;
+        pub fn napi_create_bigint_uint64(env: NapiEnv, value: u64, result: *mut NapiValue) -> NapiStatus;
+        pub fn napi_get_value_bigint_uint64(
+            env: NapiEnv,
+            value: NapiValue,
+            result: *mut u64,
+            lossless: *mut bool,
+        ) -> NapiStatus;
         pub fn napi_create_string_utf8(
             env: NapiEnv,
             str: *const c_char,
@@ -130,6 +137,12 @@ mod napi {
         out
     }
 
+    pub unsafe fn js_u64_bigint(env: NapiEnv, v: u64) -> NapiValue {
+        let mut out = NapiValue(std::ptr::null_mut());
+        napi_create_bigint_uint64(env, v, &mut out);
+        out
+    }
+
     pub unsafe fn js_string(env: NapiEnv, s: &str) -> NapiValue {
         let mut out = NapiValue(std::ptr::null_mut());
         napi_create_string_utf8(env, s.as_ptr() as *const c_char, s.len(), &mut out);
@@ -161,6 +174,15 @@ mod napi {
             return None;
         }
         Some(out as u64)
+    }
+
+    pub unsafe fn arg_u64_any(env: NapiEnv, v: NapiValue) -> Option<u64> {
+        let mut out = 0u64;
+        let mut lossless = false;
+        if napi_get_value_bigint_uint64(env, v, &mut out, &mut lossless) == NAPI_OK && lossless {
+            return Some(out);
+        }
+        arg_u64_exact(env, v)
     }
 
     /// Extract raw pointer and byte length from a TypedArray (including one over
@@ -1385,16 +1407,565 @@ fn mem_page_size() -> u64 {
     0
 }
 
+static NEXT_MEM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_mem_id() -> u64 {
+    NEXT_MEM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_cow {
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    struct SnapFile {
+        file: std::fs::File,
+        nonzero_bits: Vec<u64>,
+    }
+
+    impl SnapFile {
+        #[inline]
+        fn is_nonzero(&self, page_idx: usize) -> bool {
+            let w = page_idx >> 6;
+            w < self.nonzero_bits.len() && ((self.nonzero_bits[w] >> (page_idx & 63)) & 1) != 0
+        }
+    }
+
+    /// Child virtual-address -> `(end_va, Arc<SnapFile>, file_offset, owner_mem_id)`.
+    /// Owning `Arc<SnapFile>` here guarantees that once every child using a
+    /// `memfd` has discarded, exec'd, or exited, the `memfd` is closed and all
+    /// its shmem pages are immediately reclaimed by Linux. Tagging each entry
+    /// with `owner_mem_id` ensures a delayed host-side `memForgetAddr` for an
+    /// exited process can never wipe a new process's entries at a reused VA.
+    type ChildSnaps = BTreeMap<usize, (usize, Arc<SnapFile>, u64, u64)>;
+
+    /// `(parent_mem_id, guest_offset)` -> `(guest_end, Weak<SnapFile>, file_offset)`.
+    /// Keyed by monotonic `parent_mem_id` (never VA) so V8 VA reuse can never
+    /// match a dead process's snapshot, and holding only a `Weak` so short-lived
+    /// forks never pin dead `memfd`s in RAM.
+    type ParentSnaps = BTreeMap<(u64, usize), (usize, Weak<SnapFile>, u64)>;
+
+    fn child_snaps() -> &'static Mutex<ChildSnaps> {
+        static S: OnceLock<Mutex<ChildSnaps>> = OnceLock::new();
+        S.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    fn parent_snaps() -> &'static Mutex<ParentSnaps> {
+        static S: OnceLock<Mutex<ParentSnaps>> = OnceLock::new();
+        S.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+
+    const PROT_READ: i32 = 1;
+    const PROT_RW: i32 = 1 | 2;
+    const MAP_SHARED: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_ANON: i32 = 0x20;
+    const MFD_CLOEXEC: u32 = 1;
+    const GAP_SNAPSHOT_MIN: usize = 256 * 1024;
+    const MAX_SNAP_CHUNK: usize = 64 * 1024 * 1024;
+    /// Minimum contiguous zero-hole run (in pages) left anonymous rather than
+    /// mapped from a `memfd` (64 KiB on 4 KiB pages), avoiding `shmem_fault`
+    /// allocations on large zero holes while avoiding excessive VMA splits.
+    const ZERO_HOLE_MIN_PAGES: usize = 16;
+
+    /// Guard against exhausting Linux `vm.max_map_count` across all guest
+    /// processes and V8 in this Node process.
+    pub fn vma_budget_ok() -> bool {
+        static MAX_MAPS: OnceLock<usize> = OnceLock::new();
+        static OPS: AtomicUsize = AtomicUsize::new(0);
+        static THROTTLED: AtomicBool = AtomicBool::new(false);
+
+        let max_maps = *MAX_MAPS.get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/vm/max_map_count")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 4096)
+                .unwrap_or(65530)
+        });
+        let op = OPS.fetch_add(1, Ordering::Relaxed);
+        let throttled = THROTTLED.load(Ordering::Relaxed);
+        let interval = if throttled { 64 } else { 256 };
+        if op % interval == 0 {
+            if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+                let count = maps.as_bytes().iter().filter(|&&b| b == b'\n').count();
+                if count >= max_maps * 70 / 100 {
+                    THROTTLED.store(true, Ordering::Relaxed);
+                    return false;
+                } else if count <= max_maps * 60 / 100 {
+                    THROTTLED.store(false, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        !throttled
+    }
+
+    fn map_private(at: usize, len: usize, file: &std::fs::File, offset: u64) -> bool {
+        let r = unsafe { mmap(at as *mut c_void, len, PROT_RW, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset as i64) };
+        r as usize == at
+    }
+
+    fn discard_anon(at: usize, len: usize) -> bool {
+        let r = unsafe { mmap(at as *mut c_void, len, PROT_RW, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) };
+        r as usize == at
+    }
+
+    fn has_snapshot_locked(m: &ChildSnaps, addr: usize, len: usize) -> bool {
+        m.range(..addr.saturating_add(len)).next_back().is_some_and(|(_, (e, _, _, _))| *e > addr)
+    }
+
+    pub fn has_snapshot(addr: usize, len: usize) -> bool {
+        has_snapshot_locked(&child_snaps().lock().unwrap_or_else(|e| e.into_inner()), addr, len)
+    }
+
+    /// Remove or split child snapshot records overlapping `[addr, addr + len)`.
+    /// When `match_id != 0`, only entries owned by `match_id` are removed so a
+    /// delayed exit cleanup can never wipe a newer process's entries at a
+    /// reused VA. When `match_id == 0` (direct `mmap(MAP_FIXED|MAP_ANON)`
+    /// discard/rollback), all overlapping entries are removed.
+    fn forget_child_locked(m: &mut ChildSnaps, addr: usize, len: usize, match_id: u64) {
+        let hi = addr.saturating_add(len);
+        let hits: Vec<usize> = m
+            .range(..hi)
+            .rev()
+            .take_while(|(_, (e, _, _, _))| *e > addr)
+            .filter(|(_, (_, _, _, id))| match_id == 0 || *id == match_id)
+            .map(|(&s, _)| s)
+            .collect();
+        for s in hits {
+            let (e, f, off, id) = m.remove(&s).expect("listed");
+            if s < addr {
+                m.insert(s, (addr, Arc::clone(&f), off, id));
+            }
+            if e > hi {
+                m.insert(hi, (e, f, off + (hi - s) as u64, id));
+            }
+        }
+    }
+
+    pub fn forget_snapshots(addr: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        forget_child_locked(&mut child_snaps().lock().unwrap_or_else(|e| e.into_inner()), addr, len, 0);
+    }
+
+    pub fn forget_snapshots_for(addr: usize, len: usize, mem_id: u64) {
+        if len == 0 {
+            return;
+        }
+        forget_child_locked(&mut child_snaps().lock().unwrap_or_else(|e| e.into_inner()), addr, len, mem_id);
+    }
+
+    /// Roll back `[at, at + len)` in `child_base` to fresh anonymous zeros; if
+    /// `mmap(MAP_FIXED|MAP_ANON)` fails, zero in place as a backstop so no
+    /// stale snapshot bytes survive after returning `false`.
+    unsafe fn reset_child_range(child_base: *mut u8, at: usize, len: usize) {
+        let ca = child_base as usize + at;
+        if !discard_anon(ca, len) {
+            std::ptr::write_bytes(child_base.add(at), 0, len);
+        }
+        forget_snapshots(ca, len);
+    }
+
+    /// Map only the non-zero page runs of `sf` covering `file_off_pages..file_off_pages + total_pages`
+    /// into `[dst_base, dst_base + total_pages * page)`, leaving large zero
+    /// holes (>= `ZERO_HOLE_MIN_PAGES`) as fresh anonymous zero pages so
+    /// guest reads/writes on zero holes never allocate shmem pages in `sf`.
+    fn map_nonzero_runs(
+        dst_base: usize,
+        total_pages: usize,
+        sf: &Arc<SnapFile>,
+        file_off_pages: usize,
+        page: usize,
+        child_id: u64,
+    ) -> bool {
+        let mut mapped: Vec<(usize, usize, u64)> = Vec::new();
+        let mut i = 0usize;
+        while i < total_pages {
+            while i < total_pages && !sf.is_nonzero(file_off_pages + i) {
+                i += 1;
+            }
+            if i >= total_pages {
+                break;
+            }
+            let run_start = i;
+            let mut run_end = i + 1;
+            i += 1;
+            while i < total_pages {
+                if sf.is_nonzero(file_off_pages + i) {
+                    run_end = i + 1;
+                    i += 1;
+                } else {
+                    let gap_start = i;
+                    while i < total_pages && !sf.is_nonzero(file_off_pages + i) {
+                        i += 1;
+                    }
+                    if i < total_pages && (i - gap_start) < ZERO_HOLE_MIN_PAGES {
+                        run_end = i + 1;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !vma_budget_ok() {
+                return false;
+            }
+            let va = dst_base + run_start * page;
+            let sz = (run_end - run_start) * page;
+            let foff = ((file_off_pages + run_start) * page) as u64;
+            if !map_private(va, sz, &sf.file, foff) {
+                return false;
+            }
+            mapped.push((va, va + sz, foff));
+        }
+        if !mapped.is_empty() {
+            let mut cs = child_snaps().lock().unwrap_or_else(|e| e.into_inner());
+            forget_child_locked(&mut cs, dst_base, total_pages * page, 0);
+            for (va, va_end, foff) in mapped {
+                cs.insert(va, (va_end, Arc::clone(sf), foff, child_id));
+            }
+        }
+        true
+    }
+
+    pub fn forget_parent(mem_id: u64) {
+        if mem_id == 0 {
+            return;
+        }
+        let mut ps = parent_snaps().lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, usize)> = ps.range((mem_id, 0)..=(mem_id, usize::MAX)).map(|(&k, _)| k).collect();
+        for k in keys {
+            ps.remove(&k);
+        }
+    }
+
+    fn pagemap_raw(at: usize, len: usize, page: usize) -> Option<Vec<u8>> {
+        let mut f = std::fs::File::open("/proc/self/pagemap").ok()?;
+        f.seek(SeekFrom::Start((at / page * 8) as u64)).ok()?;
+        let mut raw = vec![0u8; len / page * 8];
+        f.read_exact(&mut raw).ok()?;
+        Some(raw)
+    }
+
+    #[inline]
+    fn pagemap_present_or_swapped(raw: &[u8], page_idx: usize) -> bool {
+        let o = page_idx * 8;
+        let v = u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        ((v >> 63) & 1) != 0 || ((v >> 62) & 1) != 0
+    }
+
+    /// Snapshot child-snap entries overlapping `[pa, pa + len)` so we can check
+    /// whether an unfaulted page in a parent that was itself COW-forked holds
+    /// non-zero bytes in its backing `SnapFile`.
+    fn parent_child_snaps(pa: usize, len: usize) -> Vec<(usize, usize, Arc<SnapFile>, u64)> {
+        let hi = pa.saturating_add(len);
+        let cs = child_snaps().lock().unwrap_or_else(|e| e.into_inner());
+        if !has_snapshot_locked(&cs, pa, len) {
+            return Vec::new();
+        }
+        let mut parts: Vec<(usize, usize, Arc<SnapFile>, u64)> = cs
+            .range(..hi)
+            .rev()
+            .take_while(|(_, (e, _, _, _))| *e > pa)
+            .map(|(&s, (e, f, off, _))| {
+                let (a, b) = (s.max(pa), (*e).min(hi));
+                (a, b, Arc::clone(f), off + (a - s) as u64)
+            })
+            .collect();
+        parts.reverse();
+        parts
+    }
+
+    #[inline]
+    fn backed_nonzero(parts: &[(usize, usize, Arc<SnapFile>, u64)], paddr: usize, page: usize) -> bool {
+        for (a, b, sf, off) in parts {
+            if paddr >= *a && paddr < *b {
+                let file_page = (*off as usize + (paddr - *a)) / page;
+                return sf.is_nonzero(file_page);
+            }
+        }
+        false
+    }
+
+    fn chunk_non_zero(chunk: &[u8]) -> bool {
+        let mut words = chunk.chunks_exact(8);
+        for w in &mut words {
+            if u64::from_ne_bytes(w.try_into().unwrap()) != 0 {
+                return true;
+            }
+        }
+        words.remainder().iter().any(|&b| b != 0)
+    }
+
+    /// Create a fresh `memfd` snapshot of `[at, at + len)` from `parent_base`
+    /// and map it `MAP_PRIVATE | MAP_FIXED` **only into `child_base`** — the
+    /// parent's memory is never remapped or written to. Returns `true` on success.
+    unsafe fn snapshot_fresh_child_only(
+        child_base: *mut u8,
+        parent_base: *const u8,
+        at: usize,
+        len: usize,
+        page: usize,
+        parent_id: u64,
+        child_id: u64,
+    ) -> bool {
+        if !vma_budget_ok() {
+            return false;
+        }
+        let pa = parent_base as usize + at;
+        let ca = child_base as usize + at;
+        let num_pages = len / page;
+        let pmap = pagemap_raw(pa, len, page);
+        let p_snaps = parent_child_snaps(pa, len);
+
+        let fd = memfd_create(c"gex-fork".as_ptr(), MFD_CLOEXEC);
+        if fd < 0 {
+            return false;
+        }
+        let file = std::fs::File::from_raw_fd(fd);
+        if file.set_len(len as u64).is_err() {
+            return false;
+        }
+        let mut nonzero_bits = vec![0u64; (num_pages + 63) / 64];
+        let mut any_nonzero = false;
+        for i in 0..num_pages {
+            let off = i * page;
+            if let Some(ref raw) = pmap {
+                if !pagemap_present_or_swapped(raw, i) && !backed_nonzero(&p_snaps, pa + off, page) {
+                    continue;
+                }
+            }
+            let chunk = std::slice::from_raw_parts(parent_base.add(at + off), page);
+            if chunk_non_zero(chunk) {
+                if file.write_all_at(chunk, off as u64).is_err() {
+                    return false;
+                }
+                nonzero_bits[i >> 6] |= 1u64 << (i & 63);
+                any_nonzero = true;
+            }
+        }
+        if !any_nonzero {
+            // Range is all zeros; child already has fresh anonymous zero pages.
+            return true;
+        }
+        let sf = Arc::new(SnapFile { file, nonzero_bits });
+        if !map_nonzero_runs(ca, num_pages, &sf, 0, page, child_id) {
+            reset_child_range(child_base, at, len);
+            return false;
+        }
+        if parent_id != 0 {
+            let mut ps = parent_snaps().lock().unwrap_or_else(|e| e.into_inner());
+            let end = at + len;
+            let hits: Vec<(u64, usize)> = ps
+                .range((parent_id, 0)..(parent_id, end))
+                .rev()
+                .take_while(|(_, (e, _, _))| *e > at)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in hits {
+                let (e, w, off) = ps.remove(&k).expect("listed");
+                if k.1 < at {
+                    ps.insert(k, (at, Weak::clone(&w), off));
+                }
+                if e > end {
+                    ps.insert((parent_id, end), (e, w, off + (end - k.1) as u64));
+                }
+            }
+            ps.insert((parent_id, at), (end, Arc::downgrade(&sf), 0));
+        }
+        true
+    }
+
+    /// Share `[at, at + len)` from `parent_base` into `child_base` via
+    /// `MAP_PRIVATE` memfd snapshots mapped **only into children** (parent
+    /// memory is never remapped). Reuses live `Weak<SnapFile>` snapshots across
+    /// repeated forks (e.g. zygote -> app children) by comparing against a
+    /// temporary `MAP_SHARED` read-only view, copying only pages the parent
+    /// changed since the snapshot.
+    pub unsafe fn cow_from(
+        child_base: *mut u8,
+        parent_base: *const u8,
+        at: usize,
+        len: usize,
+        page: usize,
+        parent_id: u64,
+        child_id: u64,
+    ) -> bool {
+        if !vma_budget_ok() {
+            return false;
+        }
+        let pa = parent_base as usize + at;
+        let ca = child_base as usize + at;
+        let end = at + len;
+
+        // Collect live parent snapshot parts covering `[at, end)` and prune dead Weaks.
+        let mut live_parts: Vec<(usize, usize, Arc<SnapFile>, u64)> = Vec::new();
+        if parent_id != 0 {
+            let mut ps = parent_snaps().lock().unwrap_or_else(|e| e.into_inner());
+            let mut dead: Vec<(u64, usize)> = Vec::new();
+            for (&(pid, s), (e, w, off)) in ps.range((parent_id, 0)..(parent_id, end)).rev() {
+                if pid != parent_id || *e <= at {
+                    break;
+                }
+                if let Some(sf) = w.upgrade() {
+                    let (a, b) = (s.max(at), (*e).min(end));
+                    live_parts.push((a, b, sf, *off + (a - s) as u64));
+                } else {
+                    dead.push((pid, s));
+                }
+            }
+            for k in dead {
+                ps.remove(&k);
+            }
+            live_parts.reverse();
+        }
+
+        let mut gaps: Vec<(usize, usize)> = Vec::new();
+        let mut cur = at;
+
+        if !live_parts.is_empty() {
+            let pmap = pagemap_raw(pa, len, page);
+            let p_snaps = parent_child_snaps(pa, len);
+            let mut stale_keys: Vec<(usize, usize)> = Vec::new();
+
+            for (a, b, sf, file_off) in live_parts {
+                if a > cur {
+                    gaps.push((cur, a));
+                }
+                let sz = b - a;
+                let n_pages = sz / page;
+                let dst_va = ca + (a - at);
+                let view = mmap(std::ptr::null_mut(), sz, PROT_READ, MAP_SHARED, sf.file.as_raw_fd(), file_off as i64);
+                if view as usize == usize::MAX {
+                    reset_child_range(child_base, at, len);
+                    return false;
+                }
+                if !map_nonzero_runs(dst_va, n_pages, &sf, file_off as usize / page, page, child_id) {
+                    let _ = munmap(view, sz);
+                    reset_child_range(child_base, at, len);
+                    return false;
+                }
+                let view_ptr = view as *const u8;
+                let mut dirty_pages = 0usize;
+                let mut total_nz = 0usize;
+                for i in 0..n_pages {
+                    let rel = i * page;
+                    let g_off = a + rel;
+                    let file_page = (file_off as usize / page) + i;
+                    let snap_nz = sf.is_nonzero(file_page);
+                    if snap_nz {
+                        total_nz += 1;
+                    }
+                    let parent_unfaulted = pmap
+                        .as_ref()
+                        .is_some_and(|raw| !pagemap_present_or_swapped(raw, (g_off - at) / page))
+                        && !backed_nonzero(&p_snaps, parent_base as usize + g_off, page);
+                    if parent_unfaulted {
+                        if snap_nz {
+                            std::ptr::write_bytes(child_base.add(g_off), 0, page);
+                            dirty_pages += 1;
+                        }
+                        continue;
+                    }
+                    let p_slice = std::slice::from_raw_parts(parent_base.add(g_off), page);
+                    if !snap_nz {
+                        if chunk_non_zero(p_slice) {
+                            std::ptr::copy_nonoverlapping(p_slice.as_ptr(), child_base.add(g_off), page);
+                            dirty_pages += 1;
+                        }
+                    } else {
+                        let v_slice = std::slice::from_raw_parts(view_ptr.add(rel), page);
+                        if p_slice != v_slice {
+                            std::ptr::copy_nonoverlapping(p_slice.as_ptr(), child_base.add(g_off), page);
+                            dirty_pages += 1;
+                        }
+                    }
+                }
+                let _ = munmap(view, sz);
+                if dirty_pages > 64 && dirty_pages * 2 > total_nz.max(1) {
+                    stale_keys.push((a, b));
+                }
+                cur = b;
+            }
+            if parent_id != 0 && !stale_keys.is_empty() {
+                let mut ps = parent_snaps().lock().unwrap_or_else(|e| e.into_inner());
+                for (a, b) in stale_keys {
+                    let hits: Vec<(u64, usize)> = ps
+                        .range((parent_id, 0)..(parent_id, b))
+                        .rev()
+                        .take_while(|(_, (e, _, _))| *e > a)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in hits {
+                        ps.remove(&k);
+                    }
+                }
+            }
+        }
+
+        if cur < end {
+            gaps.push((cur, end));
+        }
+
+        for (glo, ghi) in gaps {
+            let glen = ghi - glo;
+            if glen >= GAP_SNAPSHOT_MIN {
+                let mut c = glo;
+                while c < ghi {
+                    let clen = (ghi - c).min(MAX_SNAP_CHUNK);
+                    if !snapshot_fresh_child_only(child_base, parent_base, c, clen, page, parent_id, child_id) {
+                        reset_child_range(child_base, at, len);
+                        return false;
+                    }
+                    c += clen;
+                }
+            } else {
+                let pmap = pagemap_raw(parent_base as usize + glo, glen, page);
+                let p_snaps = parent_child_snaps(parent_base as usize + glo, glen);
+                for i in 0..(glen / page) {
+                    let off = i * page;
+                    if let Some(ref raw) = pmap {
+                        if !pagemap_present_or_swapped(raw, i) && !backed_nonzero(&p_snaps, parent_base as usize + glo + off, page) {
+                            continue;
+                        }
+                    }
+                    let chunk = std::slice::from_raw_parts(parent_base.add(glo + off), page);
+                    if chunk_non_zero(chunk) {
+                        std::ptr::copy_nonoverlapping(chunk.as_ptr(), child_base.add(glo + off), page);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Give `[start, start + len)` inside `[base, base + total)` back to the OS as
 /// fresh zero pages.
 ///
-/// - On Linux: uses `madvise(MADV_DONTNEED)`, which zeroes private anonymous
-///   pages immediately without splitting VMAs.
+/// - On Linux: uses `madvise(MADV_DONTNEED)` for anonymous pages (zeroes
+///   immediately without splitting VMAs), and `mmap(MAP_PRIVATE|MAP_FIXED|MAP_ANON)`
+///   when the range overlaps a `memfd` fork snapshot (since `MADV_DONTNEED` on
+///   a private file mapping would reload the snapshot instead of zeroing).
 /// - On macOS: `madvise(MADV_DONTNEED)` does not zero, so uses atomic
 ///   `mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANON)` matching
 ///   `gex-mem`.
 ///
-/// SAFETY: `base..base + total` must be a valid private anonymous mapping owned
+/// SAFETY: `base..base + total` must be a valid private mapping owned
 /// by the caller (e.g. a V8 WebAssembly.Memory backing store).
 unsafe fn mem_discard_raw(base: *mut u8, total: usize, start: u64, len: u64) -> bool {
     let page = mem_page_size();
@@ -1419,6 +1990,20 @@ unsafe fn mem_discard_raw(base: *mut u8, total: usize, start: u64, len: u64) -> 
     let at = base.add(start_usize) as *mut c_void;
     #[cfg(target_os = "linux")]
     {
+        if linux_cow::has_snapshot(at as usize, len_usize) {
+            extern "C" {
+                fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+            }
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FIXED: i32 = 0x10;
+            const MAP_ANON: i32 = 0x20;
+            if mmap(at, len_usize, PROT_RW, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) == at {
+                linux_cow::forget_snapshots(at as usize, len_usize);
+                return true;
+            }
+            return false;
+        }
         extern "C" {
             fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
         }
@@ -1441,6 +2026,265 @@ unsafe fn mem_discard_raw(base: *mut u8, total: usize, start: u64, len: u64) -> 
         let _ = (at, len_usize);
         false
     }
+}
+
+/// Move host pages `[src, src + len)` to `[dst, dst + len)` inside
+/// `[base, base + total)`, leaving fresh zero pages at `src`, without reading
+/// or faulting untouched pages.
+unsafe fn mem_move_raw(base: *mut u8, total: usize, dst: u64, src: u64, len: u64) -> bool {
+    let page = mem_page_size();
+    if page == 0 || len == 0 || base.is_null() {
+        return false;
+    }
+    let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else {
+        return false;
+    };
+    if dst_end > total as u64
+        || src_end > total as u64
+        || (dst & (page - 1)) != 0
+        || (src & (page - 1)) != 0
+        || (len & (page - 1)) != 0
+        || (dst < src_end && src < dst_end)
+    {
+        return false;
+    }
+    if ((base as usize) & (page as usize - 1)) != 0 {
+        return false;
+    }
+    let (Ok(dst_u), Ok(src_u), Ok(len_u)) = (usize::try_from(dst), usize::try_from(src), usize::try_from(len)) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    let _ = src_u;
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(non_upper_case_globals)]
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_remap(
+                target: u32,
+                address: *mut u64,
+                size: u64,
+                mask: u64,
+                flags: i32,
+                src_task: u32,
+                src_address: u64,
+                copy: i32,
+                cur: *mut i32,
+                max: *mut i32,
+                inherit: u32,
+            ) -> i32;
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        }
+        const VM_FLAGS_FIXED: i32 = 0;
+        const VM_FLAGS_OVERWRITE: i32 = 0x4000;
+        const VM_INHERIT_COPY: u32 = 1;
+        const RW: i32 = 3;
+        let base_u64 = base as u64;
+        let mut at = base_u64 + dst;
+        let (mut cur, mut max) = (0i32, 0i32);
+        let task = mach_task_self_;
+        let kr = mach_vm_remap(
+            task,
+            &mut at,
+            len,
+            0,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            task,
+            base_u64 + src,
+            0,
+            &mut cur,
+            &mut max,
+            VM_INHERIT_COPY,
+        );
+        if kr != 0 {
+            return false;
+        }
+        if at != base_u64 + dst || cur & RW != RW {
+            // `mach_vm_remap` mapped something unexpected or non-RW over `dst`:
+            // replace `dst` with fresh anonymous pages so `src` and `dst` are
+            // never left aliased when we return false.
+            let dst_ptr = base.add(dst_u) as *mut c_void;
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FIXED: i32 = 0x10;
+            const MAP_ANON: i32 = 0x1000;
+            let _ = mmap(dst_ptr, len_u, PROT_RW, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+            return false;
+        }
+        if !mem_discard_raw(base, total, src, len) {
+            // Unalias `dst` by copying into fresh private pages so `src` and
+            // `dst` are never left aliased.
+            let keep = std::slice::from_raw_parts(base.add(dst_u), len_u).to_vec();
+            let dst_ptr = base.add(dst_u) as *mut c_void;
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FIXED: i32 = 0x10;
+            const MAP_ANON: i32 = 0x1000;
+            if mmap(dst_ptr, len_u, PROT_RW, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) == dst_ptr {
+                std::ptr::copy_nonoverlapping(keep.as_ptr(), base.add(dst_u), len_u);
+            }
+            return false;
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let from = base.add(src_u) as *mut c_void;
+        let to = base.add(dst_u) as *mut c_void;
+        // A range backed by a fork memfd snapshot cannot be moved via
+        // `MREMAP_DONTUNMAP` without leaving file bytes at `src`; let the
+        // caller fall back to exact copy + anon discard.
+        if linux_cow::has_snapshot(from as usize, len_u)
+            || linux_cow::has_snapshot(to as usize, len_u)
+            || !linux_cow::vma_budget_ok()
+        {
+            return false;
+        }
+        extern "C" {
+            fn mremap(old: *mut c_void, old_len: usize, new_len: usize, flags: i32, new: *mut c_void) -> *mut c_void;
+        }
+        const MREMAP_MAYMOVE: i32 = 1;
+        const MREMAP_FIXED: i32 = 2;
+        const MREMAP_DONTUNMAP: i32 = 4;
+        mremap(from, len_u, len_u, MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, to) == to
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (dst_u, src_u, len_u);
+        false
+    }
+}
+
+/// Share `[at, at + len)` copy-on-write from `parent_base` into `child_base`.
+/// Both ranges must be host-page aligned, inside their respective memories, and
+/// non-overlapping in host VA space.
+unsafe fn mem_cow_from_raw(
+    child_base: *mut u8,
+    child_total: usize,
+    parent_base: *const u8,
+    parent_total: usize,
+    at: u64,
+    len: u64,
+    parent_id: u64,
+    child_id: u64,
+) -> bool {
+    let page = mem_page_size();
+    if page == 0 || len == 0 || child_base.is_null() || parent_base.is_null() {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    if end > child_total as u64
+        || end > parent_total as u64
+        || (at & (page - 1)) != 0
+        || (len & (page - 1)) != 0
+    {
+        return false;
+    }
+    if ((child_base as usize) & (page as usize - 1)) != 0 || ((parent_base as usize) & (page as usize - 1)) != 0 {
+        return false;
+    }
+    let (Ok(at_u), Ok(len_u)) = (usize::try_from(at), usize::try_from(len)) else {
+        return false;
+    };
+    let (c_lo, p_lo) = (child_base as usize + at_u, parent_base as usize + at_u);
+    let (Some(c_hi), Some(p_hi)) = (c_lo.checked_add(len_u), p_lo.checked_add(len_u)) else {
+        return false;
+    };
+    if c_lo < p_hi && p_lo < c_hi {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (parent_id, child_id);
+        #[allow(non_upper_case_globals)]
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_remap(
+                target: u32,
+                address: *mut u64,
+                size: u64,
+                mask: u64,
+                flags: i32,
+                src_task: u32,
+                src_address: u64,
+                copy: i32,
+                cur: *mut i32,
+                max: *mut i32,
+                inherit: u32,
+            ) -> i32;
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        }
+        const VM_FLAGS_FIXED: i32 = 0;
+        const VM_FLAGS_OVERWRITE: i32 = 0x4000;
+        const VM_INHERIT_COPY: u32 = 1;
+        const RW: i32 = 3;
+        let mut to = c_lo as u64;
+        let (mut cur, mut max) = (0i32, 0i32);
+        let task = mach_task_self_;
+        let kr = mach_vm_remap(
+            task,
+            &mut to,
+            len,
+            0,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            task,
+            p_lo as u64,
+            1,
+            &mut cur,
+            &mut max,
+            VM_INHERIT_COPY,
+        );
+        if kr != 0 {
+            return false;
+        }
+        if to != c_lo as u64 || (cur & RW) != RW {
+            // Reset the child range to fresh anonymous RW pages before falling back.
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FIXED: i32 = 0x10;
+            const MAP_ANON: i32 = 0x1000;
+            let _ = mmap(c_lo as *mut c_void, len_u, PROT_RW, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+            return false;
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_cow::cow_from(child_base, parent_base, at_u, len_u, page as usize, parent_id, child_id)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (c_lo, p_lo, parent_id, child_id);
+        false
+    }
+}
+
+/// Release any host-side fork-snapshot tracking for `[base_addr, base_addr + total)`
+/// and parent `mem_id` when a `WebAssembly.Memory` is retired so `memfd` handles
+/// drop immediately. When `mem_id != 0`, only child entries tagged with
+/// `mem_id` are removed so a delayed host cleanup cannot disturb a newer
+/// process that reused the same host VA.
+fn mem_forget_addr_raw(base_addr: usize, total: usize, mem_id: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if base_addr != 0 && total > 0 {
+            linux_cow::forget_snapshots_for(base_addr, total, mem_id);
+        }
+        if mem_id != 0 {
+            linux_cow::forget_parent(mem_id);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (base_addr, total, mem_id);
+    }
+}
+
+fn mem_forget_raw(base: *const u8, total: usize, mem_id: u64) {
+    mem_forget_addr_raw(base as usize, total, mem_id);
 }
 
 /// Count host-backed bytes in `[start, end)` inside `[base, base + total)`
@@ -1471,7 +2315,13 @@ unsafe fn mem_resident_raw(base: *const u8, total: usize, start: u64, end: u64) 
             return None;
         }
         let len = total as u64;
-        let (start, end) = (start.min(len), end.min(len));
+        // Never clamp an out-of-range query to `Some(0)`: if this Worker's JS
+        // view lags a sibling's `Memory.grow`, clamping would report live data
+        // beyond `total` as zero. Return `None` so the caller uses the exact
+        // scan.
+        if end > len {
+            return None;
+        }
         if start >= end {
             return Some(0);
         }
@@ -1549,6 +2399,95 @@ unsafe extern "C" fn napi_mem_resident(env: NapiEnv, info: NapiCallbackInfo) -> 
 }
 
 #[cfg(not(test))]
+/// `memBase(u8) -> BigInt` (backing store virtual address for memory census, or 0n)
+unsafe extern "C" fn napi_mem_base(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 1 {
+        return js_u64_bigint(env, 0);
+    }
+    let Some((base, _)) = arg_raw_range(env, argv[0]) else {
+        return js_u64_bigint(env, 0);
+    };
+    js_u64_bigint(env, base as u64)
+}
+
+#[cfg(not(test))]
+/// `memMove(u8, dst, src, len) -> i32` (1 on success, 0 on failure)
+unsafe extern "C" fn napi_mem_move(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 4usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 4];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 4 {
+        return js_i32(env, 0);
+    }
+    let Some((base, total)) = arg_raw_range(env, argv[0]) else {
+        return js_i32(env, 0);
+    };
+    let (Some(dst), Some(src), Some(len)) = (arg_u64_exact(env, argv[1]), arg_u64_exact(env, argv[2]), arg_u64_exact(env, argv[3])) else {
+        return js_i32(env, 0);
+    };
+    js_i32(env, if mem_move_raw(base, total, dst, src, len) { 1 } else { 0 })
+}
+
+#[cfg(not(test))]
+/// `memId() -> BigInt` (monotonic process-wide unique ID for a `WebAssembly.Memory`)
+unsafe extern "C" fn napi_mem_id(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    js_u64_bigint(env, next_mem_id())
+}
+
+#[cfg(not(test))]
+/// `memCowFrom(childU8, parentU8, at, len[, parentId[, childId]]) -> i32` (1 on success, 0 on failure)
+unsafe extern "C" fn napi_mem_cow_from(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 6usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 6];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 4 {
+        return js_i32(env, 0);
+    }
+    let (Some((cbase, ctotal)), Some((pbase, ptotal))) = (arg_raw_range(env, argv[0]), arg_raw_range(env, argv[1])) else {
+        return js_i32(env, 0);
+    };
+    let (Some(at), Some(len)) = (arg_u64_exact(env, argv[2]), arg_u64_exact(env, argv[3])) else {
+        return js_i32(env, 0);
+    };
+    let parent_id = if argc >= 5 { arg_u64_any(env, argv[4]).unwrap_or(0) } else { 0 };
+    let child_id = if argc >= 6 { arg_u64_any(env, argv[5]).unwrap_or(0) } else { 0 };
+    js_i32(env, if mem_cow_from_raw(cbase, ctotal, pbase as *const u8, ptotal, at, len, parent_id, child_id) { 1 } else { 0 })
+}
+
+#[cfg(not(test))]
+/// `memForget(u8[, memId[, spanBytes]]) -> undefined` (release fork-snapshot tracking on memory exit)
+unsafe extern "C" fn napi_mem_forget(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 3usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 3];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 1 {
+        if let Some((base, total)) = arg_raw_range(env, argv[0]) {
+            let mem_id = if argc >= 2 { arg_u64_any(env, argv[1]).unwrap_or(0) } else { 0 };
+            let span = if argc >= 3 {
+                arg_u64_any(env, argv[2]).and_then(|n| usize::try_from(n).ok()).map(|n| n.max(total)).unwrap_or(total)
+            } else {
+                total
+            };
+            mem_forget_raw(base as *const u8, span, mem_id);
+        }
+    }
+    js_undefined(env)
+}
+
+#[cfg(not(test))]
+/// `memForgetAddr(baseBigInt, lenBigInt, memIdBigInt) -> undefined` (host-side cleanup when a Worker dies)
+unsafe extern "C" fn napi_mem_forget_addr(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 3usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 3];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 2 {
+        let base = arg_u64_any(env, argv[0]).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let len = arg_u64_any(env, argv[1]).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let mem_id = if argc >= 3 { arg_u64_any(env, argv[2]).unwrap_or(0) } else { 0 };
+        mem_forget_addr_raw(base, len, mem_id);
+    }
+    js_undefined(env)
+}
+
+#[cfg(not(test))]
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)
 unsafe extern "C" fn napi_gfxstream_pipe_count(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     let n = gfx_state().lock().unwrap_or_else(|e| e.into_inner()).pipes.len() as i32;
@@ -1591,6 +2530,12 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"memPage", napi_mem_page);
     export_fn(env, exports, c"memDiscard", napi_mem_discard);
     export_fn(env, exports, c"memResident", napi_mem_resident);
+    export_fn(env, exports, c"memBase", napi_mem_base);
+    export_fn(env, exports, c"memId", napi_mem_id);
+    export_fn(env, exports, c"memMove", napi_mem_move);
+    export_fn(env, exports, c"memCowFrom", napi_mem_cow_from);
+    export_fn(env, exports, c"memForget", napi_mem_forget);
+    export_fn(env, exports, c"memForgetAddr", napi_mem_forget_addr);
     exports
 }
 
@@ -1760,6 +2705,109 @@ mod tests {
                 assert_eq!(std::ptr::read_volatile(base.add(page + i)), 0);
             }
             assert_eq!(munmap(ptr, total), 0);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mem_resident_rejects_out_of_bounds_and_move_and_cow_preserve_data() {
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+        }
+        const PROT_RW: i32 = 1 | 2;
+        const MAP_PRIVATE: i32 = 2;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: i32 = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON: i32 = 0x20;
+
+        let page = mem_page_size() as usize;
+        let total = 6 * page;
+        let p_ptr = unsafe { mmap(std::ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        let c1_ptr = unsafe { mmap(std::ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        let c2_ptr = unsafe { mmap(std::ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        assert_ne!(p_ptr, usize::MAX as *mut c_void);
+        assert_ne!(c1_ptr, usize::MAX as *mut c_void);
+        assert_ne!(c2_ptr, usize::MAX as *mut c_void);
+        let (p, c1, c2) = (p_ptr as *mut u8, c1_ptr as *mut u8, c2_ptr as *mut u8);
+
+        // Out-of-bounds query returns None (never clamps to Some(0)).
+        assert_eq!(unsafe { mem_resident_raw(p, total, 0, (total + page) as u64) }, None);
+        assert_eq!(unsafe { mem_resident_raw(p, total, total as u64, (total + page) as u64) }, None);
+
+        // Write distinct patterns across pages 1..5 of parent, leave 0 and 5 as guards.
+        unsafe {
+            std::ptr::write_bytes(p, 0xA1, page);
+            std::ptr::write_bytes(p.add(page), 0x11, page);
+            std::ptr::write_bytes(p.add(2 * page), 0x22, page);
+            std::ptr::write_bytes(p.add(3 * page), 0x33, page);
+            std::ptr::write_bytes(p.add(4 * page), 0x44, page);
+            std::ptr::write_bytes(p.add(5 * page), 0xA5, page);
+
+            let pid = next_mem_id();
+            let c1_id = next_mem_id();
+            let c2_id = next_mem_id();
+
+            // First COW fork of pages 1..4 into child 1.
+            assert!(mem_cow_from_raw(c1, total, p, total, page as u64, (3 * page) as u64, pid, c1_id));
+            assert_eq!(std::ptr::read_volatile(c1.add(page)), 0x11);
+            assert_eq!(std::ptr::read_volatile(c1.add(2 * page)), 0x22);
+            assert_eq!(std::ptr::read_volatile(c1.add(3 * page)), 0x33);
+            // Child 1 writes page 1: parent must stay 0x11.
+            std::ptr::write_bytes(c1.add(page), 0xC1, page);
+            assert_eq!(std::ptr::read_volatile(p.add(page)), 0x11);
+            // Parent writes page 2 (non-zero) and zeroes page 3: child 1 must stay 0x22/0x33.
+            std::ptr::write_bytes(p.add(2 * page), 0xB2, page);
+            assert!(mem_discard_raw(p, total, (3 * page) as u64, page as u64));
+            assert_eq!(std::ptr::read_volatile(c1.add(2 * page)), 0x22);
+            assert_eq!(std::ptr::read_volatile(c1.add(3 * page)), 0x33);
+
+            // Second COW fork of pages 1..5 (partially overlapping snapshot + zeroed page 3 + new page 4) into child 2.
+            assert!(mem_cow_from_raw(c2, total, p, total, page as u64, (4 * page) as u64, pid, c2_id));
+            assert_eq!(std::ptr::read_volatile(c2.add(page)), 0x11);
+            assert_eq!(std::ptr::read_volatile(c2.add(2 * page)), 0xB2);
+            assert_eq!(std::ptr::read_volatile(c2.add(3 * page)), 0);
+            assert_eq!(std::ptr::read_volatile(c2.add(4 * page)), 0x44);
+
+            // Delayed forget with a stale memId must NOT remove child 1's live snapshot entry.
+            let stale_id = next_mem_id();
+            mem_forget_raw(c1, total, stale_id);
+            // Discard on COW-backed page 3 of child 1 must still read as zero (not reload memfd).
+            assert!(mem_discard_raw(c1, total, (3 * page) as u64, page as u64));
+            assert_eq!(std::ptr::read_volatile(c1.add(3 * page)), 0);
+
+            // Move COW-shared page 1 in child 2 to page 5: on macOS it moves
+            // via mach_vm_remap while keeping parent isolated; on Linux a
+            // snapshot-backed page cleanly returns false so caller copies.
+            if mem_move_raw(c2, total, (5 * page) as u64, page as u64, page as u64) {
+                assert_eq!(std::ptr::read_volatile(c2.add(page)), 0);
+                assert_eq!(std::ptr::read_volatile(c2.add(5 * page)), 0x11);
+                std::ptr::write_bytes(c2.add(5 * page), 0xE5, page);
+                assert_eq!(std::ptr::read_volatile(p.add(page)), 0x11);
+            }
+
+            // Move pages on fresh anonymous region: page 1 -> page 3.
+            let m_ptr = mmap(std::ptr::null_mut(), 5 * page, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
+            assert_ne!(m_ptr, usize::MAX as *mut c_void);
+            let m = m_ptr as *mut u8;
+            std::ptr::write_bytes(m, 0xAA, page);
+            std::ptr::write_bytes(m.add(page), 0x55, page);
+            std::ptr::write_bytes(m.add(4 * page), 0xBB, page);
+            assert!(!mem_move_raw(m, 5 * page, page as u64, page as u64, page as u64)); // overlap rejected
+            assert!(mem_move_raw(m, 5 * page, (3 * page) as u64, page as u64, page as u64));
+            assert_eq!(std::ptr::read_volatile(m), 0xAA);
+            assert_eq!(std::ptr::read_volatile(m.add(page)), 0);
+            assert_eq!(std::ptr::read_volatile(m.add(3 * page)), 0x55);
+            assert_eq!(std::ptr::read_volatile(m.add(4 * page)), 0xBB);
+            assert_eq!(munmap(m_ptr, 5 * page), 0);
+
+            mem_forget_raw(p, total, pid);
+            mem_forget_raw(c1, total, c1_id);
+            mem_forget_raw(c2, total, c2_id);
+            assert_eq!(munmap(p_ptr, total), 0);
+            assert_eq!(munmap(c1_ptr, total), 0);
+            assert_eq!(munmap(c2_ptr, total), 0);
         }
     }
 }
