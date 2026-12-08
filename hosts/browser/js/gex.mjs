@@ -1426,6 +1426,19 @@ export function elementTableNeeds(wasm) {
   return needs;
 }
 
+/** Detach a private non-shared whole-buffer Uint8Array's ArrayBuffer
+ *  immediately so its backing store returns to the allocator without waiting
+ *  for V8 GC. Never touches a SharedArrayBuffer or a subarray view. */
+function detachBytes(bytes) {
+  if (!(bytes instanceof Uint8Array)) return;
+  const buf = bytes.buffer;
+  if (buf instanceof ArrayBuffer && !buf.detached
+      && bytes.byteOffset === 0 && bytes.byteLength === buf.byteLength
+      && typeof buf.transfer === 'function') {
+    try { buf.transfer(0); } catch {}
+  }
+}
+
 /** Where a module's `gex.dense` section payload (its base word) starts, or -1. */
 function denseBaseAt(wasm) {
   let i = 8;
@@ -1440,7 +1453,7 @@ function denseBaseAt(wasm) {
     const end = i + size;
     if (id === 0) {
       const n = leb();
-      if (n === 9 && utf8(wasm.subarray(i, i + n)) === 'gex.dense') return i + n;
+      if (n === 9 && end - (i + n) >= 4 && utf8(wasm.subarray(i, i + n)) === 'gex.dense') return i + n;
     }
     i = end;
   }
@@ -3188,13 +3201,18 @@ export class Gex {
     const ds = this.#dense
       ? (m.dense ?? (m.denseBase !== undefined ? denseWithBase(m.mod, m.denseBase) : denseSection(m.mod)))
       : null;
+    if (ds && ds.byteLength >= 4 && !new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true)) {
+      throw new Error('gex: adopted dense module has base 0 (missing denseBase)');
+    }
     const denseBase = m.denseBase !== undefined
       ? m.denseBase
       : (ds && ds.byteLength >= 4 ? new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true) : undefined);
     if (globalThis.GEX_DENSE_DEBUG && ds && (m.dense || m.denseBase !== undefined)) {
       const own = denseSection(m.mod);
-      if (own && new DataView(own.buffer, own.byteOffset).getUint32(0, true) !== new DataView(ds.buffer, ds.byteOffset).getUint32(0, true)) {
-        console.error(`[dense] adopt: a module compiled elsewhere (base ${new DataView(own.buffer, own.byteOffset).getUint32(0, true)}) at this process's base ${new DataView(ds.buffer, ds.byteOffset).getUint32(0, true)}`);
+      const ownBase = own && own.byteLength >= 4 ? new DataView(own.buffer, own.byteOffset).getUint32(0, true) : 0;
+      const dsBase = new DataView(ds.buffer, ds.byteOffset).getUint32(0, true);
+      if (own && ownBase !== 0 && ownBase !== dsBase) {
+        console.error(`[dense] adopt: a module compiled elsewhere (base ${ownBase}) at this process's base ${dsBase}`);
       }
     }
     if (ds && e.gex_dense_adopt) {
@@ -5348,27 +5366,32 @@ export class Gex {
       // and another thread allocating can move it.
       const bytes = this.#registryBytes(i);
       if (!bytes) continue;
-      const ptr = this.#registryRow(i).ptr, len = bytes.length;
-      // A sibling Worker may already have compiled this module: reuse its
-      // `WebAssembly.Module` (same registry bytes -> same module) rather than
-      // paying `WebAssembly.compile` again. The bytes are still needed for the
-      // metadata and table-need computation the install does regardless.
-      const key = this.#registryKey(i, bytes);
-      // Or one the page's unit cache has (another process's).
-      const cached = (key ? this.#sharedModules.get(key) : undefined) ?? this.#unitGet(this.#unitKey(bytes)) ?? undefined;
-      let who = 'jit2049';
-      if (globalThis.GEX_DUMP_WHERE ?? true) who = `jit2049-${i}-at-${ptr.toString(16)}`;
+      let key, cached;
       try {
-        await this.#installModule(bytes, need, 64, null, who, cached);
-      } catch (err) {
-        if (err instanceof WebAssembly.CompileError) {
-          // And whether the registry's copy is still what was read.
-          const now = this.#bytes().slice(ptr, ptr + len);
-          let diff = 0;
-          for (let j = 0; j < len; j++) if (now[j] !== bytes[j]) diff++;
-          console.error(`[gex] module ${i} at 0x${ptr.toString(16)}+0x${len.toString(16)}: ${diff} bytes differ from the copy compiled`);
+        const ptr = this.#registryRow(i).ptr, len = bytes.length;
+        // A sibling Worker may already have compiled this module: reuse its
+        // `WebAssembly.Module` (same registry bytes -> same module) rather than
+        // paying `WebAssembly.compile` again. The bytes are still needed for the
+        // metadata and table-need computation the install does regardless.
+        key = this.#registryKey(i, bytes);
+        // Or one the page's unit cache has (another process's).
+        cached = (key ? this.#sharedModules.get(key) : undefined) ?? this.#unitGet(this.#unitKey(bytes)) ?? undefined;
+        let who = 'jit2049';
+        if (globalThis.GEX_DUMP_WHERE ?? true) who = `jit2049-${i}-at-${ptr.toString(16)}`;
+        try {
+          await this.#installModule(bytes, need, 64, null, who, cached);
+        } catch (err) {
+          if (err instanceof WebAssembly.CompileError) {
+            // And whether the registry's copy is still what was read.
+            const now = this.#bytes().slice(ptr, ptr + len);
+            let diff = 0;
+            for (let j = 0; j < len; j++) if (now[j] !== bytes[j]) diff++;
+            console.error(`[gex] module ${i} at 0x${ptr.toString(16)}+0x${len.toString(16)}: ${diff} bytes differ from the copy compiled`);
+          }
+          throw err;
         }
-        throw err;
+      } finally {
+        detachBytes(bytes);
       }
       if (cached) { reused++; continue; }
       // Newly compiled here: hand it to the host to relay to siblings, and keep
@@ -7491,7 +7514,6 @@ export class Gex {
     }
     this.#threadTid = 0;
     this.adoptGen = undefined;
-    this.#scratch = null;
     if (globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function') {
       globalThis.gc();
     }
@@ -9479,7 +9501,7 @@ export class Gex {
             await new Promise((r) => setTimeout(r, 1));
           }
         } else {
-          if ((SP_CODE && single.on) ? (await this.#parkP(20)) < 0 : (e.gex_paused_for_host() || e.gex_park(20) < 0)) {
+          if ((SP_CODE && single.on) ? (await this.#parkP(20)) < 0 : (e.gex_paused_for_host() || (this.#maybeParkGc(), e.gex_park(20) < 0))) {
             const onLoop = !!e.gex_paused_for_host();
             this.#netTurns = onLoop ? this.#netTurns + 1 : 0;
             if (onLoop && e.gex_wait_bound_ms && e.gex_wait_word?.()) {
@@ -11251,10 +11273,12 @@ export class Gex {
   }
   #rowMemo = null;
 
-  /** With `scratch`, the copy is a view of this Worker's one scratch buffer,
-   * good until the next such call: for a caller that
-   *  compiles and installs it without yielding. */
-  #registryBytes(i, scratch = false) {
+  /** Copy registry module `i`'s bytes out of the guest heap or the shared
+   *  module store into a private ArrayBuffer. Callers detach the returned
+   *  buffer via `detachBytes` as soon as compilation and externalization finish
+   *  so no per-Worker scratch buffer or dead slice piles up across hundreds of
+   *  Workers. */
+  #registryBytes(i) {
     // Re-read the row fresh: `dense_die` can clear a row without changing the
     // registry epoch, so a memoised row could point at retired heap bytes.
     this.#rowMemo = null;
@@ -11268,16 +11292,7 @@ export class Gex {
     } else {
       from = this.#bytes().subarray(ptr, ptr + len);
     }
-    let out;
-    if (!scratch) {
-      out = from.slice();
-    } else {
-      if (!this.#scratch || this.#scratch.byteLength < len) {
-        this.#scratch = new ArrayBuffer(Math.max(1 << 20, 2 ** Math.ceil(Math.log2(len))));
-      }
-      out = new Uint8Array(this.#scratch, 0, len);
-      out.set(from);
-    }
+    const out = from.slice();
     // Heap-held rows are cleared by `dense_die` without the JIT lock held by
     // this reader; re-check after copying so a racing retirement drops the
     // stale slice instead of passing freed bytes to `WebAssembly.Module`.
@@ -11285,17 +11300,27 @@ export class Gex {
       this.#rowMemo = null;
       const r2 = this.#registryRow(i);
       if (r2.ptr !== r.ptr || r2.len !== r.len || r2.ext !== r.ext || r2.keyHi !== r.keyHi || r2.keyLo !== r.keyLo) {
+        detachBytes(out);
         return null;
       }
     }
     return out;
   }
-  /** Where a synchronous install's module bytes are copied out of the
-   *  registry. A copy per module would be garbage that a Worker running
-   *  translated code may not collect for a long time (it allocates little
-   *  JavaScript), one copy of every module its thread ran; this holds the
-   *  largest one. */
-  #scratch = null;
+
+  #lastParkGcAt = 0;
+  #lastParkGcInstalls = 0;
+  /** Rate-limited major GC for Workers that installed modules and are about to
+   *  park so V8's memory reducer does not leave bloated heaps stranded while
+   *  blocked inside `memory.atomic.wait`. */
+  #maybeParkGc() {
+    if (this.#installs - this.#lastParkGcInstalls < 32) return;
+    if (globalThis.process?.env?.GEX_WORKER_GC === '0' || typeof globalThis.gc !== 'function') return;
+    const now = performance.now();
+    if (now - this.#lastParkGcAt < 30000) return;
+    this.#lastParkGcAt = now;
+    this.#lastParkGcInstalls = this.#installs;
+    globalThis.gc();
+  }
 
   /** Before `gex_jit_installed`: when the registry will keep this module, put
    *  its bytes in the module store and tell the shim where, so it keeps the
@@ -11337,10 +11362,15 @@ export class Gex {
     } finally {
       e.gex_jit_pending_release?.();
     }
-    const [key, ukey] = this.#pendingKeys(bytes);
-    this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'nt-callback', this.#unitGet(ukey), true);
-    this.#unitShare(ukey);
-    this.#noteExternal(bytes, key);
+    let key, ukey;
+    try {
+      [key, ukey] = this.#pendingKeys(bytes);
+      this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'nt-callback', this.#unitGet(ukey), true);
+      this.#unitShare(ukey);
+      this.#noteExternal(bytes, key);
+    } finally {
+      detachBytes(bytes);
+    }
     const regIdx = e.gex_jit_installed();
     if (typeof regIdx === 'number') {
       if (regIdx >= 0) {
@@ -11441,11 +11471,16 @@ export class Gex {
       const i = this.#installed;
       if (this.#selfInstalled.delete(i)) continue;
       if (this.#leaveDense(i)) continue;
-      const bytes = this.#registryBytes(i, true);
+      const bytes = this.#registryBytes(i);
       if (!bytes) continue;
-      const key = this.#registryKey(i, bytes);
-      const cached = key ? this.#sharedModules.get(key) : undefined;
-      this.#installModule(bytes, need, 64, null, 'nt-catchup', cached, true);
+      let key, cached;
+      try {
+        key = this.#registryKey(i, bytes);
+        cached = key ? this.#sharedModules.get(key) : undefined;
+        this.#installModule(bytes, need, 64, null, 'nt-catchup', cached, true);
+      } finally {
+        detachBytes(bytes);
+      }
       if (cached) continue;
       const mod = this.#compiled[this.#compiled.length - 1]?.mod;
       if (mod && key) {
@@ -11487,10 +11522,15 @@ export class Gex {
     }
     // A module another process compiled (a served unit) comes from the
     // page's unit cache: instantiated, not compiled again.
-    const [key, ukey] = this.#pendingKeys(bytes);
-    await this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'jit2878', this.#unitGet(ukey));
-    this.#unitShare(ukey);
-    this.#noteExternal(bytes, key);
+    let key, ukey;
+    try {
+      [key, ukey] = this.#pendingKeys(bytes);
+      await this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'jit2878', this.#unitGet(ukey));
+      this.#unitShare(ukey);
+      this.#noteExternal(bytes, key);
+    } finally {
+      detachBytes(bytes);
+    }
     const regIdx = e.gex_jit_installed();
     if (check && e.gex_miss_pc && e.gex_dispatch_slot && (e.gex_jit_pending_len() >>> 0) === 0) {
       try {
@@ -11607,12 +11647,40 @@ export class Gex {
     // A `precompiled` Module (a sibling Worker's, relayed by the host) skips the
     // compile entirely; otherwise compile the bytes (or use them if already a
     // Module). Same registry bytes either way, so the Module is interchangeable.
+    // For a private ArrayBuffer-backed Uint8Array carrying a `gex.dense`
+    // section, zero word 0 (this process's dense_base) ONLY across the V8
+    // compile call so V8's process-wide NativeModuleCache deduplicates identical
+    // translated units across all processes, then restore before any await,
+    // catch dump, metadata read, or #noteExternal store append.
+    const canZero = !(precompiled instanceof WebAssembly.Module)
+      && bytes instanceof Uint8Array
+      && bytes.buffer instanceof ArrayBuffer
+      && bytes.byteOffset === 0
+      && bytes.byteLength === bytes.buffer.byteLength;
+    const baseAt = canZero ? denseBaseAt(bytes) : -1;
     let mod;
     try {
-      mod = precompiled instanceof WebAssembly.Module
-        ? precompiled
-        : bytes instanceof WebAssembly.Module ? bytes
-          : sync ? new WebAssembly.Module(bytes) : await WebAssembly.compile(bytes);
+      if (precompiled instanceof WebAssembly.Module) {
+        mod = precompiled;
+      } else if (bytes instanceof WebAssembly.Module) {
+        mod = bytes;
+      } else if (baseAt >= 0) {
+        const b0 = bytes[baseAt], b1 = bytes[baseAt + 1], b2 = bytes[baseAt + 2], b3 = bytes[baseAt + 3];
+        let compileP;
+        try {
+          bytes[baseAt] = bytes[baseAt + 1] = bytes[baseAt + 2] = bytes[baseAt + 3] = 0;
+          if (sync) mod = new WebAssembly.Module(bytes);
+          else compileP = WebAssembly.compile(bytes);
+        } finally {
+          bytes[baseAt] = b0;
+          bytes[baseAt + 1] = b1;
+          bytes[baseAt + 2] = b2;
+          bytes[baseAt + 3] = b3;
+        }
+        if (!sync) mod = await compileP;
+      } else {
+        mod = sync ? new WebAssembly.Module(bytes) : await WebAssembly.compile(bytes);
+      }
     } catch (err) {
       // The engine refused a translation: hand its bytes to whoever serves
       // the page (a test harness may keep them), synchronously, since the
@@ -11684,7 +11752,7 @@ export class Gex {
           const theirs = bytes instanceof Uint8Array ? denseSection(mod) : null;
           const tb = theirs ? new DataView(theirs.buffer, theirs.byteOffset).getUint32(0, true) : base;
           console.error(`[dense] pid ${e.gex_my_pid?.() ?? '?'} ${who} base=${base} n=${dv.getUint32(4, true) & 0x7fffffff} blocks=${imports.blocks.length} size=${e.gex_dense_size()}`
-            + (tb !== base ? ` (a module compiled elsewhere, at base ${tb})` : ''));
+            + (tb === 0 ? ' (zeroed in compiled module)' : tb !== base ? ` (a module compiled elsewhere, at base ${tb})` : ''));
         }
         // Base 0 is a module nobody numbered: its blocks would land on the
         // miss stub and its neighbours.
@@ -12232,13 +12300,19 @@ export class Gex {
     this.#denseAsks++;
     const i = e.gex_dense_owner(d);
     if (i < 0) return;
-    const bytes = this.#registryBytes(i, true);
+    const bytes = this.#registryBytes(i);
     if (!bytes) return;
+    const byteLen = bytes.length;
     const t0 = performance.now();
     const c0 = this.#compileMs, i0 = this.#instantiateMs, g0 = this.#growMs;
-    const key = this.#registryKey(i, bytes);
-    const cached = key ? this.#sharedModules.get(key) : undefined;
-    this.#installModule(bytes, 0, 64, null, `dense-${i}`, cached, true);
+    let key, cached;
+    try {
+      key = this.#registryKey(i, bytes);
+      cached = key ? this.#sharedModules.get(key) : undefined;
+      this.#installModule(bytes, 0, 64, null, `dense-${i}`, cached, true);
+    } finally {
+      detachBytes(bytes);
+    }
     this.#denseCatchUps++;
     if (!cached) {
       const mod = this.#compiled[this.#compiled.length - 1]?.mod;
@@ -12253,7 +12327,7 @@ export class Gex {
     if (ms > this.#denseFillWorst) {
       this.#denseFillWorst = ms;
       if (globalThis.GEX_FILL_TIME && ms >= 1) {
-        console.warn(`[gex] ${this.#whoFills()}: dense module ${i} (${bytes.length} bytes${cached ? ', compiled elsewhere' : ''}) took ${ms.toFixed(2)} ms, ` +
+        console.warn(`[gex] ${this.#whoFills()}: dense module ${i} (${byteLen} bytes${cached ? ', compiled elsewhere' : ''}) took ${ms.toFixed(2)} ms, ` +
           `${(this.#compileMs - c0).toFixed(1)} compiling, ${(this.#instantiateMs - i0).toFixed(1)} instantiating, ${(this.#growMs - g0).toFixed(1)} growing (${this.#splitText()}), the longest here; ` +
           `${this.#fillCounts()}, ${this.#denseFillMs.toFixed(1)} ms filling`);
       }
