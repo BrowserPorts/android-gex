@@ -100,17 +100,19 @@ impl GuestMemory {
     /// the host's pages, each clipped to the range. `None` where the host
     /// cannot say.
     pub fn resident(&self, start: u64, end: u64) -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         {
             use std::ffi::c_void;
             extern "C" {
                 fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
                 fn sysconf(name: i32) -> i64;
             }
-            #[cfg(target_os = "linux")]
-            const SC_PAGESIZE: i32 = 30;
-            #[cfg(target_os = "macos")]
             const SC_PAGESIZE: i32 = 29;
+            // From macOS <sys/mman.h>: count both in-core (`MINCORE_INCORE`)
+            // and compressed/paged-out (`MINCORE_PAGED_OUT`) pages so callers
+            // that treat non-resident as zero (`mremap` / `holds_any`) never
+            // drop compressed or swapped data.
+            const MINCORE_HAS_DATA: u8 = 0x1 | 0x20;
             // SAFETY: a read of a constant of the system's.
             let page = unsafe { sysconf(SC_PAGESIZE) };
             if page <= 0 || !(page as u64).is_power_of_two() {
@@ -142,7 +144,7 @@ impl GuestMemory {
                     return None;
                 }
                 for (i, v) in vec[..pages].iter().enumerate() {
-                    if v & 1 != 0 {
+                    if (v & MINCORE_HAS_DATA) != 0 {
                         let a = (at + i as u64 * page).max(base + start);
                         let b = (at + (i as u64 + 1) * page).min(hi);
                         n += b - a;
@@ -152,8 +154,12 @@ impl GuestMemory {
             }
             Some(n)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         {
+            // On Linux, `mincore` reports 0 for swapped/zram anonymous pages
+            // outside the swap cache, which would cause `mremap` to zero
+            // live swapped data; return `None` so callers fall back to an exact
+            // scan (shared zero page adds no RSS for untouched pages).
             let _ = (start, end);
             None
         }
