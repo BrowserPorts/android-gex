@@ -789,17 +789,28 @@ function snapRead(dir) {
 
 // GEX_GL_ADDON=<path> (or GEX_GL_NATIVE=1): serve /dev/gex-gl in-process
 // through `gex_node_gl.node` (metalgldrv on macOS, Mesa on Linux).
+// Even when GL is off, resolve the addon path if present so Workers can call
+// its host page-discard (`memDiscard`) and `mincore` (`memResident`) hooks
+// (disabled by `GEX_NO_DISCARD=1`, matching the native host).
+const defaultAddonPath = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release/gex_node_gl.node');
+const candidateAddonPath = process.env.GEX_GL_ADDON || (existsSync(defaultAddonPath) ? defaultAddonPath : undefined);
+const noDiscard = process.env.GEX_NO_DISCARD !== undefined;
 let glAddon = null;
 let glChannel = undefined;
 let glServer = null;
 let gfxstreamChannel = undefined;
 let gfxstreamServer = null;
+let hostAddonPath = undefined;
 if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
-  const addonPath = process.env.GEX_GL_ADDON
-    || resolve(process.env.CARGO_TARGET_DIR || 'target', 'release/gex_node_gl.node');
+  const addonPath = process.env.GEX_GL_ADDON || defaultAddonPath;
   const mod = { exports: {} };
   process.dlopen(mod, addonPath);
   glAddon = mod.exports;
+  if (typeof glAddon.memPage === 'function' && typeof glAddon.memDiscard === 'function') {
+    hostAddonPath = addonPath;
+  } else if (!noDiscard) {
+    process.stderr.write(`[gex] host addon ${addonPath} lacks memPage/memDiscard exports; rebuild gex-node-gl to enable host page discard\n`);
+  }
   glChannel = makeGlChannel();
   glServer = serveGl({
     submit(asMemory, ring, client) {
@@ -811,8 +822,25 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   if (SNAP_OUT && glAddon.gfxstreamRecordStart) {
     glAddon.gfxstreamRecordStart();
   }
-} else if (process.env.GEX_GL_CHANNEL === '1') {
-  glChannel = makeGlChannel();
+} else {
+  if (candidateAddonPath) {
+    try {
+      const mod = { exports: {} };
+      process.dlopen(mod, candidateAddonPath);
+      if (typeof mod.exports.memPage === 'function' && typeof mod.exports.memDiscard === 'function') {
+        hostAddonPath = candidateAddonPath;
+      } else if (!noDiscard) {
+        process.stderr.write(`[gex] host addon ${candidateAddonPath} lacks memPage/memDiscard exports; rebuild gex-node-gl to enable host page discard\n`);
+      }
+    } catch (err) {
+      if (!noDiscard) {
+        process.stderr.write(`[gex] could not load host addon ${candidateAddonPath} for page discard: ${err?.message ?? err}\n`);
+      }
+    }
+  }
+  if (process.env.GEX_GL_CHANNEL === '1') {
+    glChannel = makeGlChannel();
+  }
 }
 
 // GEX_EMULATOR_MODEM=<unix-sock> / GEX_EMULATOR_BLUETOOTH=<host:port>: bridge
@@ -1261,6 +1289,11 @@ const host = new ProcessHost({
     // GEX_DENSE=0: classic per-slot dispatch tables (gex_emit::dense off).
     dense: process.env.GEX_DENSE === '0' ? false : process.env.GEX_DENSE === '2' ? 2 : undefined,
     mem64: MEM64,
+    // Native addon path for host page discard (`memDiscard`) and `mincore`
+    // resident accounting (`memResident`); `GEX_NO_DISCARD` (any value,
+    // matching the native host) disables only page discard.
+    hostAddon: hostAddonPath,
+    noDiscard: noDiscard || undefined,
     // GEX_GL_CHANNEL=1: every process gets a GL ring; GEX_GL_ADDON / GEX_GL_NATIVE=1
     // serves it on the host GPU (metalgldrv on macOS, Mesa on Linux).
     glChannel,

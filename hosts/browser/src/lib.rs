@@ -97,6 +97,15 @@ extern "C" {
     /// processes reaches the host by different routes, so without it a parent
     /// that waited for this process could print before its last output.
     fn drain_output();
+    /// Host OS page size for `host_discard`, or 0 when unavailable (browsers
+    /// or `GEX_NO_DISCARD`).
+    fn host_page() -> u64;
+    /// Give host-page-aligned guest range `[start, start + len)` back to the
+    /// OS as fresh zero pages (1 on success, 0 on failure/unavailable).
+    fn host_discard(start: u64, len: u64) -> i32;
+    /// Host-resident bytes in `[start, end)` via `mincore`, or `-1` when
+    /// unavailable (caller falls back to scanning linear memory).
+    fn host_resident(start: u64, end: u64) -> i64;
 
     // The network. A page cannot open a socket, so each of these asks JS, which
     // carries them over the page's network. All non-blocking: only the kernel can
@@ -6171,14 +6180,25 @@ fn guest() -> GuestMem<'static> {
     GuestMem::of_span(unsafe { gex_atomic::mem::Span::from_address_zero(GUEST_LIMIT as usize) })
 }
 
-/// Count resident 4 KiB pages (non-zero in linear memory) within `[start, end)`
-/// for `/proc/<pid>/status` `VmRSS` and `/proc/<pid>/statm`, reflecting both
-/// lazy demand allocation and `madvise(MADV_DONTNEED)` zeroing.
+/// Count resident bytes within `[start, end)` for `/proc/<pid>/status`
+/// `VmRSS`, `/proc/<pid>/statm`, and `mremap` checks. Prefers host `mincore`
+/// (`host_resident`) so checking residency on macOS does not fault discarded
+/// pages back in; falls back to scanning 4 KiB pages for non-zero bytes in
+/// browsers or when `host_resident` is unavailable.
 fn resident_bytes(start: u64, end: u64) -> Option<u64> {
     let gm = guest();
     let cap = gm.len() as u64;
-    let lo = start & !0xfff;
     let hi = end.min(cap);
+    if start >= hi {
+        return Some(0);
+    }
+    // SAFETY: `host_resident` only queries `mincore` on `[start, hi)` inside
+    // linear memory and returns `-1` when unavailable.
+    let hr = unsafe { host_resident(start, hi) };
+    if hr >= 0 {
+        return Some(hr as u64);
+    }
+    let lo = start & !0xfff;
     if lo >= hi {
         return Some(0);
     }
@@ -6205,6 +6225,132 @@ fn resident_bytes(start: u64, end: u64) -> Option<u64> {
         addr += 4096;
     }
     Some(bytes)
+}
+
+/// Wire host OS page-discard hooks (`HostPages`) into `mm` when running under
+/// Node with the native addon (`host_page() > 0`), after verifying with a
+/// one-time self-test that `host_discard` zeroes an aligned page without
+/// disturbing neighboring bytes.
+fn wire_host_pages(mm: &mut gex_kernel::mem::MemoryMap) {
+    // SAFETY: queries host page size (0 in browsers / when `GEX_NO_DISCARD=1`).
+    let page = unsafe { host_page() };
+    if page < 4096 || !page.is_power_of_two() {
+        return;
+    }
+    static DISCARD_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ok = *DISCARD_OK.get_or_init(|| {
+        let p = page as usize;
+        let Some(total) = p.checked_mul(3) else { return false };
+        let mut buf = vec![0xA5u8; total];
+        let base = buf.as_ptr() as u64;
+        // Pick an aligned page strictly inside `buf` so guard bytes exist on both sides.
+        let aligned = ((base + 1) + page - 1) & !(page - 1);
+        let off = (aligned - base) as usize;
+        if off == 0 || off + p >= total {
+            return false;
+        }
+        buf[off..off + p].fill(0x5A);
+        // SAFETY: `aligned..aligned + page` is a host-page-aligned slice strictly
+        // inside our privately owned `buf` allocation.
+        let discarded = unsafe { host_discard(aligned, page) != 0 };
+        let mut good = discarded;
+        if good {
+            let ptr = buf.as_ptr();
+            // SAFETY: volatile reads prevent the compiler from eliding loads
+            // across the opaque `host_discard` import.
+            unsafe {
+                for i in 0..off {
+                    if core::ptr::read_volatile(ptr.add(i)) != 0xA5 {
+                        good = false;
+                        break;
+                    }
+                }
+                if good {
+                    for i in off..(off + p) {
+                        if core::ptr::read_volatile(ptr.add(i)) != 0 {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+                if good {
+                    for i in (off + p)..total {
+                        if core::ptr::read_volatile(ptr.add(i)) != 0xA5 {
+                            good = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !good {
+            let msg = "[gex] host page discard self-test failed; keeping zero-fill fallback";
+            // SAFETY: `msg` lives in linear memory below 4 GiB.
+            unsafe { warn(msg.as_ptr() as u32, msg.len() as u32) };
+        }
+        good
+    });
+    if !ok {
+        return;
+    }
+    // Ensure the shim's fixed regions are claimed in `memmap` even in
+    // non-shared builds before `memmap::guest_only` guards discard ranges.
+    // SAFETY: `__heap_base` is a linker symbol marking the end of static data.
+    unsafe {
+        extern "C" {
+            static __heap_base: u8;
+        }
+        memmap::claim_fixed(core::ptr::addr_of!(__heap_base) as u64);
+    }
+    mm.set_host_pages(gex_kernel::mem::HostPages::new(
+        page,
+        Arc::new(move |start, len| {
+            let Some(end) = start.checked_add(len) else {
+                return false;
+            };
+            match memmap::guest_owns(start, end) {
+                Some(true) => {
+                    // SAFETY: `start..end` is host-page-aligned (checked by `MemoryMap`),
+                    // inside linear memory, and verified guest-only by `memmap::guest_owns`.
+                    unsafe { host_discard(start, len) != 0 }
+                }
+                None => {
+                    static FULL_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !FULL_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let msg = "[gex] host page discard disabled for this process: memmap table is full";
+                        // SAFETY: static string lives in linear memory below 4 GiB.
+                        unsafe { warn(msg.as_ptr() as u32, msg.len() as u32) };
+                    }
+                    false
+                }
+                Some(false) => {
+                    // Format onto the stack (no heap allocation while MemoryMap is locked,
+                    // and stack address stays below 4 GiB even on wasm64).
+                    struct StackBuf {
+                        buf: [u8; 96],
+                        len: usize,
+                    }
+                    impl core::fmt::Write for StackBuf {
+                        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                            let take = s.len().min(self.buf.len() - self.len);
+                            self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+                            self.len += take;
+                            Ok(())
+                        }
+                    }
+                    let mut sb = StackBuf { buf: [0u8; 96], len: 0 };
+                    let _ = core::fmt::write(
+                        &mut sb,
+                        format_args!("[gex] refused host discard of non-guest range {start:#x}..{end:#x}"),
+                    );
+                    // SAFETY: stack buffer lives in the shim stack below 4 GiB.
+                    unsafe { warn(sb.buf.as_ptr() as u32, sb.len as u32) };
+                    false
+                }
+            }
+        }),
+        Arc::new(|_, _, _| false),
+    ));
 }
 
 /// The whole guest memory as one slice, from address 0, for the
@@ -8284,6 +8430,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     // out, so the map asks before it hands anything out.
     kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
+    wire_host_pages(&mut kernel.mem.lock());
     // The table every process shares, when the host has wired one up. This
     // process is the first, so it keeps the pid the kernel gave it -- the
     // global table's `INIT_PID` is the same 1.
@@ -14538,6 +14685,7 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     kernel.creds.set_gid(unsafe { IDENTITY.1 });
     kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
+    wire_host_pages(&mut kernel.mem.lock());
     if winspace::windows_space() != 0 {
         wine32_address_space(&mut kernel.mem.lock(), winspace::windows_space());
     }
@@ -14988,6 +15136,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     // A fresh map for a fresh image, and it grows the same way.
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
+    wire_host_pages(&mut h.kernel.mem.lock());
     // Old code the new program may put something else at: what lies in the
     // donated arena or in dropped inherited islands above `ARENA_NEXT`. Code
     // elsewhere (ld.so at its fixed base) can only come back as the same
@@ -15937,6 +16086,7 @@ fn snap_put(h: &mut Host, raw: &[u8]) -> Option<LinkedImage> {
     h.kernel.mem.lock().renew(brk);
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
+    wire_host_pages(&mut h.kernel.mem.lock());
     // One read per file, not per mapping: a library is four mappings (text,
     // rodata, relro, data), and re-reading `libc.so.6` for each is wasteful.
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();

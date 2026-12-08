@@ -2362,6 +2362,11 @@ export class Gex {
             done?.();
           }
         },
+        // Host OS page-discard and `mincore` hooks (Node via `gex_node_gl.node`;
+        // absent in browsers, where they report 0 / 0 / -1n).
+        host_page: () => BigInt(this.#env.memPage?.() ?? 0),
+        host_discard: (start, len) => (this.#env.memDiscard?.(this.#bytes(), Number(start), Number(len)) ? 1 : 0),
+        host_resident: (start, end) => BigInt(this.#env.memResident?.(this.#bytes(), Number(start), Number(end)) ?? -1),
         // `ptr` is an i64 (a BigInt) from the wasm64 shim, whose thread
         // stacks sit above 4 GiB: cut to 32 bits, a thread's stderr printed
         // as NUL bytes from the wrong place.

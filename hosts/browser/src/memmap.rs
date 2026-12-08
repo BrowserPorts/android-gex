@@ -220,6 +220,30 @@ fn print_locked(n: usize) {
     }
 }
 
+/// Whether `[start, end)` has no overlap with any non-guest region (shim heap,
+/// stack, thread-local block, foreign growth, or fixed runtime region).
+/// Allocates nothing while holding the memmap spinlock so it can never deadlock
+/// against the heap allocator's refill path (`memmap::claim`).
+/// Returns `None` when the table has overflowed and so cannot say.
+pub fn guest_owns(start: u64, end: u64) -> Option<bool> {
+    let _h = Held::take();
+    if T.full_said.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let n = T.len.load(Ordering::Relaxed) as usize;
+    for i in 0..n {
+        if Kind::from(T.tag[i].load(Ordering::Relaxed) >> 32).guests() {
+            continue;
+        }
+        let s = T.start[i].load(Ordering::Relaxed);
+        let e = T.end[i].load(Ordering::Relaxed);
+        if s < end && start < e {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// The parts of `[start, end)` that only the guest owns (no shim heap,
 /// stack, thread-local block, foreign growth or fixed runtime region overlaps
 /// them), in order. `None` when the table has overflowed and so cannot say.

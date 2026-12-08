@@ -16,6 +16,37 @@
 // The same file runs under a browser Worker and under Node's `worker_threads`,
 // because Node is the fast lane -- a browser cycle is twenty minutes, Node two.
 
+// Module-scope cached native host addon (`gex_node_gl.node`), loaded at most
+// once per Node Worker thread and preserved across `resetWorker` so every
+// process/thread Worker can call `memPage`/`memDiscard`/`memResident` without
+// IPC round-trips.
+let hostAddon = null;
+let hostAddonPath = null;
+let hostAddonFailed = false;
+let hostAddonNoMemWarned = false;
+function loadHostAddon(path) {
+  if (!path || typeof globalThis.process?.dlopen !== 'function') return null;
+  if (hostAddon && hostAddonPath === path) return hostAddon;
+  if (hostAddonFailed && hostAddonPath === path) return null;
+  try {
+    const mod = { exports: {} };
+    globalThis.process.dlopen(mod, path);
+    hostAddon = mod.exports;
+    hostAddonPath = path;
+    hostAddonFailed = false;
+    if (!hostAddon.memPage && !hostAddonNoMemWarned) {
+      hostAddonNoMemWarned = true;
+      console.error(`[gex] host addon ${path} lacks memPage/memDiscard exports; rebuild gex-node-gl to enable host page discard`);
+    }
+    return hostAddon;
+  } catch (err) {
+    hostAddonPath = path;
+    hostAddonFailed = true;
+    console.error(`[gex] could not load host addon ${path}: ${err?.message ?? err}`);
+    return null;
+  }
+}
+
 /** The one difference between a Web Worker and a Node one, hidden here. */
 async function channel() {
   if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
@@ -710,7 +741,18 @@ async function handle(msg) {
       zstd = null;
     }
   }
+  const addon = msg.hostAddon ? loadHostAddon(msg.hostAddon) : null;
+  const allowDiscard = !msg.noDiscard;
   class WorkerEnv extends Env {
+    memPage() {
+      return allowDiscard && addon?.memPage ? addon.memPage() : 0;
+    }
+    memDiscard(bytes, start, len) {
+      return allowDiscard && addon?.memDiscard ? addon.memDiscard(bytes, start, len) === 1 : false;
+    }
+    memResident(bytes, start, end) {
+      return addon?.memResident ? addon.memResident(bytes, start, end) : -1;
+    }
     /**
      * Wait until the host has delivered everything this Worker wrote: called
      * by the shim just before its process's exit becomes visible to a

@@ -71,6 +71,7 @@ mod napi {
         ) -> NapiStatus;
         pub fn napi_get_value_uint32(env: NapiEnv, value: NapiValue, result: *mut u32) -> NapiStatus;
         pub fn napi_get_value_int32(env: NapiEnv, value: NapiValue, result: *mut i32) -> NapiStatus;
+        pub fn napi_get_value_double(env: NapiEnv, value: NapiValue, result: *mut f64) -> NapiStatus;
         pub fn napi_get_value_string_utf8(
             env: NapiEnv,
             value: NapiValue,
@@ -149,6 +150,65 @@ mod napi {
     pub unsafe fn arg_i32(env: NapiEnv, v: NapiValue) -> Option<i32> {
         let mut out = 0i32;
         (napi_get_value_int32(env, v, &mut out) == NAPI_OK).then_some(out)
+    }
+
+    pub unsafe fn arg_u64_exact(env: NapiEnv, v: NapiValue) -> Option<u64> {
+        let mut out = 0.0f64;
+        if napi_get_value_double(env, v, &mut out) != NAPI_OK {
+            return None;
+        }
+        if !out.is_finite() || out < 0.0 || out > 9_007_199_254_740_991.0 || out.fract() != 0.0 {
+            return None;
+        }
+        Some(out as u64)
+    }
+
+    /// Extract raw pointer and byte length from a TypedArray (including one over
+    /// a SharedArrayBuffer) or an ArrayBuffer without creating a Rust slice over
+    /// concurrently-mutated memory.
+    pub unsafe fn arg_raw_range(env: NapiEnv, v: NapiValue) -> Option<(*mut u8, usize)> {
+        let mut is_ta = false;
+        if napi_is_typedarray(env, v, &mut is_ta) == NAPI_OK && is_ta {
+            let mut ty = 0i32;
+            let mut len = 0usize;
+            let mut data = std::ptr::null_mut();
+            let mut ab = NapiValue(std::ptr::null_mut());
+            let mut byte_off = 0usize;
+            if napi_get_typedarray_info(env, v, &mut ty, &mut len, &mut data, &mut ab, &mut byte_off) != NAPI_OK {
+                return None;
+            }
+            let elem = match ty {
+                0 | 1 | 2 => 1usize,
+                3 | 4 => 2,
+                5 | 6 | 7 => 4,
+                8 | 9 | 10 => 8,
+                _ => return None,
+            };
+            let byte_len = len.checked_mul(elem)?;
+            if byte_len == 0 {
+                return Some((std::ptr::null_mut(), 0));
+            }
+            if data.is_null() {
+                return None;
+            }
+            return Some((data as *mut u8, byte_len));
+        }
+        let mut is_ab = false;
+        if napi_is_arraybuffer(env, v, &mut is_ab) == NAPI_OK && is_ab {
+            let mut data = std::ptr::null_mut();
+            let mut byte_len = 0usize;
+            if napi_get_arraybuffer_info(env, v, &mut data, &mut byte_len) != NAPI_OK {
+                return None;
+            }
+            if byte_len == 0 {
+                return Some((std::ptr::null_mut(), 0));
+            }
+            if data.is_null() {
+                return None;
+            }
+            return Some((data as *mut u8, byte_len));
+        }
+        None
     }
 
     pub unsafe fn arg_string(env: NapiEnv, v: NapiValue) -> Option<String> {
@@ -1304,6 +1364,190 @@ unsafe extern "C" fn napi_fs_lgetxattr(env: NapiEnv, info: NapiCallbackInfo) -> 
     }
 }
 
+/// Host virtual-memory page size where `mem_discard_raw` / `mem_resident_raw`
+/// are supported, or 0 otherwise.
+fn mem_page_size() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        extern "C" {
+            fn sysconf(name: i32) -> i64;
+        }
+        #[cfg(target_os = "macos")]
+        const SC_PAGESIZE: i32 = 29;
+        #[cfg(target_os = "linux")]
+        const SC_PAGESIZE: i32 = 30;
+        // SAFETY: querying constant OS page size.
+        let p = unsafe { sysconf(SC_PAGESIZE) };
+        if p > 0 && (p as u64).is_power_of_two() {
+            return p as u64;
+        }
+    }
+    0
+}
+
+/// Give `[start, start + len)` inside `[base, base + total)` back to the OS as
+/// fresh zero pages.
+///
+/// - On Linux: uses `madvise(MADV_DONTNEED)`, which zeroes private anonymous
+///   pages immediately without splitting VMAs.
+/// - On macOS: `madvise(MADV_DONTNEED)` does not zero, so uses atomic
+///   `mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANON)` matching
+///   `gex-mem`.
+///
+/// SAFETY: `base..base + total` must be a valid private anonymous mapping owned
+/// by the caller (e.g. a V8 WebAssembly.Memory backing store).
+unsafe fn mem_discard_raw(base: *mut u8, total: usize, start: u64, len: u64) -> bool {
+    let page = mem_page_size();
+    if page == 0 || len == 0 || base.is_null() {
+        return false;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if end > total as u64 || (start & (page - 1)) != 0 || (len & (page - 1)) != 0 {
+        return false;
+    }
+    if ((base as usize) & (page as usize - 1)) != 0 {
+        return false;
+    }
+    let Ok(start_usize) = usize::try_from(start) else {
+        return false;
+    };
+    let Ok(len_usize) = usize::try_from(len) else {
+        return false;
+    };
+    let at = base.add(start_usize) as *mut c_void;
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        madvise(at, len_usize, MADV_DONTNEED) == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        }
+        const PROT_RW: i32 = 1 | 2;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_FIXED: i32 = 0x10;
+        const MAP_ANON: i32 = 0x1000;
+        mmap(at, len_usize, PROT_RW, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) == at
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (at, len_usize);
+        false
+    }
+}
+
+/// Count host-backed bytes in `[start, end)` inside `[base, base + total)`
+/// via `mincore` on macOS without faulting pages in, counting both resident
+/// (`MINCORE_INCORE = 0x1`) and compressed/swapped (`MINCORE_PAGED_OUT = 0x20`)
+/// pages so `mremap` never treats paged-out data as zero.
+///
+/// On Linux, `mincore` reports 0 for swapped/zram pages not in the swap cache,
+/// while scanning untouched private anonymous pages maps the shared zero page
+/// without adding RSS, so return `None` to use the exact scan.
+///
+/// SAFETY: `base..base + total` must be a valid mapping owned by the caller.
+unsafe fn mem_resident_raw(base: *const u8, total: usize, start: u64, end: u64) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
+        }
+        // From macOS <sys/mman.h>: count in-core and paged-out/compressed pages
+        // so callers that treat non-resident as zero (`MemoryMap::holds_any` /
+        // `mremap`) never drop compressed or swapped data.
+        const MINCORE_INCORE: u8 = 0x1;
+        const MINCORE_PAGED_OUT: u8 = 0x20;
+        const MINCORE_HAS_DATA: u8 = MINCORE_INCORE | MINCORE_PAGED_OUT;
+
+        let page = mem_page_size();
+        if page == 0 || base.is_null() || ((base as usize) & (page as usize - 1)) != 0 {
+            return None;
+        }
+        let len = total as u64;
+        let (start, end) = (start.min(len), end.min(len));
+        if start >= end {
+            return Some(0);
+        }
+        const CHUNK: u64 = 1 << 16;
+        let base_addr = base as u64;
+        let (lo, hi) = ((base_addr + start) & !(page - 1), base_addr + end);
+        let mut vec = vec![0u8; CHUNK.min((hi - lo).div_ceil(page)) as usize];
+        let mut n = 0u64;
+        let mut at = lo;
+        while at < hi {
+            let to = hi.min(at + CHUNK * page);
+            let pages = (to - at).div_ceil(page) as usize;
+            if mincore(at as *mut c_void, (to - at) as usize, vec.as_mut_ptr()) != 0 {
+                return None;
+            }
+            for (i, v) in vec[..pages].iter().enumerate() {
+                if (v & MINCORE_HAS_DATA) != 0 {
+                    let a = (at + i as u64 * page).max(base_addr + start);
+                    let b = (at + (i as u64 + 1) * page).min(hi);
+                    n += b - a;
+                }
+            }
+            at = to;
+        }
+        Some(n)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (base, total, start, end);
+        None
+    }
+}
+
+#[cfg(not(test))]
+/// `memPage() -> u32` (host OS page size for `memDiscard`/`memResident`, or 0)
+unsafe extern "C" fn napi_mem_page(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    js_u32(env, mem_page_size() as u32)
+}
+
+#[cfg(not(test))]
+/// `memDiscard(u8, start, len) -> i32` (1 on success, 0 on failure)
+unsafe extern "C" fn napi_mem_discard(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 3usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 3];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 3 {
+        return js_i32(env, 0);
+    }
+    let Some((base, total)) = arg_raw_range(env, argv[0]) else {
+        return js_i32(env, 0);
+    };
+    let (Some(start), Some(len)) = (arg_u64_exact(env, argv[1]), arg_u64_exact(env, argv[2])) else {
+        return js_i32(env, 0);
+    };
+    js_i32(env, if mem_discard_raw(base, total, start, len) { 1 } else { 0 })
+}
+
+#[cfg(not(test))]
+/// `memResident(u8, start, end) -> f64` (resident byte count, or -1 on error)
+unsafe extern "C" fn napi_mem_resident(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 3usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 3];
+    if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != NAPI_OK || argc < 3 {
+        return js_f64(env, -1.0);
+    }
+    let Some((base, total)) = arg_raw_range(env, argv[0]) else {
+        return js_f64(env, -1.0);
+    };
+    let (Some(start), Some(end)) = (arg_u64_exact(env, argv[1]), arg_u64_exact(env, argv[2])) else {
+        return js_f64(env, -1.0);
+    };
+    match mem_resident_raw(base as *const u8, total, start, end) {
+        Some(n) => js_f64(env, n as f64),
+        None => js_f64(env, -1.0),
+    }
+}
+
 #[cfg(not(test))]
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)
 unsafe extern "C" fn napi_gfxstream_pipe_count(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
@@ -1344,6 +1588,9 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"gfxstreamSnapshot", napi_gfxstream_snapshot);
     export_fn(env, exports, c"gfxstreamRestore", napi_gfxstream_restore);
     export_fn(env, exports, c"fsLgetxattr", napi_fs_lgetxattr);
+    export_fn(env, exports, c"memPage", napi_mem_page);
+    export_fn(env, exports, c"memDiscard", napi_mem_discard);
+    export_fn(env, exports, c"memResident", napi_mem_resident);
     exports
 }
 
@@ -1450,5 +1697,69 @@ mod tests {
         snap.extend_from_slice(&42u32.to_le_bytes());
         let err = gfxstream_restore_bytes(&snap).unwrap_err();
         assert!(err.contains("missing after replay"), "unexpected error: {err}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mem_discard_zeroes_and_preserves_neighbors_and_resident_tracks_it() {
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+        }
+        const PROT_RW: i32 = 1 | 2;
+        const MAP_PRIVATE: i32 = 2;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: i32 = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON: i32 = 0x20;
+
+        let page = mem_page_size() as usize;
+        assert!(page >= 4096 && page.is_power_of_two());
+        let total = 4 * page;
+        let ptr = unsafe { mmap(std::ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        assert_ne!(ptr, usize::MAX as *mut c_void);
+        let base = ptr as *mut u8;
+
+        // Fresh untouched region reports 0 resident bytes on macOS without faulting
+        // pages in (and None on Linux, where the caller uses the exact scan).
+        #[cfg(target_os = "macos")]
+        assert_eq!(unsafe { mem_resident_raw(base, total, 0, total as u64) }, Some(0));
+        #[cfg(target_os = "linux")]
+        assert_eq!(unsafe { mem_resident_raw(base, total, 0, total as u64) }, None);
+
+        // Write pattern across all 4 pages.
+        unsafe {
+            std::ptr::write_bytes(base, 0xA5, page);
+            std::ptr::write_bytes(base.add(page), 0x5A, 2 * page);
+            std::ptr::write_bytes(base.add(3 * page), 0xA5, page);
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(unsafe { mem_resident_raw(base, total, 0, total as u64) }, Some(total as u64));
+
+        // Reject unaligned or out-of-bounds discards.
+        assert!(!unsafe { mem_discard_raw(base, total, 1, page as u64) });
+        assert!(!unsafe { mem_discard_raw(base, total, page as u64, (page - 1) as u64) });
+        assert!(!unsafe { mem_discard_raw(base, total, page as u64, (4 * page) as u64) });
+        assert!(!unsafe { mem_discard_raw(base, total, page as u64, 0) });
+
+        // Discard middle 2 pages: resident drops, neighbors untouched, middle reads zeros.
+        assert!(unsafe { mem_discard_raw(base, total, page as u64, (2 * page) as u64) });
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(unsafe { mem_resident_raw(base, total, page as u64, (3 * page) as u64) }, Some(0));
+            assert_eq!(unsafe { mem_resident_raw(base, total, 0, page as u64) }, Some(page as u64));
+            assert_eq!(unsafe { mem_resident_raw(base, total, (3 * page) as u64, total as u64) }, Some(page as u64));
+        }
+
+        unsafe {
+            for i in 0..page {
+                assert_eq!(std::ptr::read_volatile(base.add(i)), 0xA5);
+                assert_eq!(std::ptr::read_volatile(base.add(3 * page + i)), 0xA5);
+            }
+            for i in 0..(2 * page) {
+                assert_eq!(std::ptr::read_volatile(base.add(page + i)), 0);
+            }
+            assert_eq!(munmap(ptr, total), 0);
+        }
     }
 }
