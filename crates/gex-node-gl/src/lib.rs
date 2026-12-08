@@ -103,6 +103,7 @@ mod napi {
             data: *mut c_void,
             result: *mut NapiValue,
         ) -> NapiStatus;
+        pub fn napi_create_object(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
         pub fn napi_set_named_property(
             env: NapiEnv,
             object: NapiValue,
@@ -110,12 +111,19 @@ mod napi {
             value: NapiValue,
         ) -> NapiStatus;
         pub fn napi_get_undefined(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
+        pub fn napi_get_null(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
         pub fn napi_throw_error(env: NapiEnv, code: *const c_char, msg: *const c_char) -> NapiStatus;
     }
 
     pub unsafe fn js_undefined(env: NapiEnv) -> NapiValue {
         let mut out = NapiValue(std::ptr::null_mut());
         napi_get_undefined(env, &mut out);
+        out
+    }
+
+    pub unsafe fn js_null(env: NapiEnv) -> NapiValue {
+        let mut out = NapiValue(std::ptr::null_mut());
+        napi_get_null(env, &mut out);
         out
     }
 
@@ -2487,6 +2495,84 @@ unsafe extern "C" fn napi_mem_forget_addr(env: NapiEnv, info: NapiCallbackInfo) 
     js_undefined(env)
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[repr(C)]
+struct Mallinfo2 {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" {
+    fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+    fn mallinfo2() -> Mallinfo2;
+}
+
+/// Release free glibc arena pages back to the OS on Linux (`malloc_trim(0)`).
+fn mem_trim_raw() -> i32 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        0
+    }
+}
+
+/// Read glibc allocator statistics via `mallinfo2()` on Linux:
+/// `(arena, uordblks, fordblks, hblkhd, keepcost)`.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+fn mem_mallinfo_raw() -> Option<(usize, usize, usize, usize, usize)> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let mi = mallinfo2();
+        Some((mi.arena, mi.uordblks, mi.fordblks, mi.hblkhd, mi.keepcost))
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}
+
+#[cfg(not(test))]
+/// `memTrim() -> i32` (returns 1 if glibc released memory, 0 otherwise)
+unsafe extern "C" fn napi_mem_trim(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    js_i32(env, mem_trim_raw())
+}
+
+#[cfg(not(test))]
+/// `memMallinfo() -> { arena, uordblks, fordblks, hblkhd, keepcost } | null`
+unsafe extern "C" fn napi_mem_mallinfo(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    let Some((arena, uordblks, fordblks, hblkhd, keepcost)) = mem_mallinfo_raw() else {
+        return js_null(env);
+    };
+    let mut obj = NapiValue(std::ptr::null_mut());
+    if napi_create_object(env, &mut obj) != NAPI_OK {
+        return js_null(env);
+    }
+    let set_num = |name: &std::ffi::CStr, val: usize| {
+        let mut v = NapiValue(std::ptr::null_mut());
+        if napi_create_double(env, val as f64, &mut v) == NAPI_OK {
+            napi_set_named_property(env, obj, name.as_ptr(), v);
+        }
+    };
+    set_num(c"arena", arena);
+    set_num(c"uordblks", uordblks);
+    set_num(c"fordblks", fordblks);
+    set_num(c"hblkhd", hblkhd);
+    set_num(c"keepcost", keepcost);
+    obj
+}
+
 #[cfg(not(test))]
 /// `gfxstreamStats() -> i32` (placeholder sanity check: returns open pipe count)
 unsafe extern "C" fn napi_gfxstream_pipe_count(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
@@ -2536,6 +2622,8 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"memCowFrom", napi_mem_cow_from);
     export_fn(env, exports, c"memForget", napi_mem_forget);
     export_fn(env, exports, c"memForgetAddr", napi_mem_forget_addr);
+    export_fn(env, exports, c"memTrim", napi_mem_trim);
+    export_fn(env, exports, c"memMallinfo", napi_mem_mallinfo);
     exports
 }
 
@@ -2809,5 +2897,24 @@ mod tests {
             assert_eq!(munmap(c1_ptr, total), 0);
             assert_eq!(munmap(c2_ptr, total), 0);
         }
+    }
+
+    #[test]
+    fn mem_trim_and_mallinfo_work() {
+        let _g = test_lock();
+        let buf = vec![0xA5u8; 256 * 1024];
+        std::hint::black_box(&buf);
+        let trimmed = mem_trim_raw();
+        assert!(trimmed == 0 || trimmed == 1);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let (arena, uordblks, _fordblks, _hblkhd, _keepcost) =
+                mem_mallinfo_raw().expect("mallinfo2 on glibc Linux");
+            assert!(arena > 0);
+            assert!(uordblks > 0);
+        }
+        drop(buf);
+        let trimmed2 = mem_trim_raw();
+        assert!(trimmed2 == 0 || trimmed2 == 1);
     }
 }

@@ -1006,7 +1006,7 @@ function debugLine(text, traced = false) {
       text += ` | isolate heap=${mib(m.heapUsed)}MiB arrayBuffers=${mib(m.arrayBuffers)}MiB external=${mib(m.external)}MiB`;
       if (process.env.GEX_MEMSTATS === 'spaces') {
         const v8 = process.getBuiltinModule?.('v8') ?? null;
-        if (v8) text += ' | ' + v8.getHeapSpaceStatistics().filter((sp) => sp.space_used_size > 8 << 20).map((sp) => `${sp.space_name}=${mib(sp.space_used_size)}`).join(' ');
+        if (v8) text += ' | ' + v8.getHeapSpaceStatistics().filter((sp) => sp.space_used_size > 1 << 20).map((sp) => `${sp.space_name}=${mib(sp.space_used_size)}`).join(' ');
       }
     } catch {}
   }
@@ -4770,8 +4770,12 @@ export class Gex {
       // what it installs meanwhile is caught up with below, as any thread's.
       const gen = this.#shim.exports.gex_exec_gen?.() ?? 0;
       this.#spareWait = true;
-      await this.#catchUp();
+      const spareGot = await this.#catchUp();
+      const cgenBefore = this.#cgen?.have ?? 0;
       this.#cgenCatchUp(true);
+      if ((spareGot > 0 || (this.#cgen?.have ?? 0) > cgenBefore) && globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function') {
+        globalThis.gc();
+      }
       const said = logNamed('spare');
       if (said) console.warn(`[spare] pid ${this.#shim.exports.gex_my_pid?.() ?? '?'}: caught up with ${this.#cgen?.dyl.size ?? 0} modules, waiting`);
       // And what the process installs while it waits (its program's modules
@@ -4834,10 +4838,17 @@ export class Gex {
     // and already written, so a fresh thread branches into a slot its own table
     // has never filled. Catching up on the next trap raced the branch and
     // deadlocked; doing it here once makes the first run deterministic.
-    await this.#catchUp();
+    const got = await this.#catchUp();
     // And the function table's installs (a wasm32 program's module, units):
     // its entry is a bridge into one.
+    const cgenBefore = this.#cgen?.have ?? 0;
     this.#cgenCatchUp();
+    // Collect catch-up/startup garbage before entering guest code when modules
+    // were actually installed: threads that park in Atomics.wait do not run
+    // V8's idle memory reducer on their own.
+    if ((got > 0 || (this.#cgen?.have ?? 0) > cgenBefore) && globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function') {
+      globalThis.gc();
+    }
     thread.spareSaid?.();
     return { entry, ctx: Number(thread.ctx) };
   }
@@ -5299,11 +5310,11 @@ export class Gex {
 
   async #catchUp() {
     const e = this.#shim.exports;
-    if (!e.gex_module_count) return;
+    if (!e.gex_module_count) return 0;
     // A Worker that has attached but not yet been given a process has no
     // kernel to ask, and asking anyway is a panic rather than a zero. That is
     // the order a forked child arrives in: attach, then adopt.
-    if (e.gex_has_host && !e.gex_has_host()) return;
+    if (e.gex_has_host && !e.gex_has_host()) return 0;
     const have = e.gex_module_count() >>> 0;
     // Every slot the *process* has claimed, not the pending module's -- this
     // Worker is catching up on all of them at once.
@@ -5362,6 +5373,7 @@ export class Gex {
       const started = this.#startedMs < 0 ? (this.#startedMs = performance.now() - this.#bornAt) : -1;
       console.warn(`[gex] ${this.#whoFills()}: caught up, ${this.#fillCounts()}${started >= 0 ? `, started in ${started.toFixed(1)} ms` : ''}`);
     }
+    return n + reused;
   }
   /** When this runtime was made, and how long until its first catch-up
    *  (`?filltime=1`). */
@@ -7461,6 +7473,10 @@ export class Gex {
     }
     this.#threadTid = 0;
     this.adoptGen = undefined;
+    this.#scratch = null;
+    if (globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function') {
+      globalThis.gc();
+    }
     return true;
   }
 

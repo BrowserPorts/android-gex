@@ -73,6 +73,7 @@ else
     export EGL_PLATFORM="${EGL_PLATFORM:-surfaceless}"
     export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
     export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.arena_max=${MALLOC_ARENA_MAX}:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=1048576}"
+    export GEX_WORKER_YOUNG_MB="${GEX_WORKER_YOUNG_MB:-1}"
     if [ -n "${GEX_MESA_LIB:-}" ]; then
         export LD_LIBRARY_PATH="$GEX_MESA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi

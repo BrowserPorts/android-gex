@@ -1795,6 +1795,7 @@ const onSnapSignal = () => {
 };
 
 let censusTimer = null;
+let lastTrim = null;
 const logMemCensus = () => {
   try {
     const mu = process.memoryUsage();
@@ -1816,6 +1817,7 @@ const logMemCensus = () => {
     const smaps = readFileSync('/proc/self/smaps', 'utf8');
     let curLo = 0n, curHi = 0n, curPerms = '', curName = '', curProc = null;
     let wasmCodeKb = 0, memfdKb = 0, v8AnonKb = 0, fileKb = 0, guestRssKb = 0, guestPssKb = 0, guestSwapKb = 0;
+    let v8HeapKb = 0, v8P256Kb = 0, v8MidKb = 0, v8BigKb = 0, v8SmallKb = 0;
     let curRss = 0, curPss = 0, curSwap = 0;
     const flushVma = () => {
       if (curHi <= curLo) return;
@@ -1833,6 +1835,12 @@ const logMemCensus = () => {
         fileKb += curRss;
       } else {
         v8AnonKb += curRss;
+        const sz = curHi - curLo;
+        if (curName === '[heap]') v8HeapKb += curRss;
+        else if (sz === 262144n) v8P256Kb += curRss;
+        else if (sz > 67108864n) v8BigKb += curRss;
+        else if (sz > 262144n) v8MidKb += curRss;
+        else v8SmallKb += curRss;
       }
     };
     for (const line of smaps.split('\n')) {
@@ -1861,11 +1869,20 @@ const logMemCensus = () => {
       const tag = (r.label.split('/').pop() || '?').slice(0, 20);
       return `${r.pid}:${tag}=${kbM(r.rssKb)}M${r.swapKb ? `+${kbM(r.swapKb)}S` : ''}(pss${kbM(r.pssKb)}M)`;
     }).join(' ');
+    const bM = (b) => kbM(b / 1024);
+    const mi = typeof hostAddon?.memMallinfo === 'function' ? hostAddon.memMallinfo() : null;
+    const miStr = mi
+      ? ` glibc=u${bM(mi.uordblks)}/f${bM(mi.fordblks)}/a${bM(mi.arena)}/m${bM(mi.hblkhd)}/k${bM(mi.keepcost)}M`
+      : '';
+    const trimStr = lastTrim ? ` trim=${lastTrim.r}/${lastTrim.ms}ms` : '';
+    const ms = host.moduleStats;
+    const modStr = ` mods=p${ms.page}/c${ms.cgen}/l${ms.late}/pl${ms.plan}/u${ms.units}/pm${ms.procMods}`;
     process.stderr.write(
       `[census] rss=${kbM(rk('Rss'))}M pss=${kbM(rk('Pss'))}M privDirty=${kbM(rk('Private_Dirty'))}M `
       + `sharedClean=${kbM(rk('Shared_Clean'))}M swap=${kbM(rk('Swap'))}M swapPss=${kbM(rk('SwapPss'))}M | `
       + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S wasmCode=${kbM(wasmCodeKb)}M `
-      + `v8Anon=${kbM(v8AnonKb)}M file=${kbM(fileKb)}M | `
+      + `v8Anon=${kbM(v8AnonKb)}M(heap=${kbM(v8HeapKb)},256k=${kbM(v8P256Kb)},mid=${kbM(v8MidKb)},big=${kbM(v8BigKb)},sm=${kbM(v8SmallKb)}) `
+      + `file=${kbM(fileKb)}M${miStr}${trimStr}${modStr} | `
       + `workers=${ws.total} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
       + (top ? `[census] top: ${top}\n` : ''),
     );
@@ -1876,6 +1893,21 @@ const logMemCensus = () => {
 if (censusSecs > 0 && Number.isFinite(censusSecs)) {
   censusTimer = setInterval(logMemCensus, Math.max(5, censusSecs) * 1000);
   censusTimer.unref?.();
+}
+const trimSecsRaw = process.env.GEX_MALLOC_TRIM_SECS;
+const trimSecs = trimSecsRaw === undefined || trimSecsRaw === ''
+  ? (process.platform === 'linux' ? 30 : 0)
+  : Number(trimSecsRaw);
+let trimTimer = null;
+if (process.platform === 'linux' && trimSecs > 0 && Number.isFinite(trimSecs) && typeof hostAddon?.memTrim === 'function') {
+  trimTimer = setInterval(() => {
+    try {
+      const t0 = performance.now();
+      const r = hostAddon.memTrim();
+      lastTrim = { r, ms: Math.round(performance.now() - t0) };
+    } catch {}
+  }, Math.max(5, trimSecs) * 1000);
+  trimTimer.unref?.();
 }
 try {
   if (SNAP_IN) {
@@ -1998,6 +2030,7 @@ try {
   // otherwise keep node alive until the caller's timeout.
   host.stop();
 } finally {
+  if (trimTimer) clearInterval(trimTimer);
   if (censusTimer) clearInterval(censusTimer);
   if (snapAfterTimer) clearTimeout(snapAfterTimer);
   if (SNAP_OUT && !SNAP_IN) process.off('SIGUSR2', onSnapSignal);

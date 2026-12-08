@@ -1067,6 +1067,21 @@ export class ProcessHost {
     return { total: this.#workers.size, spares: this.#spares.length, warm: this.#warm.length };
   }
 
+  /** Page-wide and per-process cached module counts for memory census. */
+  get moduleStats() {
+    let procMods = 0;
+    for (const c of this.#moduleCache.values()) procMods += c.size;
+    return {
+      page: this.#pageModules.size,
+      cgen: this.#cgenModules.size,
+      late: this.#lateModules.size,
+      plan: this.#planModules.size,
+      units: this.#unitModules.size,
+      procCaches: this.#moduleCache.size,
+      procMods,
+    };
+  }
+
   /** Registered process `WebAssembly.Memory` VA ranges for Linux `smaps` census. */
   get memRanges() { return this.#memRanges; }
 
