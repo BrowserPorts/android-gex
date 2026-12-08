@@ -1474,6 +1474,18 @@ export function denseSection(wasm) {
   return null;
 }
 
+/** Rebuild a module's `gex.dense` section from the compiled `WebAssembly.Module`
+ *  with word 0 rewritten to this process's `base` (when given). Avoids retaining
+ *  a separate `Uint8Array` copy of `gex.dense` per installed module per Worker. */
+function denseWithBase(mod, base) {
+  const sec = denseSection(mod);
+  if (!sec) return null;
+  if (base !== undefined && sec.byteLength >= 4) {
+    new DataView(sec.buffer, sec.byteOffset, sec.byteLength).setUint32(0, base >>> 0, true);
+  }
+  return sec;
+}
+
 export function metadataSection(wasm) {
   // A compiled `WebAssembly.Module` -- which `attach` accepts, so the guest
   // image and the closure's libraries cross `postMessage` by reference rather
@@ -3171,10 +3183,15 @@ export class Gex {
     const e = this.#shim.exports;
     // Its dense blocks keep the parent's numbering: point this process's
     // slots at them where nothing newer does.
-    // `m.dense`: the parent's own numbering (`#compiled`); the Module's
-    // section may be another process's (the unit cache).
-    const ds = this.#dense ? (m.dense ?? denseSection(m.mod)) : null;
-    if (globalThis.GEX_DENSE_DEBUG && ds && m.dense) {
+    // `m.dense` / `m.denseBase`: the parent's own numbering (`#compiled`); the
+    // Module's section may be another process's (the unit cache).
+    const ds = this.#dense
+      ? (m.dense ?? (m.denseBase !== undefined ? denseWithBase(m.mod, m.denseBase) : denseSection(m.mod)))
+      : null;
+    const denseBase = m.denseBase !== undefined
+      ? m.denseBase
+      : (ds && ds.byteLength >= 4 ? new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true) : undefined);
+    if (globalThis.GEX_DENSE_DEBUG && ds && (m.dense || m.denseBase !== undefined)) {
       const own = denseSection(m.mod);
       if (own && new DataView(own.buffer, own.byteOffset).getUint32(0, true) !== new DataView(ds.buffer, ds.byteOffset).getUint32(0, true)) {
         console.error(`[dense] adopt: a module compiled elsewhere (base ${new DataView(own.buffer, own.byteOffset).getUint32(0, true)}) at this process's base ${new DataView(ds.buffer, ds.byteOffset).getUint32(0, true)}`);
@@ -3186,23 +3203,24 @@ export class Gex {
       e.gex_dense_adopt(dp, ds.length);
       e.gex_free?.(dp, ds.length);
     }
+    const meta = m.meta ?? metadataSection(m.mod);
     // What this module actually reaches: a closure library claims zero here.
     // See `slotsNeeded`.
-    const truly = Math.max(m.need >>> 0, slotsNeeded(m.meta));
-    if (!m.meta || !m.meta.length || !e.gex_add_lazy_module) {
-      await this.#installModule(m.mod, truly, 64, m.meta, 'adopt-nometa', null, false, m.dense);
+    const truly = Math.max(m.need >>> 0, slotsNeeded(meta));
+    if (!meta || !meta.length || !e.gex_add_lazy_module) {
+      await this.#installModule(m.mod, truly, 64, meta, 'adopt-nometa', null, false, ds);
       return;
     }
-    const gp = e.gex_alloc(m.meta.length) >>> 0;
-    this.#bytes().set(m.meta, gp);
-    const need = e.gex_add_lazy_module(gp, m.meta.length) >>> 0;
-    e.gex_free?.(gp, m.meta.length);
+    const gp = e.gex_alloc(meta.length) >>> 0;
+    this.#bytes().set(meta, gp);
+    const need = e.gex_add_lazy_module(gp, meta.length) >>> 0;
+    e.gex_free?.(gp, meta.length);
     if (!need) {
-      await this.#installModule(m.mod, truly, 64, m.meta, 'adopt-noneed', null, false, m.dense);
+      await this.#installModule(m.mod, truly, 64, meta, 'adopt-noneed', null, false, ds);
       return;
     }
     this.#growTables(Math.max(need, truly), 'adopt');
-    this.#lazyInherited.push({ mod: m.mod, need: truly, inst: null, meta: m.meta, dense: m.dense });
+    this.#lazyInherited.push({ mod: m.mod, need: truly, inst: null, denseBase });
   }
 
   /**
@@ -11624,22 +11642,24 @@ export class Gex {
     if (bytes instanceof Uint8Array && globalThis.process?.env?.GEX_DUMP_WASM) {
       try { globalThis.process.getBuiltinModule('fs').writeFileSync(`${globalThis.process.env.GEX_DUMP_WASM}/u-${this.#shim.exports.gex_my_pid?.() ?? 0}-${moduleContentKey(bytes).replaceAll(':', '-')}.wasm`, bytes); } catch {}
     }
-    // With its metadata: a fork hands the child `#compiled`, and without the
-    // metadata the child cannot tell which module covers which page and must
-    // instantiate all of them. The section is in the bytes; keeping it is a
-    // parse.
-    // And its dense base as THIS process numbered it (`gex.dense` from its
-    // bytes, or what it was handed): with the page's unit cache, `mod` may be
-    // another process's compile, whose own section names that process's base,
-    // and a fork child instantiating from `mod` would put the blocks there.
-    const ds = dense ?? denseSection(bytes instanceof Uint8Array ? bytes : mod);
+    // Its dense base as THIS process numbered it (`gex.dense` from its bytes,
+    // an explicit `Uint8Array`, or a numeric `denseBase` rebuilt from `mod`).
+    // Only the numeric `denseBase` is kept in `#compiled`; `gex.meta` and the
+    // full `gex.dense` section live inside `mod` and are read via
+    // `WebAssembly.Module.customSections` on fork/adopt instead of retaining
+    // two heap-allocated `Uint8Array` copies per installed module per Worker.
+    const ds = typeof dense === 'number'
+      ? denseWithBase(mod, dense)
+      : (dense ?? denseSection(bytes instanceof Uint8Array ? bytes : mod));
+    const denseBase = typeof dense === 'number'
+      ? dense
+      : (ds && ds.byteLength >= 4 ? new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true) : undefined);
     this.#dropPreExecModules();
     if (this.#committedExecGen() !== preExecGen) return null;
     this.#compiled.push({
       mod,
       need,
-      meta: bytes instanceof Uint8Array ? metadataSection(bytes) : undefined,
-      dense: ds ?? undefined,
+      denseBase,
     });
     const imports = { ...this.#imports };
     for (let i = 0; i < tables.length; i++) imports[TABLE_NAMES[i]] = tables[i];
@@ -11679,7 +11699,7 @@ export class Gex {
     // in; the segments (or `Metadata` for an already-compiled module) can, which
     // avoids the strict-grow retry below.
     P.push(performance.now());
-    const own = meta ?? (bytes instanceof Uint8Array ? metadataSection(bytes) : null);
+    const own = meta ?? metadataSection(bytes instanceof Uint8Array ? bytes : mod);
     P.push(performance.now());
     const seg = elementTableNeeds(bytes);
     P.push(performance.now());
@@ -12164,7 +12184,7 @@ export class Gex {
       const lazy = this.#lazyInherited[heir];
       if (lazy && !lazy.inst) {
         lazy.inst = true;
-        await this.#installModule(lazy.mod, lazy.need, 64, lazy.meta, 'inherit', null, false, lazy.dense);
+        await this.#installModule(lazy.mod, lazy.need, 64, null, 'inherit', null, false, lazy.denseBase);
         return true;
       }
     }
@@ -12412,9 +12432,8 @@ export class Gex {
     }
     const mods = new Set();
     this.#compiled = this.#compiled.filter((c) => {
-      const ds = c.dense;
-      if (!ds || ds.byteLength < 4) return true;
-      const base = new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true);
+      const base = c.denseBase;
+      if (base === undefined) return true;
       if (!dead.has(base)) return true;
       mods.add(c.mod);
       return false;

@@ -111,6 +111,33 @@ elif [ -n "${GEX_WASM_MAX_CODE_MB:-}" ]; then
     WASM_MAX_CODE_FLAG="--wasm-max-committed-code-mb=$GEX_WASM_MAX_CODE_MB"
 fi
 
+WASM_INLINING_FLAG="--no-wasm-inlining"
+if [ "${GEX_WASM_INLINING:-0}" = "1" ]; then
+    WASM_INLINING_FLAG=""
+fi
+
+WASM_TIERING_FLAG=""
+if [ -n "${GEX_WASM_TIERING_BUDGET:-}" ]; then
+    case "$GEX_WASM_TIERING_BUDGET" in
+        ''|*[!0-9]*|0*)
+            echo "run.sh: GEX_WASM_TIERING_BUDGET must be a positive integer: '$GEX_WASM_TIERING_BUDGET'" >&2
+            exit 2
+            ;;
+    esac
+    WASM_TIERING_FLAG="--wasm-tiering-budget=$GEX_WASM_TIERING_BUDGET"
+fi
+
+WASM_TASKS_FLAG=""
+if [ -n "${GEX_WASM_COMPILATION_TASKS:-}" ]; then
+    case "$GEX_WASM_COMPILATION_TASKS" in
+        ''|*[!0-9]*|0*)
+            echo "run.sh: GEX_WASM_COMPILATION_TASKS must be a positive integer: '$GEX_WASM_COMPILATION_TASKS'" >&2
+            exit 2
+            ;;
+    esac
+    WASM_TASKS_FLAG="--wasm-num-compilation-tasks=$GEX_WASM_COMPILATION_TASKS"
+fi
+
 USE_WASM_CACHE=0
 if [ -n "${NODE_COMPILE_CACHE:-${GEX_WASM_CACHE_DIR:-}}" ]; then
     export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$GEX_WASM_CACHE_DIR}"
@@ -168,8 +195,14 @@ fi
 
 if [ "$USE_WASM_CACHE" = "1" ]; then
     exec "$NODE_BIN" --expose-gc ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
+        ${WASM_INLINING_FLAG:+"$WASM_INLINING_FLAG"} \
+        ${WASM_TIERING_FLAG:+"$WASM_TIERING_FLAG"} \
+        ${WASM_TASKS_FLAG:+"$WASM_TASKS_FLAG"} \
         --import "$HERE/wasm-cache-preload.mjs" --no-liftoff --no-wasm-lazy-compilation \
         "$ROOT/hosts/browser/js/run-node.mjs" "$@"
 fi
 exec "$NODE_BIN" --expose-gc ${WASM_MAX_CODE_FLAG:+"$WASM_MAX_CODE_FLAG"} \
+    ${WASM_INLINING_FLAG:+"$WASM_INLINING_FLAG"} \
+    ${WASM_TIERING_FLAG:+"$WASM_TIERING_FLAG"} \
+    ${WASM_TASKS_FLAG:+"$WASM_TASKS_FLAG"} \
     "$ROOT/hosts/browser/js/run-node.mjs" "$@"
