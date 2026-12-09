@@ -47,9 +47,10 @@ const LIMIT64_BYTES = ((globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG
 /** The smallest module a Worker hands its siblings compiled (`Gex#offerModule`).
  *  Below it a sibling compiles the bytes itself: at most a few milliseconds. */
 const RELAY_MIN_BYTES = 256 * 1024;
-/** Minimum size for page-wide translated unit (`u:`) sharing: skips tiny
- *  single-block stubs while sharing shared-library and merged units. */
-const UNIT_RELAY_MIN_BYTES = 4096;
+/** Minimum size for page-wide translated unit (`u:`) sharing: V8's
+ *  process-wide NativeModuleCache deduplicates smaller zero-base units across
+ *  all Workers, so the host relay only holds large units to skip decode CPU. */
+const UNIT_RELAY_MIN_BYTES = 256 * 1024;
 // Run switches a Worker takes at the top of its message as well as in its
 // run options (worker.mjs's `run`), which an exec it adopts takes too.
 const EXEC_SWITCHES = ['link', 'dense', 'fjit', 'fjitMax', 'fjitOnly', 'liftMax', 'inlineDispatch', 'xlateReport', 'discoverSkip', 't1Fold', 'providers', 'xcache'];
@@ -1682,6 +1683,12 @@ export class Gex {
   #lazyClosure = [];
   /** Inherited modules registered but not yet instantiated, in shim order. */
   #lazyInherited = [];
+  /** Sorted `[denseBase, denseEnd, lazy]` index over `#lazyInherited` for O(log N) dense catch-up. */
+  #lazyDenseIndex = null;
+  /** `execGen` for which `#lazyInherited` was sent to the host for thread Workers. */
+  #lazySentGen = -1;
+  /** Inherited dense modules instantiated on demand via `#denseCatchUp`. */
+  #denseInheritHits = 0;
   // Fill requests answered, and requests nobody could answer.
   #filled = 0;
   #unanswered = 0;
@@ -2313,6 +2320,7 @@ export class Gex {
       // then instantiated (`#leaveDense`).
       denseLeft: this.#denseLeft,
       denseWanted: this.#denseCatchUps,
+      denseInheritHits: this.#denseInheritHits,
       denseAsks: this.#denseAsks,
       denseFillMs: this.#denseFillMs,
       denseFillWorst: this.#denseFillWorst,
@@ -3238,7 +3246,12 @@ export class Gex {
       return;
     }
     this.#growTables(Math.max(need, truly), 'adopt');
-    this.#lazyInherited.push({ mod: m.mod, need: truly, inst: null, denseBase });
+    const denseSpan = ds && ds.byteLength >= 8
+      ? Math.ceil((new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(4, true) >>> 0) / 256)
+      : 0;
+    this.#lazyInherited.push({ mod: m.mod, need: truly, inst: null, denseBase, denseSpan });
+    this.#lazyDenseIndex = null;
+    this.#lazySentGen = -1;
   }
 
   /**
@@ -4722,6 +4735,7 @@ export class Gex {
     if (!e.gex_thread_pending) return null;
     const tid = e.gex_thread_pending();
     if (!tid) return null;
+    this.#dropPreExecModules();
     // Made before the first thread exists, so every Worker of the process
     // holds the same one.
     this.#programStore(true);
@@ -4742,6 +4756,9 @@ export class Gex {
       // Which program it belongs to: a spare caught up with another one is not used.
       execGen: e.gex_exec_gen?.() ?? 0,
     };
+    if (this.#lazyInherited.length && this.#lazySentGen !== thread.execGen) {
+      thread.lazyInherited = this.#lazyInherited.map((l) => [l.mod, l.need, l.denseBase, l.denseSpan]);
+    }
     if (globalThis.GEX_ATTACH_TRACE) console.error(`[spawn] #drainThread posting tid ${tid} (t=${Date.now()})`);
     e.gex_thread_taken();
     // A thread needs a memory two Workers can both hold. Posting a non-shared
@@ -4780,6 +4797,7 @@ export class Gex {
     // few modules it had when it was served (a Wine process has one then).
     this.#offerSpare(0, true);
     await this.#env.spawnThread(thread);
+    if (thread.lazyInherited?.length) this.#lazySentGen = thread.execGen;
   }
 
   /**
@@ -4860,6 +4878,17 @@ export class Gex {
     // Gone before its Worker came up: the process exec'd (the other threads go
     // with the old program) or ended. Nothing to run, and nothing wrong.
     if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true };
+    if (thread.lazyInherited?.length && !this.#lazyInherited.length && (thread.execGen ?? this.adoptGen) === this.adoptGen) {
+      this.#lazyInherited = thread.lazyInherited.map(([mod, need, denseBase, denseSpan]) => ({
+        mod,
+        need,
+        inst: null,
+        denseBase,
+        denseSpan,
+      }));
+      this.#lazyDenseIndex = null;
+      this.#lazySentGen = this.adoptGen;
+    }
     if (thread.procOpts) this.#opts = { ...thread.procOpts };
     if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
     const pr = Number(thread.parkReport ?? thread.procOpts?.parkReport ?? globalThis.GEX_PARK_REPORT ?? globalThis.process?.env?.GEX_PARK_REPORT ?? 0);
@@ -10232,6 +10261,8 @@ export class Gex {
     this.#execGen = gen;
     this.#inherited = [];
     this.#lazyInherited = [];
+    this.#lazyDenseIndex = null;
+    this.#lazySentGen = -1;
     this.#compiled = [];
     for (const k of this.#sharedModules.keys()) {
       if (!/^(?:u|wasm|cgen|cgenfile|cold|late|plan):/.test(k)) this.#sharedModules.delete(k);
@@ -12290,16 +12321,56 @@ export class Gex {
     return false;
   }
 
+  /** Find the `#lazyInherited` entry whose dense `blocks` span holds index `d`. */
+  #findLazyInherited(d) {
+    if (!this.#lazyInherited.length) return null;
+    let idx = this.#lazyDenseIndex;
+    if (!idx) {
+      idx = [];
+      for (const l of this.#lazyInherited) {
+        if (l.denseBase > 0 && l.denseSpan > 0) {
+          idx.push({ base: l.denseBase, end: l.denseBase + l.denseSpan, lazy: l });
+        }
+      }
+      idx.sort((a, b) => a.base - b.base);
+      this.#lazyDenseIndex = idx;
+    }
+    let lo = 0, hi = idx.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cur = idx[mid];
+      if (d < cur.base) hi = mid - 1;
+      else if (d >= cur.end) lo = mid + 1;
+      else return cur.lazy;
+    }
+    return null;
+  }
+
   /** A dispatch missed on a block of this process this Worker never
-   *  instantiated (`gex_dense_want`): instantiate the registry module that
-   *  holds it, whatever order this Worker caught up in. Synchronous. */
+   *  instantiated (`gex_dense_want`): instantiate the registry module (or
+   *  fork-inherited dense module) that holds it, whatever order this Worker
+   *  caught up in. Synchronous. */
   #denseCatchUp() {
     const e = this.#shim.exports;
     const d = e.gex_dense_want ? e.gex_dense_want() >>> 0 : 0;
     if (!d) return;
     this.#denseAsks++;
     const i = e.gex_dense_owner(d);
-    if (i < 0) return;
+    if (i < 0) {
+      const lazy = this.#findLazyInherited(d);
+      if (lazy && !lazy.inst) {
+        const t0 = performance.now();
+        lazy.inst = true;
+        const p = this.#installModule(lazy.mod, lazy.need, 64, null, 'dense-inherit', null, true, lazy.denseBase);
+        p?.catch?.((err) => {
+          lazy.inst = false;
+          console.error(`[gex] dense-inherit install failed at base ${lazy.denseBase}: ${err?.message ?? err}`);
+        });
+        this.#denseInheritHits++;
+        this.#denseFillMs += performance.now() - t0;
+      }
+      return;
+    }
     const bytes = this.#registryBytes(i);
     if (!bytes) return;
     const byteLen = bytes.length;
@@ -12421,7 +12492,7 @@ export class Gex {
   /** What this Worker holds, for `?filltime=1`. */
   #fillCounts() {
     return `${this.#installs} modules installed (${this.#compiles} compiled here), ` +
-      `dense ${this.#denseCatchUps} filled of ${this.#denseLeft} left (${this.#denseAsks} asks), blocks ${this.#guest?.exports?.blocks?.length ?? 0}, ` +
+      `dense ${this.#denseCatchUps} filled (${this.#denseInheritHits} inherited) of ${this.#denseLeft} left (${this.#denseAsks} asks), blocks ${this.#guest?.exports?.blocks?.length ?? 0}, ` +
       `${this.#sharedModules.size} modules held, ${this.#relaySkipped} not relayed`;
   }
   /** Dense registry modules this Worker's catch-up left to a miss. */
@@ -12452,8 +12523,8 @@ export class Gex {
   #offerModule(key, mod, bytes) {
     // Units (`cgen:`, `cold:`) and native images (`wasm:`, `late:`, `plan:`)
     // go to the page at any size; translated units (`u:`) share above
-    // UNIT_RELAY_MIN_BYTES so shared-library and merged units are reused across
-    // processes without churning the cache on tiny single-block stubs.
+    // UNIT_RELAY_MIN_BYTES (256 KiB) since V8's process-wide NativeModuleCache
+    // already deduplicates smaller zero-base units across Workers.
     const k = String(key);
     const min = k.startsWith('u:') ? UNIT_RELAY_MIN_BYTES : RELAY_MIN_BYTES;
     if (!(bytes >= min) && !/^(wasm|cgen|cold|late|plan):/.test(k)) {

@@ -262,8 +262,8 @@ const UNIT_PAGE_MODULES = 4096;
 const UNIT_FILES = 16384;
 /** The most wasm the page-wide unit cache (`#unitModules`) keeps compiled,
  *  and the most entries it holds. */
-const UNIT_MODULE_BYTES = 64 << 20;
-const UNIT_CACHE_MODULES = 2048;
+const UNIT_MODULE_BYTES = 16 << 20;
+const UNIT_CACHE_MODULES = 256;
 /** The most wasm one process's relay cache (`#moduleCache`) keeps: a pc
  *  translated again and again (a dispatch that does not
  *  converge) made a fresh key each time, and an
@@ -572,6 +572,11 @@ export class ProcessHost {
   // a separate memory, so they do NOT share this -- the fork path carries the
   // parent's compiled modules itself. See `Gex#sharedModules`.
   #moduleCache = new Map();
+  // Fork-inherited lazy dense modules per process (`proc -> { gen, list }`),
+  // sent once by the process's adopting Worker and forwarded to every thread
+  // Worker so threads reuse the parent's (e.g. zygote64's) compiled Modules
+  // instead of re-lifting them from scratch.
+  #procLazy = new Map();
   // Modules whose compiled code depends on their bytes alone (`wasm:` keys:
   // native wasm32 programs, by content), for every process of the page: an
   // exec'd program another process already ran is not compiled again. Kept
@@ -2058,6 +2063,7 @@ export class ProcessHost {
     const left = [...this.#workers.keys()].filter((k) => String(k).split(':')[0] === proc);
     if (left.length && left.every((k) => this.#spares.some((x) => x.ref.key === k))) {
       this.#spareRec.delete(proc);
+      this.#procLazy.delete(proc);
       this.#threadsOf.delete(proc);
       this.#startsOf.delete(proc);
       for (const sp of this.#spares.filter((x) => x.proc === proc)) {
@@ -2080,6 +2086,7 @@ export class ProcessHost {
         try { this.#onMemGone?.(mr.lo, mr.hi - mr.lo, mr.memId ?? 0n, null); } catch {}
       }
       this.#moduleCache.delete(proc);
+      this.#procLazy.delete(proc);
       // Drop the spare record (which holds a strong ref to the process's
       // WebAssembly.Memory and moduleStore) even when no spare Worker is left
       // alive for `proc` (e.g. spares timed out after SPARE_IDLE_MS); otherwise
@@ -2590,6 +2597,7 @@ export class ProcessHost {
         const child = m.child;
         this.#dropSpares(String(pid));
         this.#moduleCache.delete(String(pid));
+        this.#procLazy.delete(String(pid));
         this.#releaseNow(pid, w);
         if (child.mem64 !== undefined && child.mem64 !== !!this.#extra?.mem64) this.#flavourOf.set(Number(pid), child.mem64);
         else this.#flavourOf.delete(Number(pid));
@@ -2607,6 +2615,15 @@ export class ProcessHost {
         if (globalThis.GEX_ATTACH_TRACE) console.error(`[spawn] host got 'thread' for ${key}, taking a Worker (t=${Date.now()})`);
         const before = this.#threadsOf.get(proc);
         if (before !== undefined) this.#threadsOf.set(proc, before + 1);
+        const execGen = m.thread.execGen ?? 0;
+        if (m.thread.lazyInherited?.length) {
+          this.#procLazy.set(proc, { gen: execGen, list: m.thread.lazyInherited });
+        } else {
+          const prevLazy = this.#procLazy.get(proc);
+          if (prevLazy && prevLazy.gen !== execGen) this.#procLazy.delete(proc);
+        }
+        const lazyRec = this.#procLazy.get(proc);
+        const lazyInherited = lazyRec && lazyRec.gen === execGen ? lazyRec.list : undefined;
         const spare = this.#takeSpare(proc, m.thread.execGen);
         if (spare) {
           // The thread goes to the Worker already caught up with its
@@ -2628,9 +2645,9 @@ export class ProcessHost {
           spare.ref.key = key;
           if (logNamed('spare')) console.warn(`[spare] ${key}: on ${spare.key}, ${spare.parked || spare.waiting ? 'ready' : held ? 'still starting' : 'catching up'}`);
           const { tid, ctx, pc, procOpts, cloneAt } = m.thread;
-          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt } });
+          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt, execGen, lazyInherited: spare.parked ? undefined : lazyInherited } });
         } else {
-          this.#threadWorker(pid, key, { kind: 'thread', ...m.thread, park: !this.#foreign(proc) && !!this.#extra?.shared && !(SP_CODE && single.on) });
+          this.#threadWorker(pid, key, { kind: 'thread', ...m.thread, lazyInherited, park: !this.#foreign(proc) && !!this.#extra?.shared && !(SP_CODE && single.on) });
         }
         // The next spares, for a process that starts more than one thread.
         if (before !== undefined) this.#topUpSpares(proc, before);
