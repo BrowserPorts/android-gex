@@ -41,6 +41,16 @@ fn mode_store() -> &'static Mutex<HashMap<(u32, String), u32>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn fileattr_store() -> &'static Mutex<HashMap<(u32, String), (u32, u32)>> {
+    static S: OnceLock<Mutex<HashMap<(u32, String), (u32, u32)>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn verity_store() -> &'static Mutex<HashMap<(u32, String), Vec<u8>>> {
+    static S: OnceLock<Mutex<HashMap<(u32, String), Vec<u8>>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn ro_stat_cache() -> &'static RwLock<HashMap<(u32, String), Result<[u8; STAT_BYTES], Errno>>> {
     static C: OnceLock<RwLock<HashMap<(u32, String), Result<[u8; STAT_BYTES], Errno>>>> = OnceLock::new();
     C.get_or_init(|| RwLock::new(HashMap::new()))
@@ -80,6 +90,25 @@ fn hash_ino(id: u32, rel: &str) -> u64 {
     (h >> 2) | 2
 }
 
+fn probe_host_xattr(fs: &PageFs, rel: &str, name: &str) -> Result<Option<Vec<u8>>, Errno> {
+    let mut tmp = vec![0u8; 4096];
+    let p = abs(rel);
+    match fs.req(GETXATTR).paths(&p, name).call(&mut tmp) {
+        Ok(n) if n <= tmp.len() => {
+            tmp.truncate(n);
+            Ok(Some(tmp))
+        }
+        Ok(n) => {
+            tmp.resize(n, 0);
+            let got = fs.req(GETXATTR).paths(&p, name).call(&mut tmp)?;
+            tmp.truncate(got.min(tmp.len()));
+            Ok(Some(tmp))
+        }
+        Err(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
     const XATTR_CREATE: u32 = 1;
     const XATTR_REPLACE: u32 = 2;
@@ -93,23 +122,18 @@ fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
             let val = match cached {
                 Some(Some(v)) => v,
                 Some(None) => return Err(Errno::ENODATA),
-                None => {
-                    let mut tmp = vec![0u8; 4096];
-                    match fs.req(GETXATTR).paths(&abs(rel), name).call(&mut tmp) {
-                        Ok(n) => {
-                            tmp.truncate(n.min(tmp.len()));
-                            let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
-                            store.entry(key).or_default().insert(name.to_string(), Some(tmp.clone()));
-                            tmp
-                        }
-                        Err(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
-                            let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
-                            store.entry(key).or_default().insert(name.to_string(), None);
-                            return Err(Errno::ENODATA);
-                        }
-                        Err(e) => return Err(e),
+                None => match probe_host_xattr(fs, rel, name)? {
+                    Some(v) => {
+                        let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                        store.entry(key).or_default().insert(name.to_string(), Some(v.clone()));
+                        v
                     }
-                }
+                    None => {
+                        let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                        store.entry(key).or_default().insert(name.to_string(), None);
+                        return Err(Errno::ENODATA);
+                    }
+                },
             };
             if buf.is_empty() {
                 return Ok(val.len());
@@ -121,8 +145,19 @@ fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
             Ok(val.len())
         }
         XattrOp::Set { name, value, flags } => {
+            if fs.readonly {
+                return Err(Errno::EROFS);
+            }
+            let need_probe = flags & (XATTR_CREATE | XATTR_REPLACE) != 0 && {
+                let store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                !store.get(&key).is_some_and(|m| m.contains_key(name))
+            };
+            let probed = if need_probe { Some(probe_host_xattr(fs, rel, name)?) } else { None };
             let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
             let map = store.entry(key).or_default();
+            if let Some(p) = probed {
+                map.entry(name.to_string()).or_insert(p);
+            }
             let exists = matches!(map.get(name), Some(Some(_)));
             if flags & XATTR_CREATE != 0 && exists {
                 return Err(Errno::EEXIST);
@@ -155,8 +190,19 @@ fn page_xattr(fs: &PageFs, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
             Ok(need)
         }
         XattrOp::Remove { name } => {
+            if fs.readonly {
+                return Err(Errno::EROFS);
+            }
+            let need_probe = {
+                let store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
+                !store.get(&key).is_some_and(|m| m.contains_key(name))
+            };
+            let probed = if need_probe { Some(probe_host_xattr(fs, rel, name)?) } else { None };
             let mut store = xattr_store().lock().unwrap_or_else(|e| e.into_inner());
             let map = store.entry(key).or_default();
+            if let Some(p) = probed {
+                map.entry(name.to_string()).or_insert(p);
+            }
             if !matches!(map.get(name), Some(Some(_))) {
                 return Err(Errno::ENODATA);
             }
@@ -554,7 +600,74 @@ impl FileSystem for PageFs {
         "page"
     }
 
+    fn posix_acl(&self) -> bool {
+        true
+    }
+
+    fn verity_get(&self, rel: &str) -> Option<Result<Option<Vec<u8>>, Errno>> {
+        Some((|| {
+            self.metadata(rel)?;
+            let key = (self.id, rel.trim_matches('/').to_string());
+            Ok(verity_store().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned())
+        })())
+    }
+
+    fn verity_set(&self, rel: &str, desc: &[u8]) -> Option<Result<(), Errno>> {
+        Some((|| {
+            if self.readonly {
+                return Err(Errno::EROFS);
+            }
+            self.metadata(rel)?;
+            let key = (self.id, rel.trim_matches('/').to_string());
+            verity_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key, desc.to_vec());
+            Ok(())
+        })())
+    }
+
+    fn fileattr_get(&self, rel: &str) -> Option<Result<(u32, u32), Errno>> {
+        Some((|| {
+            let md = self.metadata(rel)?;
+            let key = (self.id, rel.trim_matches('/').to_string());
+            let (flags, projid) = fileattr_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .copied()
+                .unwrap_or((0, 0));
+            let extents = if matches!(md.file_type, FileType::Regular | FileType::Directory) { 0x0008_0000 } else { 0 };
+            let verity = if md.file_type == FileType::Regular
+                && verity_store().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+            {
+                gex_kernel::fileattr::VERITY
+            } else {
+                0
+            };
+            Ok((flags | extents | verity, projid))
+        })())
+    }
+
+    fn fileattr_set(&self, rel: &str, v: (u32, u32)) -> Option<Result<(), Errno>> {
+        Some((|| {
+            if self.readonly {
+                return Err(Errno::EROFS);
+            }
+            self.metadata(rel)?;
+            let key = (self.id, rel.trim_matches('/').to_string());
+            let stored = (v.0 & !(0x0008_0000 | gex_kernel::fileattr::VERITY), v.1);
+            fileattr_store().lock().unwrap_or_else(|e| e.into_inner()).insert(key, stored);
+            Ok(())
+        })())
+    }
+
     fn open(&self, rel: &str, flags: u64, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let want_write = flags & oflags::ACCMODE != oflags::O_RDONLY || flags & oflags::O_TRUNC != 0;
+        let excl_create = flags & oflags::O_CREAT != 0 && flags & oflags::O_EXCL != 0;
+        if want_write && !excl_create {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            if verity_store().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+                return Err(Errno::EPERM);
+            }
+        }
         let ro_cache_ok = self.readonly
             && (flags & oflags::ACCMODE == oflags::O_RDONLY)
             && (flags & (oflags::O_CREAT | oflags::O_NOFOLLOW | oflags::O_TRUNC) == 0);
@@ -647,6 +760,8 @@ impl FileSystem for PageFs {
         owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         mode_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        fileattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        verity_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         Ok(())
     }
 
@@ -666,6 +781,8 @@ impl FileSystem for PageFs {
         owner_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         mode_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         xattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        fileattr_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        verity_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         Ok(())
     }
 
@@ -673,6 +790,9 @@ impl FileSystem for PageFs {
         self.req(RENAME).paths(&abs(from), &abs(to)).unit()?;
         let from_norm = from.trim_matches('/');
         let to_norm = to.trim_matches('/');
+        if from_norm == to_norm {
+            return Ok(());
+        }
         fn rename_subtree<V>(map: &mut HashMap<(u32, String), V>, fs_id: u32, from_norm: &str, to_norm: &str) {
             let from_prefix = format!("{from_norm}/");
             let to_prefix = format!("{to_norm}/");
@@ -703,6 +823,8 @@ impl FileSystem for PageFs {
         rename_subtree(&mut owner_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
         rename_subtree(&mut mode_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
         rename_subtree(&mut xattr_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
+        rename_subtree(&mut fileattr_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
+        rename_subtree(&mut verity_store().lock().unwrap_or_else(|e| e.into_inner()), self.id, from_norm, to_norm);
         Ok(())
     }
 
@@ -759,6 +881,17 @@ impl FileSystem for PageFs {
     }
 
     fn xattr(&self, rel: &str, op: XattrOp<'_>) -> Result<usize, Errno> {
+        if let XattrOp::Get { name, .. } = &op {
+            let key = (self.id, rel.trim_matches('/').to_string());
+            let cached = xattr_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .is_some_and(|m| m.contains_key(*name));
+            if cached {
+                return page_xattr(self, rel, op);
+            }
+        }
         self.metadata_nofollow(rel)?;
         page_xattr(self, rel, op)
     }
@@ -857,6 +990,10 @@ impl FileHandle for PageFile {
     }
 
     fn truncate(&self, len: u64) -> Result<(), Errno> {
+        let key = (self.fs.id, self.rel.trim_matches('/').to_string());
+        if verity_store().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return Err(Errno::EPERM);
+        }
         let h = if self.h >= 0 { self.h as u32 } else { u32::MAX };
         self.fs.req(TRUNCATE).handle(h).offset(len).paths(&abs(&self.rel), "").unit()?;
         self.meta.lock().unwrap_or_else(|e| e.into_inner()).size = len;

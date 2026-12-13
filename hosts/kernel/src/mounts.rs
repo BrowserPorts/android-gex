@@ -811,6 +811,16 @@ pub extern "C" fn k_mfs_symlink(
     }))
 }
 
+fn resolve_mfs(fs_id: u32, p: String) -> Option<(Arc<dyn FileSystem>, String)> {
+    let fs = fs_at(fs_id)?;
+    if fs_id == 0 {
+        if let Some((m, rel)) = crate::pagefs::find(&p) {
+            return Some((m, rel));
+        }
+    }
+    Some((fs, p))
+}
+
 #[no_mangle]
 pub extern "C" fn k_mfs_link(
     fs_id: u32,
@@ -823,7 +833,16 @@ pub extern "C" fn k_mfs_link(
     let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
     let f = crate::path_of(from, from_len);
     let t = crate::path_of(to, to_len);
-    crate::as_unit(gex_kernel::vfs::tmpfs::at_time(now, || fs.link(&f, &t)))
+    crate::as_unit(gex_kernel::vfs::tmpfs::at_time(now, || {
+        if fs_id == 0 {
+            match (crate::pagefs::find(&f), crate::pagefs::find(&t)) {
+                (Some((mf, rf)), Some((mt, rt))) if Arc::ptr_eq(&mf, &mt) => return mf.link(&rf, &rt),
+                (Some(_), _) | (_, Some(_)) => return Err(Errno::EXDEV),
+                (None, None) => {}
+            }
+        }
+        fs.link(&f, &t)
+    }))
 }
 
 #[no_mangle]
@@ -836,8 +855,7 @@ pub extern "C" fn k_mfs_mksocket(
     uid: u32,
     gid: u32,
 ) -> i32 {
-    let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
-    let p = crate::path_of(path, path_len);
+    let Some((fs, p)) = resolve_mfs(fs_id, crate::path_of(path, path_len)) else { return -Errno::ENOENT.0 };
     crate::as_unit(gex_kernel::vfs::tmpfs::at_time(now, || {
         with_maker(has_maker, uid, gid, || fs.mksocket(&p))
     }))
@@ -856,8 +874,7 @@ pub extern "C" fn k_mfs_mknod(
     uid: u32,
     gid: u32,
 ) -> i32 {
-    let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
-    let p = crate::path_of(path, path_len);
+    let Some((fs, p)) = resolve_mfs(fs_id, crate::path_of(path, path_len)) else { return -Errno::ENOENT.0 };
     crate::as_unit(gex_kernel::vfs::tmpfs::at_time(now, || {
         with_maker(has_maker, uid, gid, || fs.mknod(&p, mode, rdev))
     }))
@@ -865,8 +882,7 @@ pub extern "C" fn k_mfs_mknod(
 
 #[no_mangle]
 pub extern "C" fn k_mfs_set_mtime(fs_id: u32, path: gex_kmem::PAddr, path_len: u32, secs: i64) -> i32 {
-    let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
-    let p = crate::path_of(path, path_len);
+    let Some((fs, p)) = resolve_mfs(fs_id, crate::path_of(path, path_len)) else { return -Errno::ENOENT.0 };
     crate::as_unit(fs.set_mtime(&p, secs))
 }
 
@@ -882,8 +898,7 @@ pub extern "C" fn k_mfs_set_times(
     m_ns: u32,
     now: i64,
 ) -> i32 {
-    let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
-    let p = crate::path_of(path, path_len);
+    let Some((fs, p)) = resolve_mfs(fs_id, crate::path_of(path, path_len)) else { return -Errno::ENOENT.0 };
     crate::as_unit(gex_kernel::vfs::tmpfs::at_time(now, || {
         fs.set_times(&p, remote::time_of(a_s, a_ns), remote::time_of(m_s, m_ns))
     }))
@@ -973,16 +988,17 @@ pub extern "C" fn k_mfs_fileattr(
     projid: u32,
     out: gex_kmem::PAddr,
 ) -> i32 {
-    let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
-    let p = crate::path_of(path, path_len);
+    let Some((target_fs, target_path)) = resolve_mfs(fs_id, crate::path_of(path, path_len)) else {
+        return -Errno::ENOENT.0;
+    };
     if set != 0 {
-        match fs.fileattr_set(&p, (flags, projid)) {
+        match target_fs.fileattr_set(&target_path, (flags, projid)) {
             None => -Errno::ENOSYS.0,
             Some(Ok(())) => 0,
             Some(Err(e)) => -e.0,
         }
     } else {
-        match fs.fileattr_get(&p) {
+        match target_fs.fileattr_get(&target_path) {
             None => -Errno::ENOSYS.0,
             Some(Ok((f, pr))) => {
                 let mut b = [0u8; 8];
@@ -1005,20 +1021,21 @@ pub extern "C" fn k_mfs_verity(
     buf: gex_kmem::PAddr,
     len: u32,
 ) -> i32 {
-    let Some(fs) = fs_at(fs_id) else { return -Errno::ENOENT.0 };
-    let p = crate::path_of(path, path_len);
+    let Some((target_fs, target_path)) = resolve_mfs(fs_id, crate::path_of(path, path_len)) else {
+        return -Errno::ENOENT.0;
+    };
     if set != 0 {
         let mut data = vec![0u8; len.min(1 << 20) as usize];
         if !data.is_empty() {
             unsafe { gex_kmem::pull_checked(data.as_mut_ptr(), buf, data.len() as u32) };
         }
-        match fs.verity_set(&p, &data) {
+        match target_fs.verity_set(&target_path, &data) {
             None => -Errno::ENOSYS.0,
             Some(Ok(())) => 0,
             Some(Err(e)) => -e.0,
         }
     } else {
-        match fs.verity_get(&p) {
+        match target_fs.verity_get(&target_path) {
             None => -Errno::ENOSYS.0,
             Some(Ok(None)) => -1,
             Some(Ok(Some(data))) => {
