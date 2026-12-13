@@ -10428,7 +10428,15 @@ fn park_until_ready() {
     if unsafe { k_present() } == 0 || unsafe { k_snap_pending() } != 0 || waitq::wants_page() != Some(false) {
         return;
     }
-    waitq::park();
+    let cap_ns = if frames_stay() || crate::vfork::active() || crate::cgen::provider_callout_open() {
+        0
+    } else {
+        waitq::idle_giveback_ns()
+    };
+    let (r, cap_bound, elapsed_ms) = waitq::park_capped(cap_ns);
+    if cap_bound && r == 2 {
+        waitq::set_idle_gave_back_ms(elapsed_ms);
+    }
 }
 
 /// Sleep on this Worker's wait slot until a notify on something its thread
@@ -10448,6 +10456,20 @@ pub extern "C" fn gex_park(_max_ms: u32) -> i32 {
         return 1;
     }
     waitq::park()
+}
+
+/// Like [`gex_park`], but caps an open-ended wait at `max_ms` milliseconds
+/// when `max_ms > 0` (used for the one-shot second-chance eviction sweep /
+/// hibernation grace timer in `waitPaused`).
+#[no_mangle]
+pub extern "C" fn gex_park_capped_ms(max_ms: u32) -> i32 {
+    if unsafe { k_present() } == 0 {
+        return -1;
+    }
+    if !waitq::waiting_here() {
+        return 1;
+    }
+    waitq::park_capped(max_ms as u64 * 1_000_000).0
 }
 
 /// How long, at most `max_ms`, this Worker's waiting thread may sleep before
@@ -11858,6 +11880,9 @@ fn syscall_entry(ctx: i32, pc: i64) {
         if picked == 2 {
             park_until_ready();
             picked = schedule();
+            if picked != 2 {
+                waitq::set_idle_gave_back_ms(0);
+            }
         }
         // When the thread that carried on is the one that made this call, and
         // resumes at the instruction after its `svc` (the bottom of this
@@ -14507,6 +14532,104 @@ pub extern "C" fn gex_thread_park() -> i32 {
     SNAP_CARRY.with(|c| c.set(false));
     cgen::park_reset();
     1
+}
+
+/// Detach this Worker from its currently-blocked guest thread so the Worker
+/// can terminate while the guest thread hibernates in shared memory. Leaves
+/// the guest thread's ctx slot and kernel wait-queue registrations intact,
+/// drops Worker-local `WAIT` `Arc<FileHandle>` clones without unregistering,
+/// and promises one shim slot for the future resuming Worker (`#promise = true`).
+/// Returns 1 on success, or <= 0 if the Worker cannot detach safely.
+#[no_mangle]
+pub extern "C" fn gex_hibernate_detach() -> i32 {
+    #[cfg(feature = "shared-memory")]
+    if DEPTH.with(|d| d.get()) != 0 {
+        return -1;
+    }
+    let why = if exited() {
+        -2
+    } else if thread_gone() {
+        -3
+    } else if vfork::active() {
+        -4
+    } else if EXEC_AWAY.with(|c| c.get().is_some()) {
+        -5
+    } else if JIT_HELD.with(|g| g.borrow().is_some()) {
+        -6
+    } else if HOLDING.with(|h| !h.borrow().is_empty()) {
+        -7
+    } else if !cgen::park_clear() {
+        -8
+    } else if !waitq::waiting_here() {
+        -9
+    } else {
+        0
+    };
+    if why != 0 {
+        return why;
+    }
+    #[cfg(feature = "shared-memory")]
+    PROMISED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    waitq::detach_for_hibernate();
+    CURRENT.with(|c| c.set(0));
+    MY_CTX.with(|c| c.set(0));
+    MY_TID.with(|c| c.set(0));
+    usage::bind(0);
+    MY_RUN.with(|c| *c.borrow_mut() = None);
+    sigs::unbind();
+    ctx_addr_set(0);
+    FIRST_PICK.with(|c| *c.borrow_mut() = None);
+    SCHED_OVER.with(|c| c.set(false));
+    CLAIMED_THREAD.with(|c| c.set((0, 0)));
+    set_resume_none();
+    set_resume_ctx_none();
+    PAUSED.with(|c| c.set(0));
+    AFTER_TRAP_CTX.with(|c| c.set(0));
+    MAKE_AGAIN.with(|c| c.set(None));
+    NATIVE_LEFT.with(|c| c.set(false));
+    IN_PROVIDER.with(|c| c.set(false));
+    IN_SYSCALL.with(|c| c.set(false));
+    NO_LEAVE.with(|c| c.set(false));
+    CALLOUT_GUARD.with(|c| c.set((0, false, u64::MAX)));
+    FAR_NEXT.with(|c| c.set((0, 0)));
+    WOW64_WAITS.with(|c| c.set(0));
+    SNAP_CARRY.with(|c| c.set(false));
+    cgen::park_reset();
+    1
+}
+
+/// Bind a respawned Worker to a hibernated blocked thread `tid` of generation
+/// `exec_gen`. Returns `0` if the process exited, `exec_gen` changed, `tid` is
+/// missing, or `gone` is set (marking `halted` as `gex_adopt_thread` does);
+/// otherwise preserves the thread's blocked state (`waiting`, `blocked_on`,
+/// `owed`, `pc`), binds this Worker to it, and returns `r.pc`.
+#[no_mangle]
+pub extern "C" fn gex_resume_thread(tid: i32, exec_gen: u32) -> i64 {
+    phase(9);
+    usage::worker_start();
+    if exited() || gex_exec_gen() != exec_gen {
+        return 0;
+    }
+    let Some(home) = sigs::home() else { return 0 };
+    let table = home.table();
+    let Some(i) = table.position(tid) else {
+        return 0;
+    };
+    if table[i].gone().load(std::sync::atomic::Ordering::SeqCst) {
+        table[i].halted().store(true, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
+    let entry_pc = {
+        let r = table[i].run();
+        if matches!(r.waiting, Waiting::Exited) {
+            return 0;
+        }
+        r.pc
+    };
+    SNAP_CARRY.with(|c| c.set(false));
+    CURRENT.with(|c| c.set(i));
+    bind_free(i);
+    entry_pc as i64
 }
 
 /// Unregister this Worker's wait slot before parking for a session snapshot so

@@ -2654,29 +2654,41 @@ export class Gex {
         // In the single build a promise (the compositor's Mesa runs in this
         // realm), so the import suspends; never from a nested call-out.
         // `ring` is an f64, whole in a 64-bit memory (gl.rs).
-        gl_submit: (SP_CODE && single.on) ? new WebAssembly.Suspending((ring) =>
-          (this.#gl
+        gl_submit: (SP_CODE && single.on) ? new WebAssembly.Suspending((ring) => {
+          this.#usedGpu = true;
+          return this.#gl
             ? this.#gl.submit(this.#memory, ring, this.wlToken(), false, this.#glWaitNote)
-            : -1))
-          : (ring) =>
-            (this.#gl
+            : -1;
+        })
+          : (ring) => {
+            this.#usedGpu = true;
+            return this.#gl
               ? this.#gl.submit(this.#memory, ring, this.wlToken(), false, this.#glWaitNote)
-              : -1),
+              : -1;
+          },
         // The same, not waited for (a frame's last batch): the copy is taken
         // and the guest draws on; the next submit waits for this one, and
         // says how long through `gex_gl_note_wait_ns`.
-        gl_submit_async: (SP_CODE && single.on) ? new WebAssembly.Suspending((ring) =>
-          (this.#gl
+        gl_submit_async: (SP_CODE && single.on) ? new WebAssembly.Suspending((ring) => {
+          this.#usedGpu = true;
+          return this.#gl
             ? this.#gl.submit(this.#memory, ring, this.wlToken(), true, this.#glWaitNote)
-            : -1))
-          : (ring) =>
-            (this.#gl
+            : -1;
+        })
+          : (ring) => {
+            this.#usedGpu = true;
+            return this.#gl
               ? this.#gl.submit(this.#memory, ring, this.wlToken(), true, this.#glWaitNote)
-              : -1),
-        gfxstream_open: (name, len) =>
-          (this.#gfxstream ? this.#gfxstream.open(this.#memory, name, len) : 0),
-        gfxstream_write: (handle, buf, len) =>
-          (this.#gfxstream ? this.#gfxstream.write(this.#memory, handle, buf, len) : -5),
+              : -1;
+          },
+        gfxstream_open: (name, len) => {
+          this.#usedGpu = true;
+          return this.#gfxstream ? this.#gfxstream.open(this.#memory, name, len) : 0;
+        },
+        gfxstream_write: (handle, buf, len) => {
+          this.#usedGpu = true;
+          return this.#gfxstream ? this.#gfxstream.write(this.#memory, handle, buf, len) : -5;
+        },
         gfxstream_read: (handle, buf, len) =>
           (this.#gfxstream ? this.#gfxstream.read(this.#memory, handle, buf, len) : -5),
         gfxstream_poll: (handle) =>
@@ -4916,6 +4928,51 @@ export class Gex {
     }
     thread.spareSaid?.();
     return { entry, ctx: Number(thread.ctx) };
+  }
+
+  /** Resume a hibernated thread in a fresh Worker (`ProcessHost` hibernation).
+   *  Re-claims the shim slot promised by `gex_hibernate_detach`, clears any
+   *  stale kernel wait-queue registrations for `prevSlot`, binds via
+   *  `gex_resume_thread`, adopts inherited dense modules, and enters `run`
+   *  with `blocked: true` so `gex_wake` completes or re-parks the wait. */
+  async resumeThread(shimWasm, guestWasm, thread) {
+    this.#threaded();
+    this.#threadTid = thread.tid;
+    this.#cloneAt = thread.cloneAt;
+    this.#promise = true;
+    this.#ranGuestSinceResume = false;
+    this.#hibernateBackoff = thread.backoff ?? 1;
+    this.#hibernateSuppressed = !!thread.noHibernateUntilRun;
+    await this.attach(shimWasm, guestWasm, { devices: false });
+    const e = this.#shim.exports;
+    if (thread.prevQueues?.length && thread.prevSlot > 0 && e.gex_wait_clear_queue) {
+      for (let i = 0; i < thread.prevQueues.length; i++) {
+        e.gex_wait_clear_queue(thread.prevQueues[i] >>> 0, thread.prevSlot >>> 0);
+      }
+    }
+    const gen = (thread.execGen ?? 0) >>> 0;
+    const entry = e.gex_resume_thread ? e.gex_resume_thread(thread.tid, gen) : 0n;
+    this.adoptGen = e.gex_exec_gen?.() ?? gen;
+    this.#execGen = this.#committedExecGen();
+    if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true, blocked: false };
+    if (thread.lazyInherited?.length && !this.#lazyInherited.length && (thread.execGen ?? this.adoptGen) === this.adoptGen) {
+      this.#lazyInherited = thread.lazyInherited.map(([mod, need, denseBase, denseSpan]) => ({
+        mod,
+        need,
+        inst: null,
+        denseBase,
+        denseSpan,
+      }));
+      this.#lazyDenseIndex = null;
+      this.#lazySentGen = this.adoptGen;
+    }
+    if (thread.procOpts) this.#opts = { ...thread.procOpts };
+    if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
+    const pr = Number(thread.parkReport ?? thread.procOpts?.parkReport ?? globalThis.GEX_PARK_REPORT ?? globalThis.process?.env?.GEX_PARK_REPORT ?? 0);
+    if (pr > 0) e.gex_set_park_report?.(pr >>> 0);
+    await this.#catchUp();
+    this.#cgenCatchUp();
+    return { entry, ctx: Number(thread.ctx), gone: false, blocked: true };
   }
 
   /** A thread of a restored session snapshot (`ProcessHost.restore`), in
@@ -9485,6 +9542,7 @@ export class Gex {
     this.#ws = logNamed('waits') ? this.#wsStart() : false;
     // Units for what booting mapped (the exe, ntdll), before the guest runs.
     this.#cgenServe();
+    this.#initIdleGiveback(this.#shim.exports);
     // From here this Worker runs its thread: a Wine PE module the process
     // installs from now on waits for this thread's first call into it
     // (`#lateDefer`).
@@ -9499,8 +9557,43 @@ export class Gex {
     const waitPaused = async (e) => {
       let woke = 0;
       const ws = this.#ws, wt = ws ? performance.now() : 0, wk = ws ? (e.gex_wait_code?.(ctx) ?? -1) : 0;
+      let gaveBackMs = e.gex_idle_gave_back?.() | 0;
+      let idleSince = performance.now();
       let snap = this.#netSnap();
       const SNAP_WAKE = Symbol('snapWake');
+      const tryHibernate = () => {
+        if (this.#threadTid === 0 || this.#hibernateSuppressed) return null;
+        const hibMs = this.#hibernateThresholdMs();
+        if (!hibMs || performance.now() - idleSince < hibMs) return null;
+        if (this.#usedGpu || (this.#net && !this.#netShared)) return null;
+        if ((SP_CODE && single.on) || this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return null;
+        if (e.gex_exited?.() || (e.gex_exec_gen?.() ?? 0) !== this.adoptGen) return null;
+        const deadlineMs = e.gex_hibernate_deadline_ms?.() ?? -1;
+        if (deadlineMs < 0 || (deadlineMs > 0 && deadlineMs < 2 * hibMs)) return null;
+        const slot = e.gex_wait_slot?.() ?? -1;
+        if (slot <= 0) return null;
+        const seq = e.gex_wait_seq?.() | 0;
+        const qn = e.gex_wait_queue_count?.() >>> 0;
+        const queues = new Uint32Array(qn);
+        for (let i = 0; i < qn; i++) queues[i] = e.gex_wait_queue_at(i) >>> 0;
+        if (e.gex_hibernate_detach?.() !== 1) return null;
+        return {
+          hibernate: {
+            tid: this.#threadTid,
+            ctx,
+            pc,
+            slot,
+            seq,
+            queues,
+            deadlineMs,
+            execGen: this.adoptGen,
+            cloneAt: this.#cloneAt,
+            procOpts: this.#opts,
+            ranGuest: this.#ranGuestSinceResume,
+            backoff: this.#hibernateBackoff,
+          },
+        };
+      };
       while (e.gex_paused_for_net() || e.gex_paused_for_input()) {
         if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
         if (!this.#vfork.length && !this.#snapRec && this.#kernel?.k_snap_pending?.()) {
@@ -9530,7 +9623,45 @@ export class Gex {
             await new Promise((r) => setTimeout(r, 1));
           }
         } else {
-          if ((SP_CODE && single.on) ? (await this.#parkP(20)) < 0 : (e.gex_paused_for_host() || (this.#maybeParkGc(), e.gex_park(20) < 0))) {
+          const gb = gaveBackMs || (e.gex_idle_gave_back?.() | 0);
+          gaveBackMs = 0;
+          if (gb > 0) {
+            idleSince = Math.min(idleSince, performance.now() - gb);
+            this.#reapDead();
+            this.#evictColdDense(true);
+            this.#maybeParkGc(true);
+          } else if (this.#evictStash.size) {
+            this.#evictColdDense(false);
+          }
+          const hib = tryHibernate();
+          if (hib) return hib;
+          let capMs = this.#evictStash.size ? this.#nextEvictSweepMs() : 0;
+          if (this.#threadTid !== 0 && !this.#hibernateSuppressed && !this.#usedGpu && !(this.#net && !this.#netShared)) {
+            const hibMs = this.#hibernateThresholdMs();
+            if (hibMs > 0) {
+              let elapsed = performance.now() - idleSince;
+              if (elapsed >= hibMs) {
+                // Ineligible right now (e.g. transient callout, snapshot, or detach refusal):
+                // reset `idleSince` and schedule one more check after a full `hibMs` interval.
+                idleSince = performance.now();
+                elapsed = 0;
+              }
+              const dl = e.gex_hibernate_deadline_ms?.() ?? -1;
+              if (dl === 0 || dl >= 2 * hibMs) {
+                const rem = Math.max(100, Math.ceil(hibMs - elapsed));
+                capMs = capMs > 0 ? Math.min(capMs, rem) : rem;
+              }
+            }
+          }
+          const parkOnce = () => {
+            if (e.gex_paused_for_host()) return true;
+            this.#maybeParkGc(false);
+            const r = capMs > 0 && e.gex_park_capped_ms
+              ? e.gex_park_capped_ms(capMs)
+              : e.gex_park(20);
+            return r < 0;
+          };
+          if ((SP_CODE && single.on) ? (await this.#parkP(20)) < 0 : parkOnce()) {
             const onLoop = !!e.gex_paused_for_host();
             this.#netTurns = onLoop ? this.#netTurns + 1 : 0;
             if (onLoop && e.gex_wait_bound_ms && e.gex_wait_word?.()) {
@@ -9590,6 +9721,7 @@ export class Gex {
         if (wakeCtx !== 0) ctx = wakeCtx;
       } else if (e.gex_paused_for_net() || e.gex_paused_for_input()) {
         const w = await waitPaused(e);
+        if ('hibernate' in w) return w;
         if ('exit' in w) return w.exit;
         pc = w.pc;
         ctx = w.ctx;
@@ -9620,6 +9752,9 @@ export class Gex {
           break;
         }
       }
+      this.#ranGuestSinceResume = true;
+      this.#hibernateBackoff = 1;
+      this.#hibernateSuppressed = false;
       try {
         // Address zero is never a guest instruction: entering there is how a
         // lost resume address shows up, far from whatever forgot to set it.
@@ -9998,6 +10133,7 @@ export class Gex {
         // loop matters: one event-loop turn is no promise the wait is over.
         if (e.gex_paused_for_net() || e.gex_paused_for_input()) {
           const w = await waitPaused(e);
+          if ('hibernate' in w) return w;
           if ('exit' in w) return w.exit;
           pc = w.pc;
           ctx = w.ctx;
@@ -10264,6 +10400,8 @@ export class Gex {
     this.#lazyDenseIndex = null;
     this.#lazySentGen = -1;
     this.#compiled = [];
+    this.#evictStash.clear();
+    this.#lastWant = 0;
     for (const k of this.#sharedModules.keys()) {
       if (!/^(?:u|wasm|cgen|cgenfile|cold|late|plan):/.test(k)) this.#sharedModules.delete(k);
     }
@@ -11340,11 +11478,45 @@ export class Gex {
 
   #lastParkGcAt = 0;
   #lastParkGcInstalls = 0;
+  #idleGivebackMs = 0;
+  #usedGpu = false;
+  #ranGuestSinceResume = false;
+  #hibernateBackoff = 1;
+  #hibernateSuppressed = false;
+
+  #hibernateThresholdMs() {
+    if ((SP_CODE && single.on) || denseArg(this.#opts, this.#dense) !== 1) return 0;
+    const raw = globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
+    if (raw === undefined) return 0;
+    const ms = Number(raw);
+    return ms > 0 && Number.isFinite(ms) ? ms * this.#hibernateBackoff : 0;
+  }
+
+  /** Configure the idle give-back period so Workers parked inside a wasm
+   *  syscall return to JS `waitPaused` once after `GEX_IDLE_GIVEBACK_MS`
+   *  (default 30s in dense mode; 0 disables). */
+  #initIdleGiveback(e) {
+    if (!e?.gex_set_idle_giveback_ms) return;
+    if ((SP_CODE && single.on) || denseArg(this.#opts, this.#dense) !== 1) {
+      this.#idleGivebackMs = 0;
+      e.gex_set_idle_giveback_ms(0);
+      return;
+    }
+    const raw = globalThis.GEX_IDLE_GIVEBACK_MS ?? globalThis.process?.env?.GEX_IDLE_GIVEBACK_MS;
+    let ms = raw === undefined ? 30000 : Number(raw);
+    const hibBaseRaw = globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
+    const hibBase = hibBaseRaw === undefined ? 0 : Number(hibBaseRaw);
+    if (hibBase > 0 && Number.isFinite(hibBase) && (ms <= 0 || hibBase < ms)) ms = hibBase;
+    this.#idleGivebackMs = ms > 0 && Number.isFinite(ms) ? (ms >>> 0) : 0;
+    e.gex_set_idle_giveback_ms(this.#idleGivebackMs);
+  }
+
   /** Rate-limited major GC for Workers that installed modules and are about to
    *  park so V8's memory reducer does not leave bloated heaps stranded while
    *  blocked inside `memory.atomic.wait`. */
-  #maybeParkGc() {
-    if (this.#installs - this.#lastParkGcInstalls < 32) return;
+  #maybeParkGc(gaveBack = false) {
+    const delta = this.#installs - this.#lastParkGcInstalls;
+    if (gaveBack ? delta < 1 : delta < 32) return;
     if (globalThis.process?.env?.GEX_WORKER_GC === '0' || typeof globalThis.gc !== 'function') return;
     const now = performance.now();
     if (now - this.#lastParkGcAt < 30000) return;
@@ -11755,11 +11927,13 @@ export class Gex {
       : (ds && ds.byteLength >= 4 ? new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true) : undefined);
     this.#dropPreExecModules();
     if (this.#committedExecGen() !== preExecGen) return null;
-    this.#compiled.push({
+    const compiledRec = {
       mod,
       need,
       denseBase,
-    });
+      pureDense: false,
+    };
+    this.#compiled.push(compiledRec);
     const imports = { ...this.#imports };
     for (let i = 0; i < tables.length; i++) imports[TABLE_NAMES[i]] = tables[i];
     // A runtime module imports its dense base (gex_emit::dense::GLOBAL)
@@ -11846,9 +12020,11 @@ export class Gex {
     }
     // A module of the other mode: its `enter` is where this thread's loops go
     // in while its CS names that mode (`#enterOf`).
+    let wroteAlt = false;
     if (altDir && this.#altEnterDir !== altDir && WebAssembly.Module.imports(mod).some((i) => i.name === 'alt_dir')) {
       this.#altEnter = inst.exports.enter;
       this.#altEnterDir = altDir;
+      wroteAlt = true;
     }
     // Write the module's blocks into the tables. Its element segments are
     // passive, so instantiating wrote nothing -- deliberate, because a module
@@ -11864,8 +12040,10 @@ export class Gex {
     // passive exports `gexfillat` and is deferred. A runtime unit has active
     // segments and is filled here -- it exists because a branch missed on it,
     // so deferring would only guarantee a second miss.
+    let pushedUnfilled = false;
     if (typeof inst.exports[FILL_AT] === 'function') {
       this.#unfilled.unshift(inst);
+      pushedUnfilled = true;
       // Tell the shim there is now something worth asking for: until a module
       // is deferred, the miss path must not spend a trap per page on a host
       // with nothing to give.
@@ -11878,6 +12056,8 @@ export class Gex {
       // the image, 355 for libc), and guessing left segments unwritten.
       for (let seg = 0; inst.exports[FILL](seg); seg++);
     }
+    const hasClassic = needs.some((n, t) => n > 0 && !this.#denseTable(t));
+    compiledRec.pureDense = !!(ds && !wroteAlt && !pushedUnfilled && !hasClassic);
     P.push(performance.now());
     this.#installSplit = P;
     // The instance, so the caller can remember which library it belongs to.
@@ -12354,7 +12534,19 @@ export class Gex {
     const e = this.#shim.exports;
     const d = e.gex_dense_want ? e.gex_dense_want() >>> 0 : 0;
     if (!d) return;
+    this.#lastWant = d;
     this.#denseAsks++;
+    if (this.#evictStash.size) {
+      const b = this.#guest?.exports?.blocks;
+      for (const [base, st] of this.#evictStash) {
+        if (d >= base && d < base + st.span) {
+          if (b) for (let k = 0; k < st.fns.length; k++) b.set(base + k, st.fns[k]);
+          this.#evictStash.delete(base);
+          this.#denseRestored++;
+          return;
+        }
+      }
+    }
     const i = e.gex_dense_owner(d);
     if (i < 0) {
       const lazy = this.#findLazyInherited(d);
@@ -12376,6 +12568,7 @@ export class Gex {
     const byteLen = bytes.length;
     const t0 = performance.now();
     const c0 = this.#compileMs, i0 = this.#instantiateMs, g0 = this.#growMs;
+    const beforeLen = this.#compiled.length;
     let key, cached;
     try {
       key = this.#registryKey(i, bytes);
@@ -12385,8 +12578,17 @@ export class Gex {
       detachBytes(bytes);
     }
     this.#denseCatchUps++;
+    const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+    const span = e.gex_registry_dense_n ? (e.gex_registry_dense_n(i) >>> 0) : 0;
+    if (rec && rec.pureDense && rec.denseBase !== undefined && span > 0) {
+      rec.denseSpan = span;
+      rec.reg = i;
+      rec.regEpoch = this.#registryEpoch;
+      rec.key = key;
+      rec.evictable = true;
+    }
     if (!cached) {
-      const mod = this.#compiled[this.#compiled.length - 1]?.mod;
+      const mod = rec?.mod;
       if (mod && key) {
         this.#sharedModules.set(key, mod);
         this.#deadKeys.delete(key);
@@ -12419,6 +12621,94 @@ export class Gex {
   /** Dense modules a miss instantiated here, and the misses that asked. */
   #denseCatchUps = 0;
   #denseAsks = 0;
+  /** Last `gex_dense_want()` index seen here (protects `TRIED` from eviction). */
+  #lastWant = 0;
+  /** Second-chance cold dense eviction stash: `denseBase -> { span, fns, key, markedAt }`. */
+  #evictStash = new Map();
+  #denseEvicted = 0;
+  #denseRestored = 0;
+
+  /** Milliseconds until the oldest stashed module is eligible for sweep. */
+  #nextEvictSweepMs() {
+    let oldest = Infinity;
+    for (const st of this.#evictStash.values()) {
+      if (st.markedAt < oldest) oldest = st.markedAt;
+    }
+    if (!Number.isFinite(oldest)) return 0;
+    const rem = 60000 - (performance.now() - oldest);
+    return rem <= 0 ? 1000 : Math.ceil(rem);
+  }
+
+  /** Two-pass second-chance eviction of cold pure-dense registry modules on
+   *  idle thread Workers (`#threadTid !== 0`). Pass 1 stashes `blocks` entries
+   *  and resets them to the miss stub (a re-miss restores in microseconds with
+   *  no compile/instantiate); Pass 2 drops stashed modules untouched for >=60s
+   *  so V8 frees their instances and trusted tables. */
+  #evictColdDense(mark = true) {
+    if (this.#threadTid === 0) return 0;
+    if (denseArg(this.#opts, this.#dense) !== 1) return 0;
+    if (SP_CODE && single.on) return 0;
+    if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return 0;
+    if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
+    const b = this.#guest?.exports?.blocks;
+    if (!b) return 0;
+    const stub = b.get(0);
+    const now = performance.now();
+    // Pass 2: sweep modules stashed >= 60s ago without a re-miss.
+    const sweptBases = new Set();
+    const sweptKeys = new Set();
+    for (const [base, st] of this.#evictStash) {
+      if (now - st.markedAt < 60000) continue;
+      this.#evictStash.delete(base);
+      sweptBases.add(base);
+      if (st.key) sweptKeys.add(st.key);
+    }
+    let swept = 0;
+    if (sweptBases.size) {
+      this.#compiled = this.#compiled.filter((c) => {
+        if (!c.evictable || c.denseBase === undefined || !sweptBases.has(c.denseBase)) return true;
+        swept++;
+        return false;
+      });
+      for (const k of sweptKeys) this.#sharedModules.delete(k);
+      this.#denseEvicted += swept;
+    }
+    if (mark) {
+      // Pass 1: mark cold evictable dense modules not yet stashed (only on idle give-back).
+      const lw = this.#lastWant;
+      const curEpoch = this.#registryEpoch;
+      for (const c of this.#compiled) {
+        if (!c.evictable || c.denseBase === undefined || !c.denseSpan) continue;
+        const base = c.denseBase, span = c.denseSpan;
+        if (this.#evictStash.has(base)) continue;
+        if (lw >= base && lw < base + span) continue;
+        if (c.regEpoch !== curEpoch) continue;
+        if (base + span > b.length) continue;
+        let watched = false;
+        if (this.#entryWatch.size) {
+          for (let k = 0; k < span; k++) {
+            if (this.#entryWatch.has(base + k)) { watched = true; break; }
+          }
+        }
+        if (watched) continue;
+        this.#rowMemo = null;
+        const r = this.#registryRow(c.reg);
+        if (!r.len || (!r.ext && !r.ptr) || (r.ext && !this.#moduleStore)) continue;
+        const fns = new Array(span);
+        for (let k = 0; k < span; k++) {
+          fns[k] = b.get(base + k);
+          b.set(base + k, stub);
+        }
+        this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now });
+      }
+    }
+    if (swept >= 32 && globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function') {
+      this.#lastParkGcAt = now;
+      this.#lastParkGcInstalls = this.#installs;
+      globalThis.gc();
+    }
+    return swept;
+  }
   /** Their instantiate time in this Worker: the total, and the longest one
    *  (a dispatch waits for it, whichever thread it is). */
   #denseFillMs = 0;
@@ -12573,6 +12863,7 @@ export class Gex {
       const base = e.gex_dense_dead_at(this.#deadSeen, 0) >>> 0;
       const count = e.gex_dense_dead_at(this.#deadSeen, 1) >>> 0;
       dead.add(base);
+      this.#evictStash.delete(base);
       if (b) for (let i = base, end = Math.min(base + count, b.length); i < end; i++) b.set(i, stub);
     }
     const mods = new Set();

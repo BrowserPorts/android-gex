@@ -1466,7 +1466,13 @@ async function handle(msg) {
           return new Promise((r) => { spareWaiter = r; });
         };
       }
-      ({ entry, ctx, gone, blocked: startBlocked = false } = await (isSnap ? gex.snapThread(msg.shim, msg.guest, msg) : gex.adoptThread(msg.shim, msg.guest, msg)));
+      ({ entry, ctx, gone, blocked: startBlocked = false } = await (
+        msg.hibernateResume
+          ? gex.resumeThread(msg.shim, msg.guest, msg)
+          : isSnap
+            ? gex.snapThread(msg.shim, msg.guest, msg)
+            : gex.adoptThread(msg.shim, msg.guest, msg)
+      ));
       if (isSnap) {
         // The process's other threads came back in Workers of their own
         // (`ProcessHost.restore`), not through this one's `spawnThread`:
@@ -1720,6 +1726,23 @@ async function handle(msg) {
       } catch {}
     }
     let status = gone ? 0 : await gex.run(entry, ctx, { blocked: startBlocked });
+    if (status && typeof status === 'object' && status.hibernate) {
+      gex.close?.();
+      gex.releaseWorker?.(false, false);
+      port.post({
+        kind: 'hibernate',
+        hib: {
+          ...status.hibernate,
+          memory: gex.memory,
+          moduleStore: msg.moduleStore,
+          compat: msg.compat,
+          mem64: msg.mem64,
+          park: msg.park,
+          parkReport: msg.parkReport,
+        },
+      });
+      return;
+    }
     // A thread that ended while its process runs on as the same program:
     // its Worker waits for one of the process's next threads, as a spare
     // does, if the host keeps it (`park`, answered by `spareGo`), and runs
@@ -1748,6 +1771,23 @@ async function handle(msg) {
         gex.memory.grow(0n);
       }
       status = await gex.run(entry, ctx);
+      if (status && typeof status === 'object' && status.hibernate) {
+        gex.close?.();
+        gex.releaseWorker?.(false, false);
+        port.post({
+          kind: 'hibernate',
+          hib: {
+            ...status.hibernate,
+            memory: gex.memory,
+            moduleStore: msg.moduleStore,
+            compat: msg.compat,
+            mem64: msg.mem64,
+            park: msg.park,
+            parkReport: msg.parkReport,
+          },
+        });
+        return;
+      }
     }
     // The process's exec went to another Worker (a program of the other
     // memory flavour, lib.rs `exec_away`): this one ends, the process does

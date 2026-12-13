@@ -1804,7 +1804,7 @@ const logMemCensus = () => {
     if (process.platform !== 'linux') {
       process.stderr.write(
         `[census] rss=${mib(mu.rss)}M heap=${mib(mu.heapUsed)}M ext=${mib(mu.external)}M ab=${mib(mu.arrayBuffers)}M `
-        + `workers=${ws.total} spares=${ws.spares} warm=${ws.warm}\n`,
+        + `workers=${ws.total} hib=${ws.hib ?? 0} spares=${ws.spares} warm=${ws.warm}\n`,
       );
       return;
     }
@@ -1883,7 +1883,7 @@ const logMemCensus = () => {
       + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S wasmCode=${kbM(wasmCodeKb)}M `
       + `v8Anon=${kbM(v8AnonKb)}M(heap=${kbM(v8HeapKb)},256k=${kbM(v8P256Kb)},mid=${kbM(v8MidKb)},big=${kbM(v8BigKb)},sm=${kbM(v8SmallKb)}) `
       + `file=${kbM(fileKb)}M${miStr}${trimStr}${modStr} | `
-      + `workers=${ws.total} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
+      + `workers=${ws.total} hib=${ws.hib ?? 0} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
       + (top ? `[census] top: ${top}\n` : ''),
     );
   } catch (err) {

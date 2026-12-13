@@ -76,6 +76,38 @@ pub extern "C" fn gex_set_park_report(secs: u32) {
     PARK_REPORT_NS.store(secs as u64 * 1_000_000_000, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Optional idle give-back period (`gex_set_idle_giveback_ms`): caps
+/// `park_until_ready()` so threads parked inside a wasm syscall yield back to
+/// JS `waitPaused` after `ms` milliseconds, letting parked-Worker GC, cold
+/// dense eviction, and thread hibernation run. 0 (the default): off.
+static IDLE_GIVEBACK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Set to the elapsed milliseconds (`> 0`) when `park_until_ready()` timed
+    /// out on `IDLE_GIVEBACK_NS` (and the cap was the binding limit); cleared
+    /// if the subsequent `schedule()` resumes the thread, or when JS reads it
+    /// via `gex_idle_gave_back()`.
+    static IDLE_GAVE_BACK_MS: Cell<i32> = const { Cell::new(0) };
+}
+
+#[no_mangle]
+pub extern "C" fn gex_set_idle_giveback_ms(ms: u32) {
+    IDLE_GIVEBACK_NS.store(ms as u64 * 1_000_000, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn gex_idle_gave_back() -> i32 {
+    IDLE_GAVE_BACK_MS.with(|f| f.replace(0))
+}
+
+pub(crate) fn idle_giveback_ns() -> u64 {
+    IDLE_GIVEBACK_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_idle_gave_back_ms(ms: i32) {
+    IDLE_GAVE_BACK_MS.with(|f| f.set(ms));
+}
+
 /// This Worker's slot. The slot is the Worker's kernel stack's number, so
 /// it lives exactly as long as the Worker and needs no freeing.
 pub(crate) fn slot() -> i32 {
@@ -487,11 +519,25 @@ pub(crate) fn park_frozen(freeze_q: u32, proc_q: u32) {
 /// Park this Worker on its slot: until a notify, or `park_ns`. Returns the
 /// wait instruction's answer (0 woken, 1 moved already, 2 timed out).
 pub(crate) fn park() -> i32 {
+    park_capped(0).0
+}
+
+/// Like [`park`], but when `cap_ns > 0` caps the wait at `cap_ns` (used only
+/// by `park_until_ready` for idle give-back and `gex_park_capped_ms`;
+/// `gex_park` stays open-ended). Returns `(result, cap_bound, elapsed_ms)`
+/// where `cap_bound` is true only when `cap_ns` was actually the binding limit.
+pub(crate) fn park_capped(cap_ns: u64) -> (i32, bool, i32) {
     if unsafe { crate::k_present() != 0 && crate::k_snap_pending() != 0 } {
-        return 1;
+        return (1, false, 0);
     }
     let now = turn_now();
-    let ns = park_ns(now).map_or(-1, |n| n as i64);
+    let raw = park_ns(now);
+    let cap_bound = cap_ns > 0 && raw.is_none_or(|n| n >= cap_ns);
+    let ns = if cap_bound {
+        cap_ns as i64
+    } else {
+        raw.map_or(-1, |n| n as i64)
+    };
     let seq = SEQ.with(|q| q.get());
     let t = split_begin();
     let freezing = crate::cgroup_any_freezing();
@@ -504,8 +550,14 @@ pub(crate) fn park() -> i32 {
     }
     split_end(t, r);
     stale_now();
+    let elapsed_ms = if cap_bound && r == 2 {
+        let dt_ns = turn_now().saturating_sub(now);
+        ((dt_ns / 1_000_000).clamp(1, i32::MAX as u64)) as i32
+    } else {
+        0
+    };
     crate::check_cgroup_freeze();
-    r
+    (r, cap_bound, elapsed_ms)
 }
 
 /// The wait split (`GEX_LOG=waits`, gex.mjs `#wsSay`): whether it is on,
@@ -682,4 +734,86 @@ pub(crate) fn waiting_here() -> bool {
 /// Whether the registered wait wants the page (`paused()` bit 4).
 pub(crate) fn wants_page() -> Option<bool> {
     WAIT.with(|w| w.borrow().as_ref().filter(|m| m.thread == cur()).map(|m| m.why & 4 != 0))
+}
+
+/// This Worker's wait slot index in the global kernel (`-1` if no global kernel).
+#[no_mangle]
+pub extern "C" fn gex_wait_slot() -> i32 {
+    if unsafe { k_present() } == 0 {
+        return -1;
+    }
+    slot()
+}
+
+/// Number of kernel wait queues this Worker's active wait is registered on.
+#[no_mangle]
+pub extern "C" fn gex_wait_queue_count() -> u32 {
+    WAIT.with(|w| w.borrow().as_ref().filter(|m| m.thread == cur()).map_or(0, |m| m.queues.len() as u32))
+}
+
+/// Queue id `i` of this Worker's active wait, or `0` if out of range.
+#[no_mangle]
+pub extern "C" fn gex_wait_queue_at(i: u32) -> u32 {
+    WAIT.with(|w| {
+        w.borrow()
+            .as_ref()
+            .filter(|m| m.thread == cur())
+            .and_then(|m| m.queues.get(i as usize).copied())
+            .unwrap_or(0)
+    })
+}
+
+/// Delete a stale wait-queue registration for `slot` (used when respawning a
+/// hibernated thread Worker before calling `gex_wake`).
+#[no_mangle]
+pub extern "C" fn gex_wait_clear_queue(q: u32, s: u32) {
+    if unsafe { k_present() } != 0 && q != 0 {
+        unsafe { k_wq_del(q, s) };
+    }
+}
+
+/// Drop this Worker's local `WAIT` and `SPARE` records (releasing any cloned
+/// `Arc<FileHandle>`s) WITHOUT unregistering its slot from kernel wait queues.
+/// Used right before a thread Worker hibernates so its slot stays registered
+/// for the host's `Atomics.waitAsync` waker while no file handles are pinned.
+pub(crate) fn detach_for_hibernate() {
+    WAIT.with(|w| {
+        let _ = w.borrow_mut().take();
+    });
+    SPARE.with(|s| {
+        s.borrow_mut().clear();
+    });
+    IDLE_GAVE_BACK_MS.with(|f| f.set(0));
+}
+
+/// Check whether this Worker's parked thread is eligible for host-side
+/// hibernation and return its remaining deadline in ms:
+/// - `< 0.0`: not eligible (no kernel, snapshot pending, park-report active,
+///   vfork/callout/single/freeze, page wait, deadlock-watch candidate, or not waiting);
+/// - `0.0`: eligible with an open-ended wait (no clock deadline);
+/// - `> 0.0`: eligible with a finite clock deadline (`>= 1.0` ms).
+#[no_mangle]
+pub extern "C" fn gex_hibernate_deadline_ms() -> f64 {
+    if unsafe { k_present() == 0 || crate::k_snap_pending() != 0 } {
+        return -1.0;
+    }
+    if PARK_REPORT_NS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return -1.0;
+    }
+    if crate::frames_stay() || crate::vfork::active() || crate::cgen::provider_callout_open() || crate::cgroup_any_freezing() {
+        return -1.0;
+    }
+    let ok = WAIT.with(|w| {
+        w.borrow()
+            .as_ref()
+            .filter(|m| m.thread == cur())
+            .is_some_and(|m| m.why & 5 == 0 && !m.all_blocked && !matches!(m.waiting, Waiting::Exited))
+    });
+    if !ok {
+        return -1.0;
+    }
+    match park_ns(turn_now()) {
+        None => 0.0,
+        Some(ns) => ((ns as f64) / 1_000_000.0).max(1.0),
+    }
 }

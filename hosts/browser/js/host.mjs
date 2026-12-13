@@ -1067,9 +1067,86 @@ export class ProcessHost {
   /** Every live process, by pid. Pid 1 is the one `start` was given. */
   get pids() { return [...this.#workers.keys()]; }
 
+  /** Hibernated thread Workers keyed by `pid:tid`. */
+  #hibernated = new Map();
+  /** Respawn counts for hibernated threads by wake cause (diagnostics). */
+  #hibRespawns = { notify: 0, timer: 0, immediate: 0, snap: 0 };
+
+  #reuseStack(key) {
+    if (!this.#stacks) return undefined;
+    const slice = this.#stackOf.get(key);
+    if (slice === undefined) return this.#nextKernelStack(key);
+    return this.#stacks.area + slice * this.#stacks.size;
+  }
+
+  /** Drop all hibernated thread records for `procStr` (or all when `null`),
+   *  cancelling timers and returning kernel stacks to `#stacksFree`. */
+  #purgeHibernated(procStr = null) {
+    for (const [key, rec] of [...this.#hibernated]) {
+      if (procStr !== null && rec.proc !== procStr) continue;
+      this.#hibernated.delete(key);
+      if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+      const slice = this.#stackOf.get(key);
+      if (slice !== undefined) {
+        this.#stackOf.delete(key);
+        this.#stacksFree.push(slice);
+      }
+    }
+  }
+
+  /** Respawn a hibernated thread Worker onto its preserved kernel stack. */
+  #wakeHibernated(key, rec, cause = 'notify', force = false, suppressHib = false) {
+    if (this.#hibernated.get(key) !== rec) return;
+    this.#hibernated.delete(key);
+    if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+    // If the process already exited (no live Workers and nothing starting),
+    // release the preserved kernel stack instead of respawning into a dead pid.
+    const alive = force
+      || [...this.#workers.keys()].some((k) => String(k).split(':')[0] === rec.proc)
+      || [...this.#pending.keys()].some((k) => String(k).split(':')[0] === rec.proc);
+    if (!alive) {
+      const slice = this.#stackOf.get(key);
+      if (slice !== undefined) {
+        this.#stackOf.delete(key);
+        this.#stacksFree.push(slice);
+      }
+      return;
+    }
+    this.#hibRespawns[cause] = (this.#hibRespawns[cause] ?? 0) + 1;
+    const lazyEntry = this.#procLazy.get(rec.proc);
+    const lazyInherited = lazyEntry && lazyEntry.gen === rec.execGen ? lazyEntry.list : undefined;
+    this.#threadWorker(rec.pid, key, {
+      kind: 'thread',
+      hibernateResume: true,
+      tid: rec.tid,
+      ctx: rec.ctx,
+      pc: rec.pc,
+      prevSlot: rec.slot,
+      prevQueues: rec.queues,
+      execGen: rec.execGen,
+      backoff: rec.backoff,
+      noHibernateUntilRun: suppressHib,
+      memory: rec.memory,
+      moduleStore: rec.moduleStore,
+      compat: rec.compat,
+      mem64: rec.mem64,
+      park: rec.park,
+      parkReport: rec.parkReport,
+      procOpts: rec.procOpts,
+      cloneAt: rec.cloneAt,
+      lazyInherited,
+    });
+  }
+
   /** Live Worker counts (`total` includes `spares`; `warm` is the idle pool). */
   get workerStats() {
-    return { total: this.#workers.size, spares: this.#spares.length, warm: this.#warm.length };
+    return {
+      total: this.#workers.size,
+      hib: this.#hibernated.size,
+      spares: this.#spares.length,
+      warm: this.#warm.length,
+      hibRespawns: { ...this.#hibRespawns },
+    };
   }
 
   /** Page-wide and per-process cached module counts for memory census. */
@@ -1197,7 +1274,10 @@ export class ProcessHost {
       const words = new Int32Array(this.#kernel.memory.buffer);
       const wake = () => {
         const base = st.wsAddr >>> 2;
+        const skip = new Set();
+        for (const r of this.#hibernated.values()) skip.add(r.slot);
         for (let i = 0; i < st.wsCount; i++) {
+          if (skip.has(i)) continue;
           Atomics.add(words, base + i, 1);
           Atomics.notify(words, base + i);
         }
@@ -1370,6 +1450,19 @@ export class ProcessHost {
             main: key === electedMain.get(pid),
           });
         }
+        for (const r of this.#hibernated.values()) {
+          if (!seenPids.has(r.pid)) continue;
+          threads.push({
+            key: r.key,
+            pid: r.pid,
+            tid: r.tid,
+            pc: r.pc,
+            sp: 0n,
+            ctx: BigInt(r.ctx),
+            mode: 'blocked',
+            main: false,
+          });
+        }
         const meta = {
           version: 2,
           mem64: !!this.#extra?.mem64,
@@ -1400,6 +1493,9 @@ export class ProcessHost {
       }
     } finally {
       this.#snapping = false;
+      for (const [k, rec] of [...this.#hibernated]) {
+        if (rec.woken) this.#wakeHibernated(k, rec, rec.wokenCause ?? 'notify');
+      }
     }
   }
   #snapping = false;
@@ -1557,6 +1653,7 @@ export class ProcessHost {
     clearTimeout(this.#evictTimer);
     this.#evictTimer = null;
     this.#pendingEvict.clear();
+    this.#purgeHibernated(null);
     for (const w of this.#workers.values()) w.terminate();
     this.#workers.clear();
     for (const { mem, id } of this.#cowPending.values()) {
@@ -1846,7 +1943,7 @@ export class ProcessHost {
 
   /** A Worker has ended: stop it, and put its kernel stack back. `reuse`:
    *  its process exited cleanly, and it may go back to the pool instead. */
-  #release(key, w, reuse = false) {
+  #release(key, w, reuse = false, procExiting = false) {
     // Not inside a door call: a Worker stopped there would leave the door
     // lock held and the server's pump waiting for it forever (a process the
     // server kills from inside its own request, as `terminate_process`
@@ -1869,12 +1966,12 @@ export class ProcessHost {
           Atomics.store(i32, a, 0);
           Atomics.notify(i32, a);
         }
-        this.#releaseNow(key, w);
+        this.#releaseNow(key, w, false, procExiting);
       };
       setTimeout(again, 1);
       return;
     }
-    this.#releaseNow(key, w, reuse);
+    this.#releaseNow(key, w, reuse, procExiting);
   }
 
   /** Start thread Worker `key` of process `pid` from its start record
@@ -2049,7 +2146,7 @@ export class ProcessHost {
     for (const sp of mine) this.#letSpareGo(sp);
   }
 
-  #releaseNow(key, w, reuse = false) {
+  #releaseNow(key, w, reuse = false, procExiting = false) {
     this.#workers.delete(key);
     this.#snapWait?.parked.delete(String(key));
     // A spare that ended without a thread (let go, or its start failed).
@@ -2079,7 +2176,21 @@ export class ProcessHost {
       this.#spares = this.#spares.filter((x) => x.proc !== proc);
       left.length = 0;
     }
-    if (!left.length) {
+    let procDead = !left.length;
+    if (procDead && !procExiting) {
+      // Main thread exited (`pthread_exit` / `threadGone`) while sibling
+      // threads remain hibernated: wake one hibernated sibling so the process
+      // keeps a live Worker instead of tearing down its records.
+      for (const [hk, hrec] of this.#hibernated) {
+        if (hrec.proc === proc) {
+          this.#wakeHibernated(hk, hrec, 'notify', true, true);
+          procDead = false;
+          break;
+        }
+      }
+    }
+    if (procDead) {
+      this.#purgeHibernated(proc);
       const mr = this.#memRanges.get(Number(proc));
       if (mr) {
         this.#memRanges.delete(Number(proc));
@@ -2104,12 +2215,12 @@ export class ProcessHost {
     }
     // Not the other flavour's: the pool is the page flavour's (`#other`).
     const reused = reuse && !this.#foreign(key) && this.#giveBack(w);
-    if (!left.length) this.#flavourOf.delete(Number(proc));
+    if (procDead) this.#flavourOf.delete(Number(proc));
     if (!reused) w.terminate();
     this.#snapWait?.check();
     // Periodically collect on the main thread so dead WebAssembly.Memorys and
     // NativeModules dropped above are reclaimed promptly.
-    if (!left.length && (++this.#endedCount & 7) === 0) globalThis.gc?.();
+    if (procDead && (++this.#endedCount & 7) === 0) globalThis.gc?.();
   }
 
   #endedCount = 0;
@@ -2225,7 +2336,7 @@ export class ProcessHost {
             ...msg,
             outputAck: this.#outputAck(w),
             outputSeq: this.#outputSeqBuf(),
-            kernelStack: this.#stackFor(w, pid),
+            kernelStack: msg.hibernateResume ? this.#reuseStack(pid) : this.#stackFor(w, pid),
             // Compiled once here, not from bytes in every Worker.
             shim: rt.shim,
             guest: rt.guest,
@@ -2595,6 +2706,7 @@ export class ProcessHost {
         // one with that flavour's runtime, as a posix_spawn child's exec
         // does, and ends there.
         const child = m.child;
+        this.#purgeHibernated(String(pid));
         this.#dropSpares(String(pid));
         this.#moduleCache.delete(String(pid));
         this.#procLazy.delete(String(pid));
@@ -2602,6 +2714,74 @@ export class ProcessHost {
         if (child.mem64 !== undefined && child.mem64 !== !!this.#extra?.mem64) this.#flavourOf.set(Number(pid), child.mem64);
         else this.#flavourOf.delete(Number(pid));
         this.#spawn(pid, { kind: 'adopt', child }).then(resolve, reject);
+        break;
+      }
+      case 'hibernate': {
+        const hib = m.hib;
+        const proc = String(pid).split(':')[0];
+        const slice = this.#stackOf.get(pid);
+        this.#workers.delete(pid);
+        this.#snapWait?.parked.delete(String(pid));
+        w.terminate();
+        const hasOtherLive = [...this.#workers.keys()].some(
+          (k) => String(k).split(':')[0] === proc && !this.#spares.some((sp) => sp.ref.key === k),
+        );
+        const backoff = hib.ranGuest ? 1 : Math.min((hib.backoff ?? 1) * 2, 16);
+        const st = this.#stacks;
+        const canHib = !!(st && this.#kernel?.memory && slice !== undefined && hib.slot === slice && (hasOtherLive || this.#snapping));
+        const waitWord = canHib ? (st.wsAddr + 4 * slice) : 0;
+        const rec = {
+          key: pid,
+          pid: Number(proc),
+          proc,
+          tid: hib.tid,
+          ctx: hib.ctx,
+          pc: hib.pc,
+          slot: slice ?? hib.slot,
+          waitWord,
+          seq: hib.seq,
+          queues: hib.queues,
+          deadlineMs: hib.deadlineMs,
+          execGen: hib.execGen,
+          cloneAt: hib.cloneAt,
+          procOpts: hib.procOpts,
+          memory: hib.memory,
+          moduleStore: hib.moduleStore,
+          compat: hib.compat,
+          mem64: hib.mem64,
+          park: hib.park,
+          parkReport: hib.parkReport,
+          backoff,
+          timer: null,
+          woken: false,
+          wokenCause: null,
+        };
+        this.#hibernated.set(pid, rec);
+        if (this.#snapping) this.#snapWait?.check();
+        if (!canHib) {
+          this.#wakeHibernated(pid, rec, 'immediate', true, !hasOtherLive);
+          break;
+        }
+        const words = new Int32Array(this.#kernel.memory.buffer);
+        const onWake = (cause) => {
+          if (this.#hibernated.get(pid) !== rec) return;
+          if (this.#snapping) {
+            rec.woken = true;
+            rec.wokenCause ??= cause;
+            return;
+          }
+          this.#wakeHibernated(pid, rec, cause);
+        };
+        const wa = Atomics.waitAsync(words, waitWord >>> 2, hib.seq);
+        if (!wa.async) {
+          onWake('immediate');
+        } else {
+          wa.value.then(() => onWake('notify'));
+        }
+        if (hib.deadlineMs > 0 && this.#hibernated.get(pid) === rec && !rec.woken) {
+          rec.timer = setTimeout(() => onWake('timer'), Math.min(hib.deadlineMs, 0x7fffffff));
+          rec.timer.unref?.();
+        }
         break;
       }
       case 'thread': {
@@ -2740,6 +2920,7 @@ export class ProcessHost {
           // A thread Worker that took its process over by `execve`: its exit
           // is the process's, owed to whoever waits on the first Worker.
           const proc = Number(String(pid).split(':')[0]);
+          this.#purgeHibernated(String(proc));
           const c = this.#carried.get(proc);
           this.#onExit(m, proc);
           forgetMemory(proc);
@@ -2907,8 +3088,11 @@ export class ProcessHost {
         this.#onExit(m, pid);
         // A thread's Worker ending (a thread's end, a spare let go) is not
         // its process's: the process's memory stays where a harness reads it.
-        if (!String(pid).includes(':')) forgetMemory(pid);
-        this.#release(pid, w, !!m.giveBack);
+        if (!String(pid).includes(':')) {
+          this.#purgeHibernated(String(pid));
+          forgetMemory(pid);
+        }
+        this.#release(pid, w, !!m.giveBack, !String(pid).includes(':'));
         resolve(m.status);
         break;
       case 'threw':
