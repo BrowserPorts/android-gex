@@ -378,7 +378,10 @@ pub fn unsnap(r: &mut crate::snap::R<'_>, cx: &mut dyn crate::snap::Restore) -> 
     }
     let members = (0..r.len_of()?).map(|_| Ok((r.i32()?, r.u64()?))).collect::<Result<HashMap<_, _>, Refused>>()?;
     let threads = (0..r.len_of()?).map(|_| Ok((r.i32()?, r.i32()?))).collect::<Result<HashMap<_, _>, Refused>>()?;
-    *tree() = Tree { groups, members, threads, next };
+    let frozen_count = groups.values().filter(|g| g.freeze).count();
+    let mut t = tree();
+    *t = Tree { groups, members, threads, next };
+    FREEZING.store(frozen_count, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -657,15 +660,26 @@ pub fn mkdir(parent: u64, name: &str, mode: u32, owner: (u32, u32)) -> Result<u6
 
 /// `cgroup_rmdir`: not while a process is in it or it has groups under it.
 pub fn rmdir(id: u64) -> Result<(), Errno> {
-    let mut t = tree();
-    let g = t.groups.get(&id).ok_or(Errno::ENOENT)?;
-    let Some(parent) = g.parent else { return Err(Errno::EBUSY) };
-    if !g.children.is_empty() || t.populated(id) {
-        return Err(Errno::EBUSY);
+    let was_frozen = {
+        let mut t = tree();
+        let g = t.groups.get(&id).ok_or(Errno::ENOENT)?;
+        let Some(parent) = g.parent else { return Err(Errno::EBUSY) };
+        if !g.children.is_empty() || t.populated(id) {
+            return Err(Errno::EBUSY);
+        }
+        let name = g.name.clone();
+        let was_frozen = g.freeze;
+        t.groups.remove(&id);
+        t.groups.get_mut(&parent).unwrap().children.remove(&name);
+        if was_frozen {
+            FREEZING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        was_frozen
+    };
+    if was_frozen {
+        frozen_changed();
+        freeze_queue().notify();
     }
-    let name = g.name.clone();
-    t.groups.remove(&id);
-    t.groups.get_mut(&parent).unwrap().children.remove(&name);
     Ok(())
 }
 
@@ -1046,11 +1060,17 @@ pub fn events_of(id: u64) -> u64 {
 mod tests {
     use super::*;
 
+    fn freeze_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: OnceLock<Mutex<()>> = OnceLock::new();
+        L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A group frozen: its processes are to stop, its events say frozen
     /// once every one of them runs no guest code, a group under it is
     /// frozen with it, and a thaw lets them go.
     #[test]
     fn a_frozen_group_and_its_processes() {
+        let _guard = freeze_test_lock();
         let g = mkdir(ROOT, "gex-unit-freeze", 0o755, (0, 0)).unwrap();
         let under = mkdir(g, "inner", 0o755, (0, 0)).unwrap();
         let (pid, quiet) = (900_001, Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -1075,6 +1095,23 @@ mod tests {
         exit(pid, 0);
         rmdir(under).unwrap();
         rmdir(g).unwrap();
+    }
+
+    /// Removing an empty cgroup whose `cgroup.freeze` is still 1 must clear its
+    /// contribution to `FREEZING` so `any_freezing()` does not stay permanently set.
+    #[test]
+    fn rmdir_frozen_empty_cgroup_clears_freezing() {
+        let _guard = freeze_test_lock();
+        let before = FREEZING.load(std::sync::atomic::Ordering::Acquire);
+        let g = mkdir(ROOT, "gex-unit-freeze-rmdir", 0o755, (0, 0)).unwrap();
+        assert_eq!(write(g, "cgroup.freeze", b"1", None), Ok(1));
+        assert!(any_freezing());
+        assert_eq!(FREEZING.load(std::sync::atomic::Ordering::Acquire), before + 1);
+        rmdir(g).unwrap();
+        assert_eq!(FREEZING.load(std::sync::atomic::Ordering::Acquire), before);
+        if before == 0 {
+            assert!(!any_freezing());
+        }
     }
 
     #[test]

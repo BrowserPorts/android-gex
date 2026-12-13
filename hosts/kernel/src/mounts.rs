@@ -135,23 +135,26 @@ pub extern "C" fn k_cgroup_freezing(pid: i32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn k_cgroup_set_quiescent(pid: i32, q: i32) {
-    let flag = {
+    let want = q != 0;
+    let (flag, inserted) = {
         let mut m = quiescent_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = m.get(&pid) {
-            Arc::clone(f)
+            (Arc::clone(f), false)
         } else {
-            let f = Arc::new(std::sync::atomic::AtomicBool::new(q != 0));
+            let f = Arc::new(std::sync::atomic::AtomicBool::new(want));
             let f2 = Arc::clone(&f);
             gex_kernel::cgroup::set_quiescent(
                 pid,
                 Arc::new(move || f2.load(std::sync::atomic::Ordering::Acquire)),
             );
             m.insert(pid, Arc::clone(&f));
-            f
+            (f, true)
         }
     };
-    flag.store(q != 0, std::sync::atomic::Ordering::Release);
-    gex_kernel::cgroup::frozen_changed();
+    let changed = inserted || flag.swap(want, std::sync::atomic::Ordering::AcqRel) != want;
+    if changed {
+        gex_kernel::cgroup::frozen_changed();
+    }
 }
 
 #[no_mangle]

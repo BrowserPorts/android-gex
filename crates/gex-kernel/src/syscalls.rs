@@ -12159,32 +12159,59 @@ fn write_back_own(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result
             (true, None) => run = Some(ps),
             (false, Some(rs)) => {
                 let at = map.offset + (rs - map.start);
-                match map.file.pwrite_mapped(at, m.read(rs, (ps.min(to) - rs) as usize)?) {
-                    Ok(_) => {
-                        for (idx, h) in run_hashes.drain(..) {
-                            if let Some(s) = map.pages.get(idx) {
-                                s.store(h, std::sync::atomic::Ordering::Relaxed);
-                            }
+                let data = m.read(rs, (ps.min(to) - rs) as usize)?;
+                let mut done = 0usize;
+                let mut write_err: Option<Errno> = None;
+                while done < data.len() {
+                    match map.file.pwrite_mapped(at + done as u64, &data[done..]) {
+                        Ok(0) => {
+                            write_err = Some(Errno::EIO);
+                            break;
                         }
-                        writes += 1;
+                        Ok(n) => {
+                            let step = (n as usize).min(data.len() - done);
+                            done += step;
+                            writes += 1;
+                        }
+                        Err(e) => {
+                            write_err = Some(e);
+                            break;
+                        }
                     }
-                    Err(Errno::EIO) if map.file.handle.graphics_memory() => {
+                }
+                let written_end = rs + done as u64;
+                for (idx, h) in run_hashes.drain(..) {
+                    let page_end = (map.start + (idx as u64 + 1) * P).min(map.start + map.len);
+                    if page_end <= written_end {
+                        if let Some(s) = map.pages.get(idx) {
+                            s.store(h, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        exact = false;
+                    }
+                }
+                if let Some(e) = write_err {
+                    exact = false;
+                    if e == Errno::EIO && map.file.handle.graphics_memory() {
                         // Device already logged the DMA failure; finish munmap /
                         // MAP_FIXED cleanly instead of leaving an untracked VMA.
                         eprintln!(
-                            "[gex] shared write-back EIO: worker={} map=[{:#x},+{:#x}) off={:#x} at={:#x} len={:#x}",
+                            "[gex] shared write-back EIO: worker={} map=[{:#x},+{:#x}) off={:#x} at={:#x} len={:#x} wrote={:#x}",
                             crate::sync::me(),
                             map.start,
                             map.len,
                             map.offset,
                             at,
-                            ps.min(to) - rs
+                            data.len(),
+                            done
                         );
-                        run_hashes.clear();
-                        exact = false;
-                    }
-                    Err(e) => {
-                        run_hashes.clear();
+                    } else {
+                        if known != 0 {
+                            let _ = map.changes.compare_exchange(known, 0, AcqRel, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if writes > 0 {
+                            let _ = crate::locks::note_written(&map.file.path);
+                        }
                         return Err(e);
                     }
                 }
@@ -23585,6 +23612,94 @@ mod tests {
         assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07010000, 0x1000]), 0);
         assert!(k.mem.lock().vma_at(0x07010000).is_none(), "VMA must be unmapped despite write-back EIO");
         assert!(k.mem.lock().log.shared_maps.is_empty());
+    }
+
+    /// `write_back` loops across short `pwrite_mapped` writes until the full dirty
+    /// run is persisted, and on a zero-progress write returns `EIO` without
+    /// advancing page hashes for unwritten pages.
+    #[test]
+    fn write_back_handles_short_writes_and_partial_failure() {
+        use crate::mem::{flags as mf, prot};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
+        struct ShortWriteFile {
+            data: std::sync::Mutex<Vec<u8>>,
+            max_chunk: usize,
+            budget: AtomicUsize,
+        }
+        impl crate::vfs::FileHandle for ShortWriteFile {
+            fn read_at(&self, off: u64, buf: &mut [u8]) -> SysResult {
+                let d = self.data.lock().unwrap();
+                let o = (off as usize).min(d.len());
+                let n = buf.len().min(d.len() - o);
+                buf[..n].copy_from_slice(&d[o..o + n]);
+                Ok(n as u64)
+            }
+            fn write_at(&self, off: u64, buf: &[u8]) -> SysResult {
+                let rem = self.budget.load(Ordering::Acquire);
+                if rem == 0 {
+                    return Ok(0);
+                }
+                let mut d = self.data.lock().unwrap();
+                let o = (off as usize).min(d.len());
+                let n = buf.len().min(self.max_chunk).min(rem).min(d.len() - o);
+                d[o..o + n].copy_from_slice(&buf[..n]);
+                self.budget.fetch_sub(n, Ordering::AcqRel);
+                Ok(n as u64)
+            }
+            fn metadata(&self) -> Result<crate::vfs::Metadata, Errno> {
+                Ok(crate::vfs::Metadata {
+                    file_type: crate::vfs::FileType::Regular,
+                    size: self.data.lock().unwrap().len() as u64,
+                    mode: 0o666,
+                    ino: 998,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                })
+            }
+        }
+        let (_, mut k) = setup();
+        let mut buf = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut buf);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        let backing = Arc::new(ShortWriteFile {
+            data: std::sync::Mutex::new(vec![0u8; 0x2000]),
+            max_chunk: 1024,
+            budget: AtomicUsize::new(usize::MAX),
+        });
+        let fd = k.fds.insert(OpenFile::new(backing.clone(), "/short".into(), 0, true, true), false).unwrap() as u64;
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x2000, rw, mf::SHARED | mf::FIXED, fd, 0]), 0x07010000);
+        // Dirty both pages; short writes of 1024 bytes must loop to persist all 8 KiB.
+        m.write(0x07010000, b"PAGE0").unwrap();
+        m.write(0x07011000, b"PAGE1").unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MSYNC, &[0x07010000, 0x2000, 4]), 0);
+        {
+            let d = backing.data.lock().unwrap();
+            assert_eq!(&d[0..5], b"PAGE0");
+            assert_eq!(&d[0x1000..0x1005], b"PAGE1");
+        }
+        // Now allow only 1 page (4096 bytes) before Ok(0): msync must fail with EIO,
+        // persist page 0, and leave page 1 dirty so a retry persists page 1.
+        backing.budget.store(0x1000, Ordering::Release);
+        m.write(0x07010000, b"NEXT0").unwrap();
+        m.write(0x07011000, b"NEXT1").unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MSYNC, &[0x07010000, 0x2000, 4]), -(Errno::EIO.0 as i64) as u64);
+        {
+            let d = backing.data.lock().unwrap();
+            assert_eq!(&d[0..5], b"NEXT0");
+            assert_eq!(&d[0x1000..0x1005], b"PAGE1");
+        }
+        backing.budget.store(usize::MAX, Ordering::Release);
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MSYNC, &[0x07010000, 0x2000, 4]), 0);
+        {
+            let d = backing.data.lock().unwrap();
+            assert_eq!(&d[0x1000..0x1005], b"NEXT1");
+        }
     }
 
     /// `mremap_shared` holds its new gate until read-in + hashing finish so a

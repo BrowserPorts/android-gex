@@ -3389,6 +3389,14 @@ pub(crate) fn cgroup_any_freezing() -> bool {
     unsafe { k_present() != 0 && k_cgroup_any_freezing() != 0 }
 }
 
+pub(crate) fn cgroup_self_freezing() -> bool {
+    if !cgroup_any_freezing() {
+        return false;
+    }
+    let pid = my_pid();
+    pid > 0 && unsafe { k_cgroup_freezing(pid) != 0 }
+}
+
 pub(crate) fn cgroup_set_quiescent(on: bool) {
     if unsafe { k_present() } != 0 {
         let pid = my_pid();

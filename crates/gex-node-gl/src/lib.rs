@@ -995,8 +995,21 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     let dlen = read_u32(jbytes, &mut jp)? as usize;
                     let data = read_slice(jbytes, &mut jp, dlen)?;
                     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pipe) = st.pipes.get_mut(&handle) {
-                        pipe_write(pipe, data, false);
+                    let pipe = st
+                        .pipes
+                        .get_mut(&handle)
+                        .ok_or_else(|| format!("gfxstream restore: write to missing pipe handle {handle}"))?;
+                    let r = pipe_write(pipe, data, false);
+                    let refcount_noop = matches!(pipe, GfxPipe::Refcount { .. }) && data.len() > 4 && r == 0;
+                    if !refcount_noop && (r < 0 || (r as usize) != data.len()) {
+                        let detail = match pipe {
+                            GfxPipe::OpenGles { broken: Some(msg), .. } => format!(" ({msg})"),
+                            _ => String::new(),
+                        };
+                        return Err(format!(
+                            "gfxstream restore: pipe_write failed on handle {handle} (wrote {r} of {} bytes){detail}",
+                            data.len()
+                        ));
                     }
                 }
                 JOP_CLOSE => {
@@ -1023,7 +1036,11 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     let off = read_u64(jbytes, &mut jp)?;
                     let dlen = read_u32(jbytes, &mut jp)? as usize;
                     let data = read_slice(jbytes, &mut jp, dlen)?;
-                    dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, data);
+                    if !dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, data) {
+                        return Err(format!(
+                            "gfxstream restore: DMA write failed at offset {off:#x} len {dlen:#x}"
+                        ));
+                    }
                 }
                 other => return Err(format!("unknown gfxstream journal op {other}")),
             }
@@ -1067,6 +1084,9 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     };
                     match st.pipes.get_mut(&handle) {
                         Some(GfxPipe::OpenGles { out, broken, .. }) => {
+                            if let (Some(msg), None) = (broken.as_deref(), bmsg.as_deref()) {
+                                return Err(format!("gfxstream restore: opengles pipe handle {handle} broke during replay: {msg}"));
+                            }
                             out.clear();
                             out.extend(unread);
                             *broken = bmsg;
@@ -1119,6 +1139,13 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
 unsafe extern "C" fn napi_gfxstream_record_start(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     JOURNAL_ON.store(true, Ordering::SeqCst);
     js_undefined(env)
+}
+
+#[cfg(not(test))]
+/// `gfxstreamJournalBytes() -> number` — current in-memory journal size in bytes.
+unsafe extern "C" fn napi_gfxstream_journal_bytes(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    let n = journal().lock().unwrap_or_else(|e| e.into_inner()).len();
+    js_f64(env, n as f64)
 }
 
 #[cfg(not(test))]
@@ -1219,7 +1246,7 @@ unsafe extern "C" fn napi_gfxstream_write(env: NapiEnv, info: NapiCallbackInfo) 
     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(pipe) = st.pipes.get_mut(&handle) else { return js_i32(env, -5) };
     let r = pipe_write(pipe, &data, true);
-    if r >= 0 {
+    if r >= 0 && (r as usize) == data.len() {
         j_record_write(handle, &data);
     }
     js_i32(env, r)
@@ -2684,6 +2711,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     export_fn(env, exports, c"gfxstreamDmaChanges", napi_gfxstream_dma_changes);
     export_fn(env, exports, c"gfxstreamPipeCount", napi_gfxstream_pipe_count);
     export_fn(env, exports, c"gfxstreamRecordStart", napi_gfxstream_record_start);
+    export_fn(env, exports, c"gfxstreamJournalBytes", napi_gfxstream_journal_bytes);
     export_fn(env, exports, c"gfxstreamSnapshot", napi_gfxstream_snapshot);
     export_fn(env, exports, c"gfxstreamRestore", napi_gfxstream_restore);
     export_fn(env, exports, c"fsLgetxattr", napi_fs_lgetxattr);
@@ -2804,6 +2832,50 @@ mod tests {
         snap.extend_from_slice(&42u32.to_le_bytes());
         let err = gfxstream_restore_bytes(&snap).unwrap_err();
         assert!(err.contains("missing after replay"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn reject_journal_write_to_missing_pipe() {
+        let _guard = test_lock();
+        let mut snap = Vec::new();
+        snap.extend_from_slice(GFX_SNAP_MAGIC);
+        snap.extend_from_slice(&[0u8; 13]);
+        snap.extend_from_slice(&2u32.to_le_bytes());
+        snap.extend_from_slice(&0u64.to_le_bytes());
+        snap.extend_from_slice(&1u64.to_le_bytes());
+        let mut j = Vec::new();
+        j.push(JOP_WRITE);
+        j.extend_from_slice(&99u32.to_le_bytes());
+        j.extend_from_slice(&4u32.to_le_bytes());
+        j.extend_from_slice(&[1, 2, 3, 4]);
+        snap.extend_from_slice(&(j.len() as u64).to_le_bytes());
+        snap.extend_from_slice(&j);
+        snap.extend_from_slice(&0u32.to_le_bytes());
+        snap.extend_from_slice(&0u32.to_le_bytes());
+        let err = gfxstream_restore_bytes(&snap).unwrap_err();
+        assert!(err.contains("missing pipe handle 99"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn reject_journal_invalid_dma_write() {
+        let _guard = test_lock();
+        let mut snap = Vec::new();
+        snap.extend_from_slice(GFX_SNAP_MAGIC);
+        snap.extend_from_slice(&[0u8; 13]);
+        snap.extend_from_slice(&1u32.to_le_bytes());
+        snap.extend_from_slice(&0u64.to_le_bytes());
+        snap.extend_from_slice(&1u64.to_le_bytes());
+        let mut j = Vec::new();
+        j.push(JOP_DMA_WRITE);
+        j.extend_from_slice(&0x1000u64.to_le_bytes());
+        j.extend_from_slice(&4u32.to_le_bytes());
+        j.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        snap.extend_from_slice(&(j.len() as u64).to_le_bytes());
+        snap.extend_from_slice(&j);
+        snap.extend_from_slice(&0u32.to_le_bytes());
+        snap.extend_from_slice(&0u32.to_le_bytes());
+        let err = gfxstream_restore_bytes(&snap).unwrap_err();
+        assert!(err.contains("DMA write failed"), "unexpected error: {err}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

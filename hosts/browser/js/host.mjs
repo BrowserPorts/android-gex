@@ -2726,7 +2726,7 @@ export class ProcessHost {
         const hasOtherLive = [...this.#workers.keys()].some(
           (k) => String(k).split(':')[0] === proc && !this.#spares.some((sp) => sp.ref.key === k),
         );
-        const backoff = hib.ranGuest ? 1 : Math.min((hib.backoff ?? 1) * 2, 16);
+        const backoff = hib.ranGuest ? 1 : Math.min((hib.backoff ?? 1) * 2, 4);
         const st = this.#stacks;
         const canHib = !!(st && this.#kernel?.memory && slice !== undefined && hib.slot === slice && (hasOtherLive || this.#snapping));
         const waitWord = canHib ? (st.wsAddr + 4 * slice) : 0;

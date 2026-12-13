@@ -467,27 +467,42 @@ const SNAP_OUT = process.env.GEX_SNAP_OUT, SNAP_AT = process.env.GEX_SNAP_AT, SN
 const SNAP_AFTER_MS = process.env.GEX_SNAP_AFTER_MS !== undefined && process.env.GEX_SNAP_AFTER_MS !== ''
   ? Number(process.env.GEX_SNAP_AFTER_MS)
   : null;
-let snapSeen = '', snapTaken = false, snapAfterTimer = null;
+let snapSeen = '', snapInFlight = false, snapAutoDone = false, snapCompleted = false, snapAfterTimer = null;
 function runSnapTake() {
+  const resume = process.env.GEX_SNAP_RESUME === '1';
+  snapInFlight = true;
   snapTake().catch((e) => {
-    process.stderr.write(`[gex] snapshot failed: ${e?.stack ?? e}\n`);
-    process.exit(3);
+    process.stderr.write(`[gex] snapshot failed${resume ? ' (resuming)' : ''}: ${e?.stack ?? e}\n`);
+    if (!resume) process.exit(3);
+  }).finally(() => {
+    snapInFlight = false;
   });
 }
-function triggerSnap() {
-  if (!SNAP_OUT || snapTaken) return;
-  snapTaken = true;
-  if (snapAfterTimer) {
-    clearTimeout(snapAfterTimer);
-    snapAfterTimer = null;
+function triggerSnap(fromSignal = false) {
+  const resume = process.env.GEX_SNAP_RESUME === '1';
+  if (!SNAP_OUT) return;
+  if (snapInFlight) {
+    if (fromSignal) process.stderr.write('[gex] snapshot: SIGUSR2 ignored (snapshot already in flight)\n');
+    return;
+  }
+  if (!fromSignal && snapAutoDone) return;
+  if (!resume && snapCompleted) return;
+  if (!fromSignal) {
+    snapAutoDone = true;
+    if (snapAfterTimer) {
+      clearTimeout(snapAfterTimer);
+      snapAfterTimer = null;
+    }
   }
   runSnapTake();
 }
 function snapWatch(text) {
-  if (!SNAP_OUT || !SNAP_AT || snapTaken) return;
+  if (!SNAP_OUT || !SNAP_AT) return;
   snapSeen = (snapSeen + text).slice(-4096);
+  if (snapAutoDone || snapInFlight) return;
   if (!snapSeen.includes(SNAP_AT)) return;
-  snapTaken = true;
+  snapAutoDone = true;
+  snapInFlight = true;
   setTimeout(runSnapTake, Number(process.env.GEX_SNAP_DELAY_MS ?? 200));
 }
 const snapCpFilter = (src) => {
@@ -580,14 +595,16 @@ async function snapTake() {
     },
   });
   if (r.refused) {
-    process.stderr.write(`[gex] snapshot refused after ${r.stopMs.toFixed(1)} ms: ${r.refused}\n`);
-    process.exit(3);
+    process.stderr.write(`[gex] snapshot refused after ${r.stopMs.toFixed(1)} ms${resume ? ' (resuming)' : ''}: ${r.refused}\n`);
+    if (!resume) process.exit(3);
+    return;
   }
   const scanMs = Math.max(0, r.copyMs - writeMs);
   const tMeta = performance.now();
   prepareDir();
   writeFileSync(join(SNAP_OUT, 'meta.json'), JSON.stringify(r.meta, (k, v) => (typeof v === 'bigint' ? `${v}n` : v)));
   writeMs += performance.now() - tMeta;
+  snapCompleted = true;
   const bytes = streamedBytes + gfxBytes;
   process.stderr.write(`[gex] snapshot: ${r.meta.threads.length} threads of ${r.procCount} processes, `
     + `stop ${r.stopMs.toFixed(1)} ms, copy ${scanMs.toFixed(1)} ms, write ${writeMs.toFixed(1)} ms, ${(bytes / 1048576).toFixed(1)} MiB`
@@ -1791,7 +1808,7 @@ if (process.env.GEX_HOST_FORWARD && kernel) {
 
 const onSnapSignal = () => {
   process.stderr.write('[gex] snapshot: SIGUSR2 received\n');
-  triggerSnap();
+  triggerSnap(true);
 };
 
 let censusTimer = null;
@@ -1801,9 +1818,12 @@ const logMemCensus = () => {
     const mu = process.memoryUsage();
     const ws = host.workerStats;
     const mib = (b) => (b / 1048576).toFixed(0);
+    const gfxJStr = typeof glAddon?.gfxstreamJournalBytes === 'function'
+      ? ` gfxJ=${mib(glAddon.gfxstreamJournalBytes())}M`
+      : '';
     if (process.platform !== 'linux') {
       process.stderr.write(
-        `[census] rss=${mib(mu.rss)}M heap=${mib(mu.heapUsed)}M ext=${mib(mu.external)}M ab=${mib(mu.arrayBuffers)}M `
+        `[census] rss=${mib(mu.rss)}M heap=${mib(mu.heapUsed)}M ext=${mib(mu.external)}M ab=${mib(mu.arrayBuffers)}M${gfxJStr} `
         + `workers=${ws.total} hib=${ws.hib ?? 0} spares=${ws.spares} warm=${ws.warm}\n`,
       );
       return;
@@ -1882,7 +1902,7 @@ const logMemCensus = () => {
       + `sharedClean=${kbM(rk('Shared_Clean'))}M swap=${kbM(rk('Swap'))}M swapPss=${kbM(rk('SwapPss'))}M | `
       + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S wasmCode=${kbM(wasmCodeKb)}M `
       + `v8Anon=${kbM(v8AnonKb)}M(heap=${kbM(v8HeapKb)},256k=${kbM(v8P256Kb)},mid=${kbM(v8MidKb)},big=${kbM(v8BigKb)},sm=${kbM(v8SmallKb)}) `
-      + `file=${kbM(fileKb)}M${miStr}${trimStr}${modStr} | `
+      + `file=${kbM(fileKb)}M${miStr}${trimStr}${modStr}${gfxJStr} | `
       + `workers=${ws.total} hib=${ws.hib ?? 0} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
       + (top ? `[census] top: ${top}\n` : ''),
     );
@@ -1913,11 +1933,75 @@ try {
   if (SNAP_IN) {
     const t0 = performance.now();
     const snap = snapRead(SNAP_IN);
-    // Restore host-side PageFs bind-dir contents, mount ID mapping, open file
-    // handles, and gfxstream/DMA renderer state before guest threads resume.
+    // Preflight-validate snapshot metadata, bundle references, per-process images,
+    // sidecar JSON files, and GPU state BEFORE clearing or modifying any host bind dirs.
+    const restoreSources = snap.kernel.refs?.length ? await snapSourcesMake() : null;
+    if (snap.kernel.refs?.length && (!restoreSources || (restoreSources.id ?? null) !== snap.meta.bundle)) {
+      throw new Error(`restore: the snapshot's pages are by reference to bundle ${snap.meta.bundle}, and this session's is ${restoreSources?.id ?? 'none'}`);
+    }
+    if (!Array.isArray(snap.meta?.threads) || !snap.meta.threads.length) {
+      throw new Error('restore: snapshot meta.json has no threads');
+    }
+    const threadsByPid = new Map();
+    for (const t of snap.meta.threads) {
+      if (!threadsByPid.has(t.pid)) threadsByPid.set(t.pid, []);
+      threadsByPid.get(t.pid).push(t);
+    }
+    if (!threadsByPid.has(1)) {
+      throw new Error('restore: no pid 1');
+    }
+    for (const [pid, ts] of threadsByPid) {
+      if (!ts.some((t) => t.main)) throw new Error(`restore: pid ${pid} has no first thread`);
+      if (!snap.memories.has(pid)) throw new Error(`restore: pid ${pid} is missing its memory image`);
+    }
     const pfPath = join(SNAP_IN, 'pagefs.json');
-    if (pageFsHost && existsSync(pfPath)) {
-      const pf = JSON.parse(readFileSync(pfPath, 'utf8'));
+    const pf = pageFsHost && existsSync(pfPath) ? JSON.parse(readFileSync(pfPath, 'utf8')) : null;
+    if (pf && process.env.GEX_SNAP_KEEP_BIND !== '1') {
+      const byGuest = new Map(bindDirs);
+      for (const b of pf.bindDirs ?? []) {
+        if (!byGuest.has(b.gpath)) continue;
+        const src = join(SNAP_IN, 'bind', String(b.idx));
+        if (!existsSync(src)) {
+          throw new Error(`restore: snapshot is missing bind dir ${src} for ${b.gpath}`);
+        }
+      }
+    }
+    const vpPath = join(SNAP_IN, 'vports.json');
+    const vp = existsSync(vpPath) ? JSON.parse(readFileSync(vpPath, 'utf8')) : null;
+    const gfxPath = join(SNAP_IN, 'gfxstream.bin');
+    const hasGfx = existsSync(gfxPath);
+    if (hasGfx) {
+      if (glAddon?.gfxstreamRestore) {
+        const g0 = performance.now();
+        glAddon.gfxstreamRestore(gfxPath);
+        process.stderr.write(`[gex] restore: gfxstream replayed in ${(performance.now() - g0).toFixed(1)} ms\n`);
+      } else {
+        // Empty gfxstream.bin layout (crates/gex-node-gl/src/lib.rs):
+        // magic(8) + display(1+12) + pipe_id(4) + proc_id(8) + dma_changes(8)
+        // + jlen(8) + nblocks(4) + npipes(4) = 57 bytes.
+        const st = statSync(gfxPath);
+        let activeGfx = st.size !== 57;
+        if (!activeGfx) {
+          const hdr = Buffer.alloc(57);
+          const fd = openSync(gfxPath, 'r');
+          try {
+            activeGfx = readSync(fd, hdr, 0, 57, 0) !== 57
+              || hdr[8] !== 0
+              || hdr.readBigUInt64LE(41) !== 0n
+              || hdr.readUInt32LE(49) !== 0
+              || hdr.readUInt32LE(53) !== 0;
+          } finally { closeSync(fd); }
+        }
+        if (activeGfx || process.env.GEX_GFXSTREAM === '1') {
+          throw new Error(`restore: snapshot contains active gfxstream state (${gfxPath}), but GL addon is not loaded`);
+        }
+      }
+    } else if (process.env.GEX_GFXSTREAM === '1') {
+      throw new Error(`restore: GEX_GFXSTREAM=1 is set, but snapshot is missing ${gfxPath}`);
+    }
+    // Restore host-side PageFs bind-dir contents, mount ID mapping, and open file
+    // handles after preflight and GPU replay succeed.
+    if (pf) {
       // Remap current mount IDs to the saved mount IDs by guest path so
       // reordered --bind-dir flags match the restored global kernel's MOUNTS
       // and open PageFile structs.
@@ -1948,15 +2032,7 @@ try {
       const res = await pageFsHost.restoreHandles(pf.handles);
       process.stderr.write(`[gex] restore: pagefs ${res.restored} open handles restored${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
     }
-    const gfxPath = join(SNAP_IN, 'gfxstream.bin');
-    if (glAddon?.gfxstreamRestore && existsSync(gfxPath)) {
-      const g0 = performance.now();
-      glAddon.gfxstreamRestore(gfxPath);
-      process.stderr.write(`[gex] restore: gfxstream replayed in ${(performance.now() - g0).toFixed(1)} ms\n`);
-    }
-    const vpPath = join(SNAP_IN, 'vports.json');
-    if (existsSync(vpPath)) {
-      const vp = JSON.parse(readFileSync(vpPath, 'utf8'));
+    if (vp) {
       if (vportServer) {
         const res = await vportServer.restore(vp);
         if (res.restored || res.skipped) {
@@ -1968,7 +2044,7 @@ try {
     }
     process.stderr.write(`[gex] restore: read in ${(performance.now() - t0).toFixed(1)} ms\n`);
     status = await host.restore(snap, {
-      sources: snap.kernel.refs?.length ? await snapSourcesMake() : null,
+      sources: restoreSources,
       onRunning: (ms) => process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`),
     });
   } else {

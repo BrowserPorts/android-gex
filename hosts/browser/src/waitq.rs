@@ -540,7 +540,7 @@ pub(crate) fn park_capped(cap_ns: u64) -> (i32, bool, i32) {
     };
     let seq = SEQ.with(|q| q.get());
     let t = split_begin();
-    let freezing = crate::cgroup_any_freezing();
+    let freezing = crate::cgroup_self_freezing();
     if freezing {
         crate::cgroup_set_quiescent(true);
     }
@@ -800,7 +800,7 @@ pub extern "C" fn gex_hibernate_deadline_ms() -> f64 {
     if PARK_REPORT_NS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         return -1.0;
     }
-    if crate::frames_stay() || crate::vfork::active() || crate::cgen::provider_callout_open() || crate::cgroup_any_freezing() {
+    if crate::frames_stay() || crate::vfork::active() || crate::cgen::provider_callout_open() || crate::cgroup_self_freezing() {
         return -1.0;
     }
     let ok = WAIT.with(|w| {
