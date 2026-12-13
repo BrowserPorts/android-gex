@@ -267,6 +267,7 @@ impl AddressSpace {
                     let mut a = lock(area());
                     let off = a.place(size).ok_or(Errno::ENOMEM)?;
                     a.blocks.insert(off, Arc::new(Block { size, data: Mutex::new(vec![0; size as usize]), host: Mutex::new(false) }));
+                    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     off
                 };
                 if let Some(r) = self.remote.then(|| REMOTE.get()).flatten() {
@@ -291,6 +292,7 @@ impl AddressSpace {
                     o.own.swap_remove(i);
                 }
                 lock(area()).blocks.remove(&off);
+                CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(h) = HOST.get() {
                     h.free_block(off);
                 }
@@ -437,11 +439,14 @@ impl Drop for AddressSpace {
             return;
         }
         let own = std::mem::take(&mut lock(&self.open).own);
-        let mut a = lock(area());
-        for (off, _) in &own {
-            a.blocks.remove(off);
+        if !own.is_empty() {
+            let mut a = lock(area());
+            for (off, _) in &own {
+                a.blocks.remove(off);
+            }
+            drop(a);
+            CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        drop(a);
         if let Some(h) = HOST.get() {
             for (off, _) in own {
                 h.free_block(off);
@@ -485,10 +490,7 @@ impl FileHandle for AddressSpace {
 
     fn read_mapped(&self, offset: u64, buf: &mut [u8]) -> SysResult {
         if let Some(h) = HOST.get() {
-            if !h.read(offset, buf) {
-                buf.fill(0);
-            }
-            return Ok(buf.len() as u64);
+            return read_host_mapped(h.as_ref(), self.handle, offset, buf);
         }
         match lock(area()).find(offset, buf.len() as u64) {
             Some((b, at)) => {
@@ -505,8 +507,7 @@ impl FileHandle for AddressSpace {
 
     fn write_mapped(&self, offset: u64, buf: &[u8]) -> SysResult {
         if let Some(h) = HOST.get() {
-            let _ = h.write(offset, buf);
-            return Ok(buf.len() as u64);
+            return write_host_mapped(h.as_ref(), self.handle, offset, buf);
         }
         match lock(area()).find(offset, buf.len() as u64) {
             Some((b, at)) => {
@@ -537,6 +538,28 @@ impl FileHandle for AddressSpace {
     fn ioctl(&self, m: &mut GuestMem<'_>, request: u64, arg: u64) -> Option<SysResult> {
         Some(self.control(m, request & 0xffff_ffff, arg))
     }
+}
+
+fn read_host_mapped(h: &dyn Host, handle: u32, offset: u64, buf: &mut [u8]) -> SysResult {
+    if !h.read(offset, buf) {
+        eprintln!(
+            "[gex] goldfish address space: host dma read failed (handle={handle} offset={offset:#x} len={:#x})",
+            buf.len()
+        );
+        return Err(Errno::EIO);
+    }
+    Ok(buf.len() as u64)
+}
+
+fn write_host_mapped(h: &dyn Host, handle: u32, offset: u64, buf: &[u8]) -> SysResult {
+    if !h.write(offset, buf) {
+        eprintln!(
+            "[gex] goldfish address space: host dma write failed (handle={handle} offset={offset:#x} len={:#x})",
+            buf.len()
+        );
+        return Err(Errno::EIO);
+    }
+    Ok(buf.len() as u64)
 }
 
 #[cfg(test)]
@@ -602,5 +625,21 @@ mod tests {
         // A second block takes the lowest offset free.
         let (_, off2, _) = alloc(&d, 1);
         assert!(off2 <= off);
+    }
+
+    #[test]
+    fn host_dma_failure_returns_eio_not_zeros() {
+        struct FailHost;
+        impl Host for FailHost {
+            fn alloc_block(&self, _: u64) -> Option<u64> { None }
+            fn free_block(&self, _: u64) {}
+            fn read(&self, _: u64, _: &mut [u8]) -> bool { false }
+            fn write(&self, _: u64, _: &[u8]) -> bool { false }
+            fn changes(&self) -> u64 { 1 }
+        }
+        let mut buf = [0xaa_u8; 16];
+        assert_eq!(read_host_mapped(&FailHost, 7, 0x1000, &mut buf), Err(Errno::EIO));
+        assert_eq!(buf, [0xaa_u8; 16]);
+        assert_eq!(write_host_mapped(&FailHost, 7, 0x1000, &buf), Err(Errno::EIO));
     }
 }

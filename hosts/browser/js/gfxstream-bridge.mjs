@@ -223,7 +223,7 @@ export class GfxstreamProxy {
       const ok = this.#call(OP_DMA_READ, off, 0, chunk, null, (src) => {
         dst.set(src.subarray(0, chunk), 0);
       });
-      if (!ok) return 0;
+      if (ok !== 1) return 0;
       off += chunk;
       done += chunk;
     }
@@ -240,7 +240,7 @@ export class GfxstreamProxy {
       const chunk = Math.min(total - done, cap);
       const src = new Uint8Array(memory.buffer, at + done, chunk);
       const ok = this.#call(OP_DMA_WRITE, off, 0, chunk, (dst) => dst.set(src, 0), null);
-      if (!ok) return 0;
+      if (ok !== 1) return 0;
       off += chunk;
       done += chunk;
     }

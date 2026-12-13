@@ -12046,6 +12046,7 @@ fn write_back_own(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result
     // Only the pages that changed since the file last had them, in
     // runs: another process's writes to the other pages stand.
     let mut run: Option<u64> = None;
+    let mut run_hashes: Vec<(usize, u64)> = Vec::new();
     let mut page = first;
     loop {
         let ps = (map.start + page * P).max(from);
@@ -12059,8 +12060,8 @@ fn write_back_own(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result
             // hash is the file's only when the whole page went.
             if was != Some(h) {
                 if ps == whole && pe == (whole + P).min(map.start + map.len) {
-                    if let Some(s) = slot {
-                        s.store(h, std::sync::atomic::Ordering::Relaxed);
+                    if slot.is_some() {
+                        run_hashes.push((page as usize, h));
                     }
                 } else {
                     exact = false;
@@ -12072,8 +12073,26 @@ fn write_back_own(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result
             (true, None) => run = Some(ps),
             (false, Some(rs)) => {
                 let at = map.offset + (rs - map.start);
-                map.file.pwrite_mapped(at, m.read(rs, (ps.min(to) - rs) as usize)?)?;
-                writes += 1;
+                match map.file.pwrite_mapped(at, m.read(rs, (ps.min(to) - rs) as usize)?) {
+                    Ok(_) => {
+                        for (idx, h) in run_hashes.drain(..) {
+                            if let Some(s) = map.pages.get(idx) {
+                                s.store(h, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        writes += 1;
+                    }
+                    Err(Errno::EIO) if map.file.handle.graphics_memory() => {
+                        // Device already logged the DMA failure; finish munmap /
+                        // MAP_FIXED cleanly instead of leaving an untracked VMA.
+                        run_hashes.clear();
+                        exact = false;
+                    }
+                    Err(e) => {
+                        run_hashes.clear();
+                        return Err(e);
+                    }
+                }
                 run = None;
             }
             _ => {}

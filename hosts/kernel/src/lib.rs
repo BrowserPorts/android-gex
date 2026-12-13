@@ -2806,6 +2806,9 @@ struct GasTable {
     opens: std::collections::HashMap<u32, GasOpen>,
     /// Blocks by offset: `(size, host_allocated)` for `HostMemoryAllocator`.
     host_blocks: std::collections::HashMap<u64, (u64, bool)>,
+    /// DMA block offsets whose last holder was an unclaimed in-flight Binder/SCM
+    /// `FdToken`; drained by the next Worker with host gfxstream access.
+    orphaned_offs: Vec<u64>,
 }
 
 fn gas_table() -> &'static Mutex<GasTable> {
@@ -3059,6 +3062,14 @@ pub extern "C" fn k_gas_ping(id: u32, off: u64, size: u64, meta: u64) -> u64 {
     }
 }
 
+/// Pop one orphaned `/dev/goldfish_address_space` DMA block offset queued by a
+/// dropped in-flight `FdToken`, or `-1` if none remain.
+#[no_mangle]
+pub extern "C" fn k_gas_pop_orphan() -> i64 {
+    let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+    t.orphaned_offs.pop().map_or(-1, |off| off as i64)
+}
+
 /// Cross-worker reference counts for host `gex_node_gl` gfxstream pipes (such
 /// as `refcount` pipes passed over Binder alongside graphics buffers).
 fn gfxpipe_refs() -> &'static Mutex<std::collections::HashMap<u32, u32>> {
@@ -3066,10 +3077,29 @@ fn gfxpipe_refs() -> &'static Mutex<std::collections::HashMap<u32, u32>> {
     R.get_or_init(Default::default)
 }
 
+fn orphaned_gfxpipes() -> &'static Mutex<Vec<u32>> {
+    static O: std::sync::OnceLock<Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    O.get_or_init(Default::default)
+}
+
 #[no_mangle]
 pub extern "C" fn k_gfxpipe_ref(handle: u32) {
     let mut map = gfxpipe_refs().lock().unwrap_or_else(|e| e.into_inner());
     *map.entry(handle).or_insert(0) += 1;
+}
+
+/// Decrement refcount for `handle`; returns `true` iff `handle` was present
+/// in the map and its refcount reached 0.
+fn gfxpipe_unref_last(handle: u32) -> bool {
+    let mut map = gfxpipe_refs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = map.get_mut(&handle) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            map.remove(&handle);
+            return true;
+        }
+    }
+    false
 }
 
 #[no_mangle]
@@ -3085,6 +3115,13 @@ pub extern "C" fn k_gfxpipe_unref(handle: u32) -> u32 {
     } else {
         0
     }
+}
+
+/// Pop one orphaned host gfxstream pipe handle whose last holder was a dropped
+/// in-flight `FdToken`, or `0` if none remain.
+#[no_mangle]
+pub extern "C" fn k_gfxpipe_pop_orphan() -> u32 {
+    orphaned_gfxpipes().lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or(0)
 }
 
 /// Cross-worker exclusivity and holder tracking for virtio-serial ports
@@ -6269,6 +6306,26 @@ impl Drop for FdToken {
             k_inet_close(id);
         } else if let Some(id) = name.strip_prefix("binder:").and_then(|v| v.parse().ok()) {
             binder::k_binder_close(id);
+        } else if let Some(id) = name.strip_prefix("gas:").and_then(|v| v.parse::<u32>().ok()) {
+            let mut t = gas_table().lock().unwrap_or_else(|e| e.into_inner());
+            let release = if let Some(o) = t.opens.get_mut(&id) {
+                o.refs = o.refs.saturating_sub(1);
+                o.refs == 0
+            } else {
+                false
+            };
+            if release {
+                if let Some(o) = t.opens.remove(&id) {
+                    for (off, _) in o.own {
+                        t.host_blocks.remove(&off);
+                        t.orphaned_offs.push(off);
+                    }
+                }
+            }
+        } else if let Some(h) = name.strip_prefix("gpipe:").and_then(|v| v.parse::<u32>().ok()) {
+            if gfxpipe_unref_last(h) {
+                orphaned_gfxpipes().lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            }
         } else if let Some(dev_idx) = name
             .strip_prefix("tun:")
             .and_then(|v| v.split(':').next()?.parse::<i64>().ok())

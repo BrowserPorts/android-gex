@@ -581,10 +581,17 @@ fn j_record_dma_write(offset: u64, data: &[u8]) {
 const DMA_AREA_BASE: u64 = 0x40_0000_0000;
 const DMA_AREA_SIZE: u64 = 16 << 30;
 const MAX_DMA_BLOCK: u64 = 512 << 20;
+/// `CbExternalMetadata::kMagicValue` from ranchu gralloc5 (`mapper.ranchu.so`).
+const CB_EXTERNAL_METADATA_MAGIC: u64 = 0x2474_39a8_7e42_e932;
+const DMA_TOMBSTONE_CAP: usize = 256;
 
 #[derive(Default)]
 struct DmaArea {
     blocks: BTreeMap<u64, Vec<u8>>,
+    /// Recent freed `(offset, size, seq)` records so a failed read/write can
+    /// report whether a block was freed underneath it.
+    freed: std::collections::VecDeque<(u64, u64, u64)>,
+    free_seq: u64,
 }
 
 static DMA_CHANGES: AtomicU64 = AtomicU64::new(1);
@@ -606,10 +613,40 @@ impl DmaArea {
         (at + size <= DMA_AREA_SIZE).then_some(at)
     }
 
+    fn note_free(&mut self, offset: u64, size: u64) {
+        self.free_seq = self.free_seq.wrapping_add(1);
+        if self.freed.len() >= DMA_TOMBSTONE_CAP {
+            self.freed.pop_front();
+        }
+        self.freed.push_back((offset, size, self.free_seq));
+    }
+
+    fn tombstone_in(freed: &std::collections::VecDeque<(u64, u64, u64)>, offset: u64) -> Option<(u64, u64, u64)> {
+        freed
+            .iter()
+            .rev()
+            .copied()
+            .find(|&(start, size, _)| offset >= start && offset < start.saturating_add(size))
+    }
+
     fn read_off(&self, offset: u64, buf: &mut [u8]) -> bool {
-        let Some((&start, b)) = self.blocks.range(..=offset).next_back() else { return false };
+        let Some((&start, b)) = self.blocks.range(..=offset).next_back() else {
+            eprintln!(
+                "[gex] gfxstream DMA: read failed at offset {offset:#x} len {:#x} (blocks={}, tombstone={:?})",
+                buf.len(),
+                self.blocks.len(),
+                Self::tombstone_in(&self.freed, offset)
+            );
+            return false;
+        };
         let at = (offset - start) as usize;
         if at.checked_add(buf.len()).is_none_or(|end| end > b.len()) {
+            eprintln!(
+                "[gex] gfxstream DMA: read out-of-bounds at offset {offset:#x} len {:#x} (block={start:#x} size={:#x}, tombstone={:?})",
+                buf.len(),
+                b.len(),
+                Self::tombstone_in(&self.freed, offset)
+            );
             return false;
         }
         buf.copy_from_slice(&b[at..at + buf.len()]);
@@ -617,10 +654,44 @@ impl DmaArea {
     }
 
     fn write_off(&mut self, offset: u64, buf: &[u8]) -> bool {
-        let Some((&start, b)) = self.blocks.range_mut(..=offset).next_back() else { return false };
+        let block_count = self.blocks.len();
+        let Some((&start, b)) = self.blocks.range_mut(..=offset).next_back() else {
+            eprintln!(
+                "[gex] gfxstream DMA: write failed at offset {offset:#x} len {:#x} (blocks={block_count}, tombstone={:?})",
+                buf.len(),
+                Self::tombstone_in(&self.freed, offset)
+            );
+            return false;
+        };
         let at = (offset - start) as usize;
         if at.checked_add(buf.len()).is_none_or(|end| end > b.len()) {
+            let b_len = b.len();
+            eprintln!(
+                "[gex] gfxstream DMA: write out-of-bounds at offset {offset:#x} len {:#x} (block={start:#x} size={b_len:#x}, tombstone={:?})",
+                buf.len(),
+                Self::tombstone_in(&self.freed, offset)
+            );
             return false;
+        }
+        // Detect if a page-aligned CbExternalMetadata magic header is ever
+        // overwritten with a non-magic value (catches whole-page write-back
+        // clobbering across processes).
+        let mut p = (at + 4095) & !4095;
+        let end = at + buf.len();
+        while p + 8 <= end {
+            let old = u64::from_le_bytes(b[p..p + 8].try_into().unwrap());
+            if old == CB_EXTERNAL_METADATA_MAGIC {
+                let rel = p - at;
+                let new = u64::from_le_bytes(buf[rel..rel + 8].try_into().unwrap());
+                if new != CB_EXTERNAL_METADATA_MAGIC {
+                    eprintln!(
+                        "[gex] gfxstream DMA: CbExternalMetadata magic overwritten at offset {:#x} (block={start:#x}+{p:#x}, write_off={offset:#x}, write_len={:#x}, new={new:#x})",
+                        start + p as u64,
+                        buf.len()
+                    );
+                }
+            }
+            p += 4096;
         }
         b[at..at + buf.len()].copy_from_slice(buf);
         DMA_CHANGES.fetch_add(1, Ordering::Relaxed);
@@ -1274,6 +1345,7 @@ unsafe extern "C" fn napi_gfxstream_dma_alloc(env: NapiEnv, info: NapiCallbackIn
         return js_i32(env, -1);
     }
     a.blocks.insert(off, vec![0u8; size as usize]);
+    DMA_CHANGES.fetch_add(1, Ordering::Relaxed);
     j_record_dma_alloc(off, size);
     js_i32(env, off as i32)
 }
@@ -1286,7 +1358,9 @@ unsafe extern "C" fn napi_gfxstream_dma_free(env: NapiEnv, info: NapiCallbackInf
     if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 1 {
         if let Some(off) = arg_u32(env, argv[0]) {
             let mut a = dma_area().lock().unwrap_or_else(|e| e.into_inner());
-            if a.blocks.remove(&(off as u64)).is_some() {
+            if let Some(blk) = a.blocks.remove(&(off as u64)) {
+                a.note_free(off as u64, blk.len() as u64);
+                DMA_CHANGES.fetch_add(1, Ordering::Relaxed);
                 j_record_dma_free(off as u64);
             }
         }

@@ -563,8 +563,10 @@ extern "C" {
     fn k_gas_claim(id: u32, off: u64, size: u64, unclaim: u32) -> i32;
     fn k_gas_may_map(id: u32, off: u64, end: u64) -> i32;
     fn k_gas_ping(id: u32, off: u64, size: u64, meta: u64) -> u64;
+    fn k_gas_pop_orphan() -> i64;
     fn k_gfxpipe_ref(handle: u32);
     fn k_gfxpipe_unref(handle: u32) -> u32;
+    fn k_gfxpipe_pop_orphan() -> u32;
     fn k_vport_claim(minor: u32, pid: i32) -> i32;
     fn k_vport_set_handle(minor: u32, handle: u32);
     fn k_vport_dup(minor: u32, holder: i32) -> i32;
@@ -1661,6 +1663,7 @@ extern "C" fn r_sysctl_set(id: u32, value: i64) -> i32 {
     unsafe { k_sysctl_set(id, value) }
 }
 extern "C" fn r_gas_open() -> u32 {
+    gfxstream::drain_orphans();
     unsafe { k_gas_open() }
 }
 
@@ -1744,6 +1747,7 @@ extern "C" fn r_gas_dup(id: u32) -> i32 {
     unsafe { k_gas_dup(id) }
 }
 extern "C" fn r_gas_close(id: u32, out_offs: gex_kernel::PAddr, cap: u32) -> i32 {
+    gfxstream::drain_orphans();
     unsafe { k_gas_close(id, out_offs, cap) }
 }
 extern "C" fn r_gas_add_own(id: u32, off: u64, size: u64) {
@@ -1772,6 +1776,20 @@ pub(crate) fn gfxpipe_unref(handle: u32) -> u32 {
     } else {
         0
     }
+}
+pub(crate) fn gas_pop_orphan() -> Option<u64> {
+    if unsafe { k_present() } == 0 {
+        return None;
+    }
+    let off = unsafe { k_gas_pop_orphan() };
+    (off >= 0).then_some(off as u64)
+}
+pub(crate) fn gfxpipe_pop_orphan() -> Option<u32> {
+    if unsafe { k_present() } == 0 {
+        return None;
+    }
+    let h = unsafe { k_gfxpipe_pop_orphan() };
+    (h != 0).then_some(h)
 }
 pub(crate) fn vport_global_active() -> bool {
     unsafe { k_present() != 0 }
@@ -24236,11 +24254,30 @@ pub extern "C" fn gex_page_dump(out: u32, cap: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn gex_adopt_page(page: i64, entry: u32) {
     phase(3);
+    let mut mismatch: Option<(u64, u32)> = None;
     with_jit_only(|j| {
         let p = page as u64;
         j.page_table.assign(p, entry);
         j.icache_lines.insert(p & !gex_abi::ALT_PAGE, u64::MAX);
+        if gex_abi::key_page(p).0 < gex_abi::dispatch_max_pages() {
+            let mut gm = guest();
+            let at = dir_word(p);
+            if let Ok(was) = gm.read_u32(at) {
+                if was == 0 {
+                    dense::note_entry(entry);
+                    let _ = gm.write_u32(at, entry);
+                } else if was != entry {
+                    mismatch = Some((p, was));
+                }
+            }
+        }
     });
+    if let Some((p, was)) = mismatch {
+        warn_line(&format!(
+            "gex: adopt_page: pid {} page {p:#x}: directory entry {was:#x} != adopted {entry:#x}\n",
+            my_pid()
+        ));
+    }
 }
 
 /// How many pages the identity map answers for.

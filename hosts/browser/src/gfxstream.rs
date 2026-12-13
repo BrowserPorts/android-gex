@@ -89,6 +89,20 @@ impl gex_kernel::goldfishsync::Host for SyncHost {
     }
 }
 
+/// Drain any host DMA blocks or gfxstream pipes orphaned by dropped in-flight
+/// Binder / SCM_RIGHTS `FdToken`s in the global kernel.
+pub(crate) fn drain_orphans() {
+    if !HAVE_GFXSTREAM.load(Ordering::Acquire) {
+        return;
+    }
+    while let Some(off) = crate::gas_pop_orphan() {
+        unsafe { gfxstream_dma_free(off as u32) };
+    }
+    while let Some(h) = crate::gfxpipe_pop_orphan() {
+        unsafe { gfxstream_close(h) };
+    }
+}
+
 struct Host;
 
 impl Services for Host {
@@ -96,6 +110,7 @@ impl Services for Host {
         if !HAVE_GFXSTREAM.load(Ordering::Acquire) {
             return None;
         }
+        drain_orphans();
         match name {
             "opengles" | "GLProcessPipe" | "refcount" => {}
             _ => return None,
@@ -170,5 +185,6 @@ impl Drop for RemotePipe {
         if crate::gfxpipe_unref(self.handle) == 0 {
             unsafe { gfxstream_close(self.handle) };
         }
+        drain_orphans();
     }
 }
