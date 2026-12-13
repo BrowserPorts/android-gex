@@ -2328,8 +2328,11 @@ impl FdIo<'_> {
         if any_shared(self.shared) {
             // (the kernel's own writes to the mappings, whatever they allow)
             let user = m.take_user();
-            for (at, _, k) in shared_spans(self.shared, f, len, u64::MAX - len) {
-                let _ = m.zero(at, k as usize);
+            for (map, at, _, k) in shared_spans(self.shared, f, len, u64::MAX - len) {
+                let live = map.gate.lock();
+                if *live {
+                    let _ = m.zero(at, k as usize);
+                }
             }
             m.set_user(user);
         }
@@ -5899,37 +5902,37 @@ impl MapIo<'_> {
             }
             nr::MMAP => self.mmap(m, a),
             nr::MUNMAP => {
-                // An alias's unmap: another mapping still holds the pages;
-                // the last holder's unmaps all of them.
-                let mut a = a;
-                match self.mem.lock().log.shared_maps.unalias(a[0], crate::mem::page_align_up(a[1])) {
-                    Unalias::Keep => return Some(Ok(0)),
-                    Unalias::Whole(s, l) => (a[0], a[1]) = (s, l),
-                    Unalias::Plain => {}
+                let raw_addr = a[0];
+                let raw_len = a[1];
+                if !raw_addr.is_multiple_of(crate::mem::PAGE_SIZE) || raw_len == 0 {
+                    return Some(self.mem.lock().unmap(raw_addr, raw_len).map(|_| 0));
                 }
-                let flushed = self.flush_shared(m, a[0], a[1]);
-                {
+                let len_aligned = crate::mem::page_align_up(raw_len);
+                // Do unalias + extraction in ONE MM critical section so a
+                // concurrent `mmap` cannot alias the mapping before it is
+                // retired, and retiring maps remain visible to `mmap`'s
+                // `behind` flush until their final write-back completes.
+                let (addr, len, gone) = {
                     let mut mm = self.mem.lock();
-                    let maps = &mut mm.log.shared_maps;
-                    let gone: Vec<SharedMap> = maps.iter().filter(|s| s.start >= a[0] && s.start + s.len <= a[0] + a[1]).cloned().collect();
-                    if flushed.is_ok() {
-                        for s in &gone {
-                            maps.remember(s);
-                        }
-                    }
-                    maps.retain(|s| s.start + s.len <= a[0] || s.start >= a[0] + a[1]);
+                    let (addr, len) = match mm.log.shared_maps.unalias(raw_addr, len_aligned) {
+                        Unalias::Keep => return Some(Ok(0)),
+                        Unalias::Whole(s, l) => (s, l),
+                        Unalias::Plain => (raw_addr, len_aligned),
+                    };
+                    let gone = mm.log.shared_maps.begin_retire(addr, len);
+                    (addr, len, gone)
+                };
+                let ok = self.retire_flush_maps(m, &gone, "munmap");
+                self.retire_code_why(addr, len, "munmap", 0);
+                // Finish retiring + unmap + discard unconditionally: Linux
+                // `munmap` never leaves an untracked VMA on write-back error.
+                let mut mm = self.mem.lock();
+                mm.log.shared_maps.finish_retire(&gone, addr, len, &ok);
+                let res = mm.unmap(addr, len);
+                if res.is_ok() {
+                    let _ = mm.discard_pages(addr, addr.saturating_add(len));
                 }
-                self.retire_code_why(a[0], a[1], "munmap", 0);
-                flushed.and_then(|_| {
-                    let mut mm = self.mem.lock();
-                    mm.unmap(a[0], a[1])?;
-                    // Give back host pages wholly inside the unmapped range
-                    // while still holding the memory lock so a concurrent
-                    // mmap at the same address cannot be zeroed.
-                    let len = crate::mem::page_align_up(a[1]);
-                    let _ = mm.discard_pages(a[0], a[0].saturating_add(len));
-                    Ok(0)
-                })
+                res.map(|_| 0)
             }
             // MS_INVALIDATE (2): and what other processes wrote back since
             // read in ([`sync_shared_file`]).
@@ -6252,31 +6255,77 @@ impl MapIo<'_> {
     /// on which a caller maps afresh, as sqlite does).
     fn mremap_shared(&self, m: &mut GuestMem<'_>, addr: u64, old_len: u64, new_len: u64, may_move: bool) -> Option<SysResult> {
         let end = addr.saturating_add(old_len);
-        let file = {
-            let mm = self.mem.lock();
-            let s = mm.log.shared_maps.iter().find(|s| s.start < end && addr < s.start + s.len)?;
+        let old = {
+            let mut mm = self.mem.lock();
+            let Some(s) = mm.log.shared_maps.iter().find(|s| s.start < end && addr < s.start + s.len) else {
+                return None;
+            };
             if s.start != addr || s.len != old_len || s.holders != [(addr, old_len)] {
                 return Some(Err(Errno::ENOMEM));
             }
-            Arc::clone(&s.file)
+            mm.log.shared_maps.begin_retire_exact(addr)?
         };
-        if let Err(e) = self.flush_shared(m, addr, old_len) {
+        // Flush and retire the old gate before `mremap` can reuse `addr`.
+        let flush_res = {
+            let mut live = old.gate.lock();
+            if *live {
+                let r = write_back_locked(m, &old, addr, end);
+                if r.is_ok() {
+                    *live = false;
+                }
+                r
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = flush_res {
+            self.mem.lock().log.shared_maps.cancel_retire(old);
             return Some(Err(e));
         }
+        let file = Arc::clone(&old.file);
+        let offset = old.offset;
         let pages: Arc<[std::sync::atomic::AtomicU64]> =
             (0..new_len / crate::mem::PAGE_SIZE).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-        let (dst, offset) = {
+        let new_gate = MapGate::new();
+        // Hold `new_gate` (rank MAP > MM) from before publishing `new_map`
+        // until `dst` is read in and its page hashes are populated, so a
+        // concurrent `release_shared` / `refresh` cannot see zeroed hashes.
+        let (dst, _new_live) = {
             let mut mm = self.mem.lock();
+            mm.log.shared_maps.drop_retiring(&old);
             let (dst, _) = match mm.mremap(addr, old_len, new_len, may_move) {
                 Ok(r) => r,
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    // Mapping at `addr` stayed intact: re-track with a fresh gate.
+                    mm.log.shared_maps.push(SharedMap {
+                        start: old.start,
+                        len: old.len,
+                        file: old.file,
+                        offset: old.offset,
+                        holders: old.holders,
+                        pages: old.pages,
+                        changes: Default::default(),
+                        seen: Default::default(),
+                        hold: old.hold,
+                        gate: MapGate::new(),
+                    });
+                    return Some(Err(e));
+                }
             };
-            // In the list before the read: a `write` from now on lands in
-            // the new pages, and the read after it sees the file with it.
-            match mm.log.shared_maps.moved(addr, dst, new_len, Arc::clone(&pages)) {
-                Some(offset) => (dst, offset),
-                None => return Some(Ok(dst)),
-            }
+            let guard = new_gate.lock();
+            mm.log.shared_maps.push(SharedMap {
+                start: dst,
+                len: new_len,
+                file: Arc::clone(&file),
+                offset,
+                holders: vec![(dst, new_len)],
+                pages: Arc::clone(&pages),
+                changes: Default::default(),
+                seen: Default::default(),
+                hold: old.hold,
+                gate: new_gate.clone(),
+            });
+            (dst, guard)
         };
         let read = match m.read_mut(dst, new_len as usize) {
             Ok(buf) => file.pread(offset, buf).unwrap_or(0) as u64,
@@ -6380,12 +6429,17 @@ impl MapIo<'_> {
         }
         // A fixed mapping over code replaces it, as an unmap would (Wine's
         // VirtualFree decommits by mapping over the range).
-        if flags & mflags::FIXED != 0 {
-            self.retire_code_why(addr, len, "mmap-fixed", prot_bits);
+        if flags & mflags::FIXED != 0 && len != 0 && addr.is_multiple_of(crate::mem::PAGE_SIZE) {
+            let fixed_len = crate::mem::page_align_up(len);
+            self.retire_code_why(addr, fixed_len, "mmap-fixed", prot_bits);
             // And a shared file mapping it replaces ends as an unmap ends
-            // it: written back, and no longer handed to the next mapper.
-            self.flush_shared(m, addr, len)?;
-            self.mem.lock().log.shared_maps.retain(|s| s.start + s.len <= addr || s.start >= addr + len);
+            // it: extracted, flushed under its gate, marked dead, and any
+            // surviving partial head/tail split with a fresh gate.
+            let gone = self.mem.lock().log.shared_maps.begin_retire(addr, fixed_len);
+            if !gone.is_empty() {
+                let ok = self.retire_flush_maps(m, &gone, "mmap-fixed");
+                self.mem.lock().log.shared_maps.finish_retire(&gone, addr, fixed_len, &ok);
+            }
         }
         if flags & mflags::ANONYMOUS == 0 && fd >= 0 {
             // A private file mapping is an eager copy, which is exactly
@@ -6558,17 +6612,14 @@ impl MapIo<'_> {
             // writes reach the file only at `msync` and `munmap`, and a new
             // mapping (a private copy, or a shared one only partly inside
             // theirs) is read from the file. Written back first.
-            let behind: Vec<(u64, u64)> = self
+            let behind: Vec<SharedMap> = self
                 .mem
                 .lock()
                 .log
                 .shared_maps
-                .iter()
-                .filter(|s| s.file.same_file(&file) && s.offset < offset + len_aligned && offset < s.offset + s.len)
-                .map(|s| (s.start, s.len))
-                .collect();
-            for (at, n) in behind {
-                self.flush_shared(m, at, n)?;
+                .all_overlapping_file(&file, offset, len_aligned);
+            for map in behind {
+                write_back(m, &map, 0, u64::MAX)?;
             }
             // The file's change count either side of the read: the same
             // nonzero count is the contents it was before (a change is
@@ -6661,6 +6712,7 @@ impl MapIo<'_> {
                     changes: Arc::new(std::sync::atomic::AtomicU64::new(changes)),
                     seen: Arc::new(std::sync::atomic::AtomicU64::new(crate::locks::written(&path_of_map))),
                     hold,
+                    gate: MapGate::new(),
                 });
             }
             return Ok(start);
@@ -6814,6 +6866,32 @@ impl MapIo<'_> {
             refresh(m, &map, true, None, false)?;
         }
         Ok(())
+    }
+
+    /// Final flush + gate retirement for a batch of mappings extracted from
+    /// `shared_maps` by `munmap` or `mmap(MAP_FIXED)`. Returns per-map flush
+    /// success so wholly-covered mappings that flushed cleanly can be
+    /// remembered; always marks each gate dead so no stale snapshot can touch
+    /// the range after `mm.unmap` / `mm.discard_pages`.
+    fn retire_flush_maps(&self, m: &GuestMem<'_>, gone: &[SharedMap], why: &str) -> Vec<bool> {
+        let mut ok = Vec::with_capacity(gone.len());
+        for s in gone {
+            let mut live = s.gate.lock();
+            if *live {
+                let r = write_back_locked(m, s, 0, u64::MAX);
+                if let Err(e) = r {
+                    eprintln!(
+                        "[gex] {why}: shared write-back failed for {} [{:#x}, +{:#x}) off {:#x}: {e:?}",
+                        s.file.path, s.start, s.len, s.offset
+                    );
+                }
+                *live = false;
+                ok.push(r.is_ok());
+            } else {
+                ok.push(false);
+            }
+        }
+        ok
     }
 
     /// Write a shared mapping's bytes back to the file behind it.
@@ -11962,6 +12040,14 @@ pub fn futex_call(cx: &FutexCx<'_>, m: &mut GuestMem<'_>, a: [u64; 6]) -> SysRes
 /// Write a shared mapping's changed pages over guest `[lo, hi)` back to its
 /// file ([`MapIo::flush_shared`]).
 fn write_back(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result<(), Errno> {
+    let live = map.gate.lock();
+    if !*live {
+        return Ok(());
+    }
+    write_back_locked(m, map, lo, hi)
+}
+
+fn write_back_locked(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result<(), Errno> {
     // The kernel's own reading of the mapping, whatever it allows.
     let user = m.take_user();
     let r = write_back_own(m, map, lo, hi);
@@ -12085,6 +12171,15 @@ fn write_back_own(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result
                     Err(Errno::EIO) if map.file.handle.graphics_memory() => {
                         // Device already logged the DMA failure; finish munmap /
                         // MAP_FIXED cleanly instead of leaving an untracked VMA.
+                        eprintln!(
+                            "[gex] shared write-back EIO: worker={} map=[{:#x},+{:#x}) off={:#x} at={:#x} len={:#x}",
+                            crate::sync::me(),
+                            map.start,
+                            map.len,
+                            map.offset,
+                            at,
+                            ps.min(to) - rs
+                        );
                         run_hashes.clear();
                         exact = false;
                     }
@@ -12130,6 +12225,10 @@ fn write_back_own(m: &GuestMem<'_>, map: &SharedMap, lo: u64, hi: u64) -> Result
 /// the program's ([`SharedMapView::catch_up`]).
 fn refresh(m: &mut GuestMem<'_>, map: &SharedMap, force: bool, seen: Option<u64>, keep_own: bool) -> Result<(), Errno> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let live = map.gate.lock();
+    if !*live {
+        return Ok(());
+    }
     // The count the lock call brought, when it did: unchanged, nothing to ask.
     // Without one, the count alone (no call where the filesystem keeps it
     // here), or for a filesystem that keeps none the write generation.
@@ -12249,9 +12348,9 @@ pub enum MapSync {
 // One empty-list test when the process has no shared mappings.
 
 /// The process's shared mappings over `[off, off + n)` of `file`: for each,
-/// the guest address of its first byte there, where that is in the range,
-/// and how long.
-fn shared_spans(shared: Option<&SharedMapView>, file: &OpenFile, off: u64, n: u64) -> Vec<(u64, u64, u64)> {
+/// the mapping (so callers can take its gate), the guest address of its first
+/// byte there, where that is in the range, and how long.
+fn shared_spans(shared: Option<&SharedMapView>, file: &OpenFile, off: u64, n: u64) -> Vec<(SharedMap, u64, u64, u64)> {
     let Some(view) = shared else { return Vec::new() };
     if n == 0 || file.handle.is_stream() {
         return Vec::new();
@@ -12262,7 +12361,7 @@ fn shared_spans(shared: Option<&SharedMapView>, file: &OpenFile, off: u64, n: u6
     for s in maps.iter().filter(|s| s.file.same_file(file)) {
         let (lo, hi) = (off.max(s.offset), end.min(s.offset + s.len));
         if lo < hi {
-            out.push((s.start + (lo - s.offset), lo - off, hi - lo));
+            out.push((s.clone(), s.start + (lo - s.offset), lo - off, hi - lo));
         }
     }
     out
@@ -12274,8 +12373,11 @@ fn shared_after_read(shared: Option<&SharedMapView>, m: &mut GuestMem<'_>, file:
     // The kernel's own copies between a buffer the call already used and
     // the mappings, whatever those allow the program.
     let user = m.take_user();
-    for (at, r, k) in shared_spans(shared, file, off, n) {
-        let _ = m.copy_within(at, buf + r, k as usize);
+    for (map, at, r, k) in shared_spans(shared, file, off, n) {
+        let live = map.gate.lock();
+        if *live {
+            let _ = m.copy_within(at, buf + r, k as usize);
+        }
     }
     m.set_user(user);
 }
@@ -12284,8 +12386,11 @@ fn shared_after_read(shared: Option<&SharedMapView>, m: &mut GuestMem<'_>, file:
 /// mappings.
 fn shared_after_write(shared: Option<&SharedMapView>, m: &mut GuestMem<'_>, file: &OpenFile, off: u64, buf: u64, n: u64) {
     let user = m.take_user();
-    for (at, r, k) in shared_spans(shared, file, off, n) {
-        let _ = m.copy_within(buf + r, at, k as usize);
+    for (map, at, r, k) in shared_spans(shared, file, off, n) {
+        let live = map.gate.lock();
+        if *live {
+            let _ = m.copy_within(buf + r, at, k as usize);
+        }
     }
     m.set_user(user);
 }
@@ -12307,9 +12412,12 @@ fn write_handing_over(m: &mut GuestMem<'_>, file: &Arc<OpenFile>, buf: u64, len:
         let data = m.read(buf, len as usize)?;
         file.write(data)
     };
-    if !maps.is_empty() {
+    // Re-snapshot after the host write so mappings torn down during `file.write`
+    // are skipped and mappings added concurrently are also refreshed.
+    let after: Vec<SharedMap> = shared.map(|s| s.get().iter().filter(|map| map.file.handle.graphics_memory()).cloned().collect()).unwrap_or_default();
+    if !after.is_empty() {
         let user = m.take_user();
-        for map in &maps {
+        for map in &after {
             let _ = refresh(m, map, true, None, false);
         }
         m.set_user(user);
@@ -13162,6 +13270,37 @@ pub struct SharedMap {
     /// for as long as it lasts: an alias's are added to it, and go when
     /// the whole does.
     pub hold: MapHold,
+    /// Per-mapping lifetime gate (rank `MAP`): held by every syncer
+    /// (`write_back`, `refresh`, `shared_after_*`, `truncate_file`) and set to
+    /// `false` on teardown before `unmap` / `discard_pages` can zero or reuse
+    /// the virtual range.
+    pub gate: MapGate,
+}
+
+/// [`SharedMap::gate`]: ranked mutex wrapper with manual `Debug`.
+#[derive(Clone)]
+pub struct MapGate(Arc<crate::sync::Mutex<bool>>);
+
+impl MapGate {
+    pub fn new() -> Self {
+        MapGate(Arc::new(crate::sync::Mutex::ranked(true, crate::sync::rank::MAP)))
+    }
+
+    pub fn lock(&self) -> crate::sync::MutexGuard<'_, bool> {
+        self.0.lock()
+    }
+}
+
+impl Default for MapGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for MapGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MapGate")
+    }
 }
 
 /// [`SharedMap::hold`].
@@ -13268,6 +13407,10 @@ pub fn page_hashes(bytes: &[u8]) -> Arc<[std::sync::atomic::AtomicU64]> {
 #[derive(Debug)]
 pub struct SharedMaps {
     list: Vec<SharedMap>,
+    /// Mappings currently flushing in teardown (`munmap` / `MAP_FIXED` /
+    /// `mremap`), kept visible to `mmap`'s `behind` flush and `own_pages`
+    /// until their final write-back completes and their gates are marked dead.
+    retiring: Vec<SharedMap>,
     view: Arc<SharedMapView>,
     recent: Vec<Recent>,
 }
@@ -13438,7 +13581,7 @@ impl SharedMaps {
             } else {
                 MapHold::default()
             };
-            self.list.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold });
+            self.list.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold, gate: MapGate::new() });
         }
         self.publish();
         // Never caught up: the next system call takes in whatever the files
@@ -13451,7 +13594,7 @@ impl SharedMaps {
 
 impl SharedMaps {
     pub fn new() -> SharedMaps {
-        SharedMaps { list: Vec::new(), view: Arc::new(SharedMapView::new(&[])), recent: Vec::new() }
+        SharedMaps { list: Vec::new(), retiring: Vec::new(), view: Arc::new(SharedMapView::new(&[])), recent: Vec::new() }
     }
 
     /// The published list, the same view for this process's whole life.
@@ -13471,14 +13614,155 @@ impl SharedMaps {
     }
 
     /// None any more: an exec's new image maps nothing of the old one's.
+    /// Retires every mapping's gate (rank `MAP` > `MM`) so stale snapshots
+    /// cannot touch the new address space.
     pub fn clear(&mut self) {
-        self.list.clear();
+        for s in self.list.drain(..).chain(self.retiring.drain(..)) {
+            *s.gate.lock() = false;
+        }
         self.recent.clear();
         self.publish();
     }
 
+    /// Whether any retiring mapping touches host pages in `[s, e)` (host page
+    /// size `p`), so `MemoryMap::own_pages` never discards a mapping mid-flush.
+    pub fn retiring_touches(&self, s: u64, e: u64, p: u64) -> bool {
+        self.retiring.iter().any(|m| m.start / p * p < e && s < (m.start + m.len).next_multiple_of(p))
+    }
+
+    /// All live and retiring mappings of `file` overlapping `[offset, offset + len)`.
+    pub fn all_overlapping_file(&self, file: &OpenFile, offset: u64, len: u64) -> Vec<SharedMap> {
+        let end = offset.saturating_add(len);
+        self.list
+            .iter()
+            .chain(self.retiring.iter())
+            .filter(|s| s.file.same_file(file) && s.offset < end && offset < s.offset + s.len)
+            .cloned()
+            .collect()
+    }
+
+    /// Extract every mapping overlapping `[addr, addr + len)` out of `list`
+    /// into `retiring` and publish immediately so no new syncer discovers them.
+    pub fn begin_retire(&mut self, addr: u64, len: u64) -> Vec<SharedMap> {
+        let end = addr.saturating_add(len);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while i < self.list.len() {
+            let s = &self.list[i];
+            if s.start < end && addr < s.start + s.len {
+                let m = self.list.remove(i);
+                self.retiring.push(m.clone());
+                gone.push(m);
+            } else {
+                i += 1;
+            }
+        }
+        if !gone.is_empty() {
+            self.publish();
+        }
+        gone
+    }
+
+    /// Extract the exact mapping starting at `addr` into `retiring` (for `mremap`).
+    pub fn begin_retire_exact(&mut self, addr: u64) -> Option<SharedMap> {
+        let i = self.list.iter().position(|s| s.start == addr)?;
+        let m = self.list.remove(i);
+        self.retiring.push(m.clone());
+        self.publish();
+        Some(m)
+    }
+
+    /// Remove a retiring mapping after its gate has been marked dead.
+    pub fn drop_retiring(&mut self, map: &SharedMap) {
+        self.retiring.retain(|r| !Arc::ptr_eq(&r.gate.0, &map.gate.0));
+    }
+
+    /// Put a mapping back into `list` if `mremap` failed before retiring its gate.
+    pub fn cancel_retire(&mut self, map: SharedMap) {
+        self.drop_retiring(&map);
+        self.list.push(map);
+        self.publish();
+    }
+
+    /// Complete retirement of `gone` for `[addr, addr + len)`: drop from
+    /// `retiring`, remember wholly-covered maps that flushed cleanly, and
+    /// re-insert any surviving partial head/tail pieces with fresh gates.
+    pub fn finish_retire(&mut self, gone: &[SharedMap], addr: u64, len: u64, ok: &[bool]) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let end = addr.saturating_add(len);
+        let p = crate::mem::PAGE_SIZE;
+        let slice_pages = |src: &[AtomicU64], from_pg: usize, to_pg: usize| -> Arc<[AtomicU64]> {
+            let from_pg = from_pg.min(src.len());
+            let to_pg = to_pg.min(src.len());
+            src[from_pg..to_pg].iter().map(|h| AtomicU64::new(h.load(Ordering::Relaxed))).collect()
+        };
+        let clip_holders = |holders: &[(u64, u64)], lo: u64, hi: u64| -> Vec<(u64, u64)> {
+            let mut out: Vec<(u64, u64)> = holders
+                .iter()
+                .filter_map(|&(a, l)| {
+                    let s = a.max(lo);
+                    let e = a.saturating_add(l).min(hi);
+                    (s < e).then_some((s, e - s))
+                })
+                .collect();
+            if out.is_empty() {
+                out.push((lo, hi - lo));
+            }
+            out
+        };
+        let mut added = false;
+        for (idx, s) in gone.iter().enumerate() {
+            self.drop_retiring(s);
+            let s_end = s.start.saturating_add(s.len);
+            if s.start >= addr && s_end <= end {
+                if ok.get(idx).copied().unwrap_or(false) {
+                    self.remember(s);
+                }
+                continue;
+            }
+            if s.start < addr {
+                let head_len = addr - s.start;
+                let head_pages = (head_len / p) as usize;
+                self.list.push(SharedMap {
+                    start: s.start,
+                    len: head_len,
+                    file: Arc::clone(&s.file),
+                    offset: s.offset,
+                    holders: clip_holders(&s.holders, s.start, addr),
+                    pages: slice_pages(&s.pages, 0, head_pages),
+                    changes: Default::default(),
+                    seen: Default::default(),
+                    hold: s.hold.clone(),
+                    gate: MapGate::new(),
+                });
+                added = true;
+            }
+            if end < s_end {
+                let tail_len = s_end - end;
+                let skip = end - s.start;
+                let tail_from = (skip / p) as usize;
+                self.list.push(SharedMap {
+                    start: end,
+                    len: tail_len,
+                    file: Arc::clone(&s.file),
+                    offset: s.offset + skip,
+                    holders: clip_holders(&s.holders, end, s_end),
+                    pages: slice_pages(&s.pages, tail_from, s.pages.len()),
+                    changes: Default::default(),
+                    seen: Default::default(),
+                    hold: s.hold.clone(),
+                    gate: MapGate::new(),
+                });
+                added = true;
+            }
+        }
+        if added {
+            self.publish();
+        }
+    }
+
     /// A forked child's list: the same mappings, with their own view and
-    /// their own copy of the page hashes.
+    /// their own copy of the page hashes and fresh independent gates.
     pub fn fork_copy(&self) -> SharedMaps {
         use std::sync::atomic::{AtomicU64, Ordering};
         let list: Vec<SharedMap> = self
@@ -13488,11 +13772,12 @@ impl SharedMaps {
                 pages: s.pages.iter().map(|h| AtomicU64::new(h.load(Ordering::Relaxed))).collect(),
                 changes: Arc::new(AtomicU64::new(s.changes.load(Ordering::Relaxed))),
                 seen: Arc::new(AtomicU64::new(s.seen.load(Ordering::Relaxed))),
+                gate: MapGate::new(),
                 ..s.clone()
             })
             .collect();
         let view = Arc::new(SharedMapView::new(&list));
-        SharedMaps { list, view, recent: Vec::new() }
+        SharedMaps { list, retiring: Vec::new(), view, recent: Vec::new() }
     }
 
     /// Mapping `s` as text, all but its file, for a fork's child in another
@@ -13528,7 +13813,7 @@ impl SharedMaps {
             .collect::<Option<Arc<[std::sync::atomic::AtomicU64]>>>()?;
         // The count is not carried: the child's hashes are taken as unknown
         // against the file's count, and its next mapping hashes afresh.
-        self.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold: MapHold::default() });
+        self.push(SharedMap { start, len, file, offset, holders, pages, changes: Default::default(), seen: Default::default(), hold: MapHold::default(), gate: MapGate::new() });
         Some(())
     }
 
@@ -13580,10 +13865,18 @@ impl SharedMaps {
     /// writing can be frozen once it is reaped). The mappings themselves
     /// stay for what may still read them.
     pub fn drop_holds(&mut self) {
-        if self.list.iter().any(|s| !s.hold.0.is_empty()) {
-            for s in &mut self.list {
+        let mut changed = false;
+        for s in &mut self.list {
+            *s.gate.lock() = false;
+            if !s.hold.0.is_empty() {
                 s.hold.0.clear();
+                changed = true;
             }
+        }
+        for s in self.retiring.drain(..) {
+            *s.gate.lock() = false;
+        }
+        if changed {
             self.publish();
         }
     }
@@ -22021,8 +22314,8 @@ mod tests {
         let mut maps = SharedMaps::new();
         let view = Arc::clone(maps.view());
         assert!(view.of(&a).is_none());
-        maps.push(SharedMap { start: 0x10000, len: 0x4000, file: Arc::clone(&a), offset: 0, holders: Vec::new(), pages: page_hashes(&[0; 0x4000]), changes: Default::default(), seen: Default::default(), hold: MapHold::default() });
-        maps.push(SharedMap { start: 0x20000, len: 0x1000, file: Arc::clone(&b), offset: 0, holders: Vec::new(), pages: page_hashes(&[0; 0x1000]), changes: Default::default(), seen: Default::default(), hold: MapHold::default() });
+        maps.push(SharedMap { start: 0x10000, len: 0x4000, file: Arc::clone(&a), offset: 0, holders: Vec::new(), pages: page_hashes(&[0; 0x4000]), changes: Default::default(), seen: Default::default(), hold: MapHold::default(), gate: MapGate::new() });
+        maps.push(SharedMap { start: 0x20000, len: 0x1000, file: Arc::clone(&b), offset: 0, holders: Vec::new(), pages: page_hashes(&[0; 0x1000]), changes: Default::default(), seen: Default::default(), hold: MapHold::default(), gate: MapGate::new() });
         let held = view.get();
         assert_eq!(view.of(&a).map(|m| (m.start, m.len)), Some((0x10000, 0x4000)));
         assert_eq!(view.of(&b).map(|m| m.start), Some(0x20000));
@@ -22041,7 +22334,7 @@ mod tests {
     fn a_pool_is_the_mapping_that_holds_it() {
         let file = |name: &str| OpenFile::new(Arc::new(crate::unix::MemFd::new(name)), name.into(), 0, true, true);
         let a = file("pool");
-        let map = |start, len, offset| SharedMap { start, len, file: Arc::clone(&a), offset, holders: Vec::new(), pages: page_hashes(&[0; 0x1000]), changes: Default::default(), seen: Default::default(), hold: MapHold::default() };
+        let map = |start, len, offset| SharedMap { start, len, file: Arc::clone(&a), offset, holders: Vec::new(), pages: page_hashes(&[0; 0x1000]), changes: Default::default(), seen: Default::default(), hold: MapHold::default(), gate: MapGate::new() };
         let mut maps = SharedMaps::new();
         let view = Arc::clone(maps.view());
         maps.push(map(0xde56000, 0x1000, 0));
@@ -23075,6 +23368,365 @@ mod tests {
         m.write(0x07012000, b"A").unwrap();
         assert_eq!(unmap(&mut m, &mut k), 0);
         assert_eq!(at_file(&mut m, &mut k, 0x2000), b'A', "the page put back as it was is written back");
+    }
+
+    /// Stale SharedMap snapshot after munmap + anonymous remap: neither
+    /// `write_back` nor `refresh` on the retired snapshot may touch the file
+    /// or the newly mapped memory at the same address.
+    #[test]
+    fn stale_shared_map_snapshot_is_inert_after_munmap() {
+        use crate::mem::{flags as mf, prot};
+        const MAGIC: [u8; 8] = 0x2474_39a8_7e42_e932u64.to_le_bytes();
+        let (_, mut k) = setup();
+        let mut buf = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut buf);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        m.write(0x20000, b"/meta\0").unwrap();
+        let fd = sys_locked(&mut m, &mut k, at, nr::OPENAT, &[(-100i64) as u64, 0x20000, (oflags::O_RDWR | oflags::O_CREAT) as u64, 0o644]);
+        m.write(0x21000, &vec![0u8; 0x2000]).unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::PWRITE64, &[fd, 0x21000, 0x2000, 0]), 0x2000);
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x2000, rw, mf::SHARED | mf::FIXED, fd, 0]), 0x07010000);
+        m.write(0x07011000, &MAGIC).unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MSYNC, &[0x07010000, 0x2000, 4]), 0);
+        // Take a snapshot as another thread in `release_shared` / `refresh` would.
+        let stale = k.mem.shared_maps().get();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07010000, 0x2000]), 0);
+        // Re-map anonymous memory at the exact same address and zero/fill it.
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x2000, rw, mf::PRIVATE | mf::ANONYMOUS | mf::FIXED, !0, 0]), 0x07010000);
+        m.write(0x07011000, &[0u8; 8]).unwrap();
+        // Stale write_back must NOT write zeros over MAGIC in the file.
+        write_back(&m, &stale[0], 0, u64::MAX).unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::PREAD64, &[fd, 0x22000, 8, 0x1000]), 8);
+        assert_eq!(m.read(0x22000, 8).unwrap(), &MAGIC, "stale write_back clobbered file magic");
+        // Stale refresh must NOT overwrite the new anonymous mapping with file bytes.
+        m.write(0x07011000, b"NEW_ANON").unwrap();
+        refresh(&mut m, &stale[0], true, None, false).unwrap();
+        assert_eq!(m.read(0x07011000, 8).unwrap(), b"NEW_ANON", "stale refresh clobbered new anonymous VMA");
+    }
+
+    /// Multi-threaded deterministic barrier regression for the boot67
+    /// `CbExternalMetadata` race: Thread 1 triggers `munmap` (which flushes
+    /// and invokes `HostPages::discard`), while Thread 2 holds a pre-`munmap`
+    /// `SharedMapView` snapshot and races `write_back` (with zeroed/discarded
+    /// pages) and `refresh` right while Thread 1 is inside `munmap`.
+    #[test]
+    fn concurrent_munmap_discard_never_writes_zeros_over_magic() {
+        use crate::mem::{flags as mf, prot, HostPages};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+        const MAGIC: [u8; 8] = 0x2474_39a8_7e42_e932u64.to_le_bytes();
+
+        #[derive(Debug)]
+        struct BarrierFile {
+            data: std::sync::Mutex<Vec<u8>>,
+            write_hit: Arc<Barrier>,
+            armed: Arc<AtomicBool>,
+        }
+        impl crate::vfs::FileHandle for BarrierFile {
+            fn read_at(&self, off: u64, buf: &mut [u8]) -> SysResult {
+                let d = self.data.lock().unwrap();
+                let o = (off as usize).min(d.len());
+                let n = buf.len().min(d.len() - o);
+                buf[..n].copy_from_slice(&d[o..o + n]);
+                Ok(n as u64)
+            }
+            fn write_at(&self, off: u64, buf: &[u8]) -> SysResult {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    self.write_hit.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let mut d = self.data.lock().unwrap();
+                let o = (off as usize).min(d.len());
+                let n = buf.len().min(d.len() - o);
+                d[o..o + n].copy_from_slice(&buf[..n]);
+                Ok(n as u64)
+            }
+            fn metadata(&self) -> Result<crate::vfs::Metadata, Errno> {
+                Ok(crate::vfs::Metadata {
+                    file_type: crate::vfs::FileType::Regular,
+                    size: self.data.lock().unwrap().len() as u64,
+                    mode: 0o666,
+                    ino: 777,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                })
+            }
+        }
+
+        let (_, mut k) = setup();
+        let discarded = Arc::new(AtomicBool::new(false));
+        let discarded2 = Arc::clone(&discarded);
+        let discard = Arc::new(move |_start: u64, _end: u64| {
+            discarded2.store(true, Ordering::Release);
+            true
+        });
+        let moves = Arc::new(|_: u64, _: u64, _: u64| false);
+        k.mem.lock().set_host_pages(HostPages::new(4096, discard, moves));
+
+        let mut init_bytes = vec![0u8; 0x2000];
+        init_bytes[0x1000..0x1008].copy_from_slice(&MAGIC);
+        let barrier = Arc::new(Barrier::new(2));
+        let armed = Arc::new(AtomicBool::new(false));
+        let bf = Arc::new(BarrierFile {
+            data: std::sync::Mutex::new(init_bytes),
+            write_hit: Arc::clone(&barrier),
+            armed: Arc::clone(&armed),
+        });
+        let fd = k.fds.insert(OpenFile::new(Arc::clone(&bf) as Arc<dyn crate::vfs::FileHandle>, "/cb".into(), 0, true, true), false).unwrap() as u64;
+
+        let mut buf = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut buf);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x2000, rw, mf::SHARED | mf::FIXED, fd, 0]), 0x07010000);
+        // Dirty page 0 so munmap's final write_back enters `write_at` and hits the barrier.
+        m.write(0x07010000, b"PIX").unwrap();
+        let snap = k.mem.shared_maps().get();
+        assert_eq!(snap.len(), 1);
+        armed.store(true, Ordering::Release);
+        let barrier2 = Arc::clone(&barrier);
+        let worker = std::thread::spawn(move || {
+            // Simulate a sibling Worker whose view of `[0x07010000, +0x2000)` is zeroed (discarded).
+            let mut zero_buf = vec![0u8; 0x0708_0000];
+            let mut m2 = GuestMem::new(&mut zero_buf);
+            barrier2.wait();
+            // Fires while munmap holds `snap[0].gate`; must block until `*live = false`, then no-op.
+            write_back(&m2, &snap[0], 0, u64::MAX).unwrap();
+            m2.write(0x07011000, b"KEEPME!!").unwrap();
+            refresh(&mut m2, &snap[0], true, None, false).unwrap();
+            assert_eq!(m2.read(0x07011000, 8).unwrap(), b"KEEPME!!", "retired refresh touched memory");
+        });
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07010000, 0x2000]), 0);
+        worker.join().unwrap();
+        assert!(discarded.load(Ordering::Acquire), "munmap should call discard_pages");
+        let d = bf.data.lock().unwrap();
+        assert_eq!(&d[0..3], b"PIX", "munmap final write-back must persist");
+        assert_eq!(&d[0x1000..0x1008], &MAGIC, "concurrent stale write_back overwrote file magic");
+    }
+
+    /// Partial unmap (head, middle, tail) splits surviving ranges with fresh
+    /// gates so later stores to the remaining pages still flush on `msync`.
+    #[test]
+    fn partial_munmap_splits_surviving_shared_mappings() {
+        use crate::mem::{flags as mf, prot};
+        let (_, mut k) = setup();
+        let mut buf = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut buf);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        m.write(0x20000, b"/part\0").unwrap();
+        let fd = sys_locked(&mut m, &mut k, at, nr::OPENAT, &[(-100i64) as u64, 0x20000, (oflags::O_RDWR | oflags::O_CREAT) as u64, 0o644]);
+        m.write(0x21000, &vec![b'0'; 0x5000]).unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::PWRITE64, &[fd, 0x21000, 0x5000, 0]), 0x5000);
+        // Map 5 pages [0..5).
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x5000, rw, mf::SHARED | mf::FIXED, fd, 0]), 0x07010000);
+        // Unmap middle page (page 2): leaves [0..2) and [3..5).
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07012000, 0x1000]), 0);
+        assert_eq!(k.mem.lock().log.shared_maps.len(), 2);
+        // Unmap head page (page 0): leaves [1..2) and [3..5).
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07010000, 0x1000]), 0);
+        // Unmap tail page (page 4): leaves [1..2) and [3..4).
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07014000, 0x1000]), 0);
+        assert_eq!(k.mem.lock().log.shared_maps.len(), 2);
+        // Store to surviving pages 1 and 3 and flush with msync.
+        m.write(0x07011000, b"ONE").unwrap();
+        m.write(0x07013000, b"THR").unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MSYNC, &[0x07011000, 0x1000, 4]), 0);
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MSYNC, &[0x07013000, 0x1000, 4]), 0);
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::PREAD64, &[fd, 0x22000, 3, 0x1000]), 3);
+        assert_eq!(m.read(0x22000, 3).unwrap(), b"ONE");
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::PREAD64, &[fd, 0x22000, 3, 0x3000]), 3);
+        assert_eq!(m.read(0x22000, 3).unwrap(), b"THR");
+    }
+
+    /// `munmap` always completes `mm.unmap` even if write-back fails with an I/O error.
+    #[test]
+    fn munmap_unmaps_even_when_write_back_fails() {
+        use crate::mem::{flags as mf, prot};
+        #[derive(Debug)]
+        struct FailWriteFile;
+        impl crate::vfs::FileHandle for FailWriteFile {
+            fn read_at(&self, _: u64, buf: &mut [u8]) -> SysResult {
+                buf.fill(0);
+                Ok(buf.len() as u64)
+            }
+            fn write_at(&self, _: u64, _: &[u8]) -> SysResult {
+                Err(Errno::EIO)
+            }
+            fn metadata(&self) -> Result<crate::vfs::Metadata, Errno> {
+                Ok(crate::vfs::Metadata {
+                    file_type: crate::vfs::FileType::Regular,
+                    size: 0x1000,
+                    mode: 0o666,
+                    ino: 999,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                })
+            }
+        }
+        let (_, mut k) = setup();
+        let mut buf = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut buf);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        let fd = k.fds.insert(OpenFile::new(Arc::new(FailWriteFile), "/fail".into(), 0, true, true), false).unwrap() as u64;
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x1000, rw, mf::SHARED | mf::FIXED, fd, 0]), 0x07010000);
+        m.write(0x07010000, b"dirty").unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[0x07010000, 0x1000]), 0);
+        assert!(k.mem.lock().vma_at(0x07010000).is_none(), "VMA must be unmapped despite write-back EIO");
+        assert!(k.mem.lock().log.shared_maps.is_empty());
+    }
+
+    /// `mremap_shared` holds its new gate until read-in + hashing finish so a
+    /// concurrent `release_shared` cannot write uninitialized bytes over the file.
+    #[test]
+    fn mremap_shared_against_concurrent_release_shared() {
+        use crate::mem::{flags as mf, prot};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        #[derive(Debug)]
+        struct ReadBarrierFile {
+            data: std::sync::Mutex<Vec<u8>>,
+            read_hit: Arc<Barrier>,
+            armed: Arc<AtomicBool>,
+        }
+        impl crate::vfs::FileHandle for ReadBarrierFile {
+            fn read_at(&self, off: u64, buf: &mut [u8]) -> SysResult {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    self.read_hit.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let d = self.data.lock().unwrap();
+                let o = (off as usize).min(d.len());
+                let n = buf.len().min(d.len() - o);
+                buf[..n].copy_from_slice(&d[o..o + n]);
+                Ok(n as u64)
+            }
+            fn write_at(&self, off: u64, buf: &[u8]) -> SysResult {
+                let mut d = self.data.lock().unwrap();
+                let o = (off as usize).min(d.len());
+                let n = buf.len().min(d.len() - o);
+                d[o..o + n].copy_from_slice(&buf[..n]);
+                Ok(n as u64)
+            }
+            fn metadata(&self) -> Result<crate::vfs::Metadata, Errno> {
+                Ok(crate::vfs::Metadata {
+                    file_type: crate::vfs::FileType::Regular,
+                    size: self.data.lock().unwrap().len() as u64,
+                    mode: 0o666,
+                    ino: 778,
+                    mtime: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    dev: 0,
+                    times: Default::default(),
+                    owner: None,
+                })
+            }
+        }
+
+        let (_, mut k) = setup();
+        let payload = vec![0x5Au8; 0x2000];
+        let barrier = Arc::new(Barrier::new(2));
+        let armed = Arc::new(AtomicBool::new(false));
+        let rf = Arc::new(ReadBarrierFile {
+            data: std::sync::Mutex::new(payload.clone()),
+            read_hit: Arc::clone(&barrier),
+            armed: Arc::clone(&armed),
+        });
+        let fd = k.fds.insert(OpenFile::new(Arc::clone(&rf) as Arc<dyn crate::vfs::FileHandle>, "/mr".into(), 0, true, true), false).unwrap() as u64;
+        let mut backing = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut backing);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        let p1 = sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x1000, rw, mf::SHARED | mf::FIXED, fd, 0]);
+        assert_eq!(p1, 0x07010000);
+        let shared = Arc::clone(k.mem.shared_maps());
+        armed.store(true, Ordering::Release);
+        let barrier2 = Arc::clone(&barrier);
+        let worker = std::thread::spawn(move || {
+            let mut m2_buf = vec![0x5Au8; 0x0708_0000];
+            let mut m2 = GuestMem::new(&mut m2_buf);
+            barrier2.wait();
+            // Fires right after `mremap_shared` published `new_map` with zero hashes,
+            // while `new_gate` is still held across `read_in` + hashing.
+            release_shared(Some(&shared), &mut m2);
+        });
+        let p2 = sys_locked(&mut m, &mut k, at, nr::MREMAP, &[p1 as u64, 0x1000, 0x2000, 0]);
+        assert_eq!(p2, 0x07010000);
+        worker.join().unwrap();
+        assert_eq!(*rf.data.lock().unwrap(), payload, "mremap_shared + release_shared corrupted file bytes");
+    }
+
+    /// Fork gives the child an independent `MapGate`: retiring the parent's
+    /// mapping must not kill the child's mapping gate.
+    #[test]
+    fn fork_copy_gives_child_independent_gate() {
+        let file = OpenFile::new(Arc::new(crate::unix::MemFd::new("fk")), "fk".into(), 0, true, true);
+        let mut parent = SharedMaps::new();
+        parent.push(SharedMap {
+            start: 0x10000,
+            len: 0x1000,
+            file,
+            offset: 0,
+            holders: vec![(0x10000, 0x1000)],
+            pages: page_hashes(&[0; 0x1000]),
+            changes: Default::default(),
+            seen: Default::default(),
+            hold: MapHold::default(),
+            gate: MapGate::new(),
+        });
+        let child = parent.fork_copy();
+        assert!(!Arc::ptr_eq(&parent[0].gate.0, &child[0].gate.0));
+        parent.clear();
+        assert!(parent.view().get().is_empty());
+        assert!(*child[0].gate.lock(), "child gate must stay live after parent clear");
+    }
+
+    /// Aliasing two holders + retiring the last holder: a subsequent `mmap`
+    /// sees the retiring map's final write-back cleanly and never aliases a
+    /// mapping being torn down.
+    #[test]
+    fn alias_unmap_retires_atomically_with_unalias() {
+        use crate::mem::{flags as mf, prot};
+        let (_, mut k) = setup();
+        let mut buf = vec![0u8; 0x0708_0000];
+        let at = k.ctx_addr;
+        let mut m = GuestMem::new(&mut buf);
+        let rw = (prot::READ | prot::WRITE) as u64;
+        m.write(0x20000, b"/al\0").unwrap();
+        let fd = sys_locked(&mut m, &mut k, at, nr::OPENAT, &[(-100i64) as u64, 0x20000, (oflags::O_RDWR | oflags::O_CREAT) as u64, 0o644]);
+        m.write(0x21000, &vec![0u8; 0x1000]).unwrap();
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::PWRITE64, &[fd, 0x21000, 0x1000, 0]), 0x1000);
+        let a1 = sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x1000, rw, mf::SHARED | mf::FIXED, fd, 0]);
+        let a2 = sys_locked(&mut m, &mut k, at, nr::MMAP, &[0, 0x1000, rw, mf::SHARED, fd, 0]);
+        assert_eq!(a1, 0x07010000);
+        assert_eq!(a1, a2, "second MAP_SHARED aliases first");
+        m.write(a1 as u64, b"ALIVE").unwrap();
+        // First munmap keeps the alias alive.
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[a1 as u64, 0x1000]), 0);
+        assert_eq!(k.mem.lock().log.shared_maps.len(), 1);
+        let gate_before = k.mem.lock().log.shared_maps[0].gate.clone();
+        assert!(*gate_before.lock());
+        // Last munmap flushes, retires gate, and unmaps.
+        assert_eq!(sys_locked(&mut m, &mut k, at, nr::MUNMAP, &[a2 as u64, 0x1000]), 0);
+        assert!(!*gate_before.lock());
+        assert!(k.mem.lock().log.shared_maps.is_empty());
+        // Fresh mmap sees the flushed bytes.
+        let a3 = sys_locked(&mut m, &mut k, at, nr::MMAP, &[0x07010000, 0x1000, rw, mf::SHARED | mf::FIXED, fd, 0]);
+        assert_eq!(a3, 0x07010000);
+        assert_eq!(m.read(a3 as u64, 5).unwrap(), b"ALIVE");
     }
 
     /// The mapping calls through the lock-free path ([`MapIo`]) answer as

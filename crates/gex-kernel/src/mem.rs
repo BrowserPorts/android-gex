@@ -2965,7 +2965,9 @@ impl MemoryMap {
     /// another range.
     fn own_pages(&self, s: u64, e: u64, p: u64) -> bool {
         let touches = |a: u64, b: u64| a < e && s < b;
-        !self.aliases.ranges.iter().any(|&(a, b)| touches(a, b)) && !self.log.shared_maps.iter().any(|m| touches(m.start / p * p, (m.start + m.len).next_multiple_of(p)))
+        !self.aliases.ranges.iter().any(|&(a, b)| touches(a, b))
+            && !self.log.shared_maps.iter().any(|m| touches(m.start / p * p, (m.start + m.len).next_multiple_of(p)))
+            && !self.log.shared_maps.retiring_touches(s, e, p)
     }
 
     /// Move the host pages of `[src, src + len)` to the same places of
