@@ -13,8 +13,8 @@ cache, and native host OpenGL ES:
 
 - `patches/0001-node-gex.patch` — lifts V8's `memory64` ceiling from 16 GiB to
   64 GiB (`V8_GEX_MAX_MEM64_PAGES`), widens `wasm_max_committed_code_mb` above
-  4 GiB, raises `kWasmCodePointerTableReservationSize` from 128 MiB to 512 MiB
-  (33.5M process-wide entries), discards freed Wasm code pages via
+  4 GiB, raises `kWasmCodePointerTableReservationSize` from 128 MiB to 2 GiB
+  (268.4M process-wide entries), discards freed Wasm code pages via
   `DiscardSystemPages` on Linux so `WasmCodeManager::Decommit` does not split
   code VMAs up to `vm.max_map_count`, and adds `module.compileWasmCached(bytes)`
   on top of Node's wasm compile cache (PR #66191).

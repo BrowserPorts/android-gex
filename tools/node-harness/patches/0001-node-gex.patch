@@ -2,16 +2,17 @@ diff --git a/deps/v8/include/v8-internal.h b/deps/v8/include/v8-internal.h
 index 2c9ab677..be8dc1e8 100644
 --- a/deps/v8/include/v8-internal.h
 +++ b/deps/v8/include/v8-internal.h
-@@ -935,7 +935,11 @@ static_assert((1 << (32 - kTrustedPointerHandleShift)) == kMaxTrustedPointers,
+@@ -935,7 +935,12 @@ static_assert((1 << (32 - kTrustedPointerHandleShift)) == kMaxTrustedPointers,
  // The size of the virtual memory reservation for the Wasm code pointer table.
  // As with the other tables, a maximum table size in combination with shifted
  // indices allows omitting bounds checks.
 -constexpr size_t kWasmCodePointerTableReservationSize = 128 * MB;
-+// gex: raised from 128 * MB (8.38M entries) to 512 * MB (33.55M entries) so
-+// multi-process Android 17 boots with 68+ concurrent processes and ART JIT do
-+// not exhaust the process-wide WasmCodePointerTable. Keep the `wcpt512m` key
++// gex: raised from 128 * MB (16.77M entries without sandbox / 8.38M with) to
++// size_t{2} * GB (268.4M entries without sandbox / 134.2M with) so
++// multi-process Android 17 boots with 85+ concurrent processes and ART JIT do
++// not exhaust the process-wide WasmCodePointerTable. Keep the `wcpt2g` key
 +// tag in lib/module.js in sync if this constant changes.
-+constexpr size_t kWasmCodePointerTableReservationSize = 512 * MB;
++constexpr size_t kWasmCodePointerTableReservationSize = size_t{2} * GB;
  
  // Constants that can be used to mark places that should be modified once
  // certain types of objects are moved out of the sandbox and into trusted space.
@@ -113,7 +114,7 @@ index 60ba0803..4a1d81fd 100644
  
 +// gex fork: compile a WebAssembly.Module from bytes through the compile cache
 +// (module.enableCompileCache() / NODE_COMPILE_CACHE). The entry is keyed by a
-+// SHA-256 of the wire bytes plus a compile-time ABI tag (`wcpt512m`) covering
++// SHA-256 of the wire bytes plus a compile-time ABI tag (`wcpt2g`) covering
 +// gex's V8 constants (such as kWasmCodePointerTableReservationSize); V8 flags
 +// are covered by the cache directory's version tag and by V8's own check on
 +// deserialization. Without an enabled cache this is just
@@ -137,7 +138,7 @@ index 60ba0803..4a1d81fd 100644
 +    saveWasmCompileCacheEntry,
 +  } = internalBinding('modules');
 +  const { createHash } = require('crypto');
-+  const key = `wasm-bytes:wcpt512m:sha256:${createHash('sha256').update(view).digest('hex')}`;
++  const key = `wasm-bytes:wcpt2g:sha256:${createHash('sha256').update(view).digest('hex')}`;
 +  const entry = getWasmCompileCacheEntry(view, key, options);
 +  if (entry?.module !== undefined) {
 +    compileWasmCached.lastResult = 'hit';
