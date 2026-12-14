@@ -1985,7 +1985,7 @@ export class Gex {
         this.#noSlot = true;
         throw new Error('gex: no shim stack slot left for this Worker (every slot of this process is held)');
       }
-      this.#stackTop = at ? at | 0 : SHIM_STACK_TOP | 0;
+      this.#stackTop = at ? (at >>> 0) : SHIM_STACK_TOP;
       // A test's: this Worker's stack guard broken, as an overrun leaves it,
       // for the tripwire at its next syscall.
       if (globalThis.GEX_TEST_BREAK_STACK_GUARD) this.#shim.exports.gex_test_break_stack_guard?.();

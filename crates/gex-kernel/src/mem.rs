@@ -918,6 +918,18 @@ pub fn set_high_arena_full_hook(f: fn(u64, u64, u64)) {
     let _ = HIGH_ARENA_FULL_HOOK.set(f);
 }
 
+/// Current upper reach of the host's low-4G shim arena (`ARENA_NEXT`), so
+/// low-4G hint fallbacks never pick an address already claimed by the shim.
+static LOW_ARENA_CURSOR: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+pub fn set_low_arena_cursor(f: fn() -> u64) {
+    let _ = LOW_ARENA_CURSOR.set(f);
+}
+
+fn low_arena_cursor() -> u64 {
+    LOW_ARENA_CURSOR.get().map_or(0, |f| f())
+}
+
 fn arena_full(lo: u64, hi: u64, len: u64) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2247,14 +2259,15 @@ impl MemoryMap {
             }
             // In AArch64 mem64, when a hint below 4 GiB is free in the guest's
             // own map (`is_free`) but refused only because it touches runtime
-            // memory or the browser shim's heap, search the unused
-            // `[MMAP_TOP, min(4 GiB, limit))` band before falling through to
-            // the >= 4 GiB high arena. Otherwise callers that probe free low
-            // space with `msync` and reject >= 4 GiB results (such as ART's
-            // `MemMap::MapInternal` low-4GB reservation) loop scanning pages.
-            let low_hi = (1u64 << 32).min(self.limit());
-            if !gex_abi::X86 && gex_abi::mem64() && addr < low_hi && self.is_free(addr, end) {
-                if let Some(low) = self.first_fit(gex_abi::MMAP_TOP, low_hi, len) {
+            // memory or the browser shim's heap, search top-down inside
+            // `[max(MMAP_TOP, low_arena_cursor), min(GUEST_MEM_BYTES, limit))`
+            // before falling through to the >= 4 GiB high arena. Placing these
+            // islands top-down keeps them away from the bottom-up shim heap
+            // while avoiding ART's `MemMap::MapInternal` page-by-page rescan.
+            let low_hi = gex_abi::GUEST_MEM_BYTES.min(self.limit());
+            let low_lo = page_align_up(gex_abi::MMAP_TOP.max(low_arena_cursor()));
+            if !gex_abi::X86 && gex_abi::mem64() && addr < low_hi && low_lo < low_hi && self.is_free(addr, end) {
+                if let Some(low) = self.last_fit_aligned(low_lo, low_hi, len, PAGE_SIZE) {
                     if !hits_runtime(low, low + len) && self.claim(low, low + len).is_ok() {
                         self.insert_mapped(low, low + len, prot, name, origin);
                         return Ok(low);

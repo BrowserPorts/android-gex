@@ -21,7 +21,11 @@ mod stub {
     static ARENA_CEILING: AtomicU64 = AtomicU64::new(gex_abi::MMAP_TOP);
 
     pub(crate) fn arena_ceiling() -> u64 {
-        ARENA_CEILING.load(Ordering::Relaxed)
+        if gex_abi::mem64() {
+            gex_abi::GUEST_MEM_BYTES
+        } else {
+            ARENA_CEILING.load(Ordering::Relaxed)
+        }
     }
 
     pub(crate) fn raise_native_ceiling() {
@@ -99,7 +103,11 @@ mod imp {
     static ARENA_CEILING: AtomicU64 = AtomicU64::new(gex_abi::MMAP_TOP);
 
     pub(crate) fn arena_ceiling() -> u64 {
-        ARENA_CEILING.load(Ordering::Relaxed)
+        if gex_abi::mem64() {
+            gex_abi::GUEST_MEM_BYTES
+        } else {
+            ARENA_CEILING.load(Ordering::Relaxed)
+        }
     }
 
     /// A process that translates nothing (no placement window) names no

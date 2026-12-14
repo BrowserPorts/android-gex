@@ -4219,7 +4219,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
                 gex_heap_used_kib() / 1024,
                 gex_heap_total_kib() / 1024,
                 ARENA_NEXT.load(std::sync::atomic::Ordering::Relaxed),
-                gex_abi::MMAP_TOP,
+                winspace::arena_ceiling(),
                 warch::memory_size(0) as u64 * 65536 / (1024 * 1024),
             ));
         }
@@ -5107,7 +5107,7 @@ fn arena_take_for(len: u64, guest: bool) -> Option<u64> {
             // Whose arena: every Worker logs to the same console. A plain
             // atomic, safe here where borrowing the host is not.
             my_pid(),
-            gex_abi::MMAP_TOP,
+            winspace::arena_ceiling(),
             ARENA_SPENT[0].load(std::sync::atomic::Ordering::Relaxed) >> 20,
             ARENA_SPENT[1].load(std::sync::atomic::Ordering::Relaxed) >> 20,
             ARENA_SPENT[2].load(std::sync::atomic::Ordering::Relaxed) >> 20,
@@ -5273,9 +5273,9 @@ fn arena_back(start: u64, end: u64) -> Option<u64> {
     }
     if gex_abi::mem64() {
         let floor = if cur != 0 { cur } else { gex_kernel::mem::arena_bottom().max(used_top()) };
-        if start >= floor
-            && (memmap::within_island(start, end)
-                || memmap::claim_island(start, end, &ARENA_NEXT, "guest mem64 hint above the arena"))
+        if memmap::within_island(start, end)
+            || (start >= floor
+                && memmap::claim_island(start, end, &ARENA_NEXT, "guest mem64 hint above the arena"))
         {
             return Some(gex_kernel::mem::BACKED_ISLAND);
         }
@@ -5349,6 +5349,10 @@ static HIGH_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 ///
 /// The same cursor this module's heap takes from, so the two can never hand
 /// out the same bytes. Zero means the memory would not grow.
+fn arena_cursor() -> u64 {
+    ARENA_NEXT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn arena_grow(len: u64) -> u64 {
     let at = arena_take_for(len, true).unwrap_or(0);
     if at != 0 {
@@ -7259,7 +7263,7 @@ pub extern "C" fn gex_worker_init() -> u32 {
     // until `gex_worker_release` -- and the memory behind it has been grown to
     // cover it.
     unsafe {
-        let at = base as u32 as *mut u8;
+        let at = base as usize as *mut u8;
         __wasm_init_tls(at.add(slots::STACK));
         CLAIMED.with(|c| c.set(true));
         // The thread-locals exist now, so this is the first thing that can be
@@ -8336,13 +8340,15 @@ pub extern "C" fn gex_image_runs64(start: u64, end: u64, out: u32, cap: u32) -> 
 /// address space `[arena_top, IMAGE_ZONE64)` is never read or faulted.
 #[no_mangle]
 pub extern "C" fn gex_arena_top() -> u64 {
-    let base = ARENA_NEXT
+    let mut base = ARENA_NEXT
         .load(std::sync::atomic::Ordering::Acquire)
         .max(HEAP_REACH.load(std::sync::atomic::Ordering::Acquire))
         .max(IMAGE_ISLAND[1].load(std::sync::atomic::Ordering::Relaxed))
-        .max(ADOPTED_TOP.load(std::sync::atomic::Ordering::Acquire))
         .max(gex_kernel::mem::arena_bottom())
         .max(LOW_END);
+    if !INHERITED_ISLANDS.load(std::sync::atomic::Ordering::Acquire) {
+        base = base.max(ADOPTED_TOP.load(std::sync::atomic::Ordering::Acquire));
+    }
     if gex_abi::mem64() {
         base.min(gex_abi::DISPATCH_DIR64)
     } else {
@@ -8580,6 +8586,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     kernel.pins = Arc::new(std::mem::take(&mut *PINS.0.borrow_mut()).into_iter().collect());
     // This host's memory has to be allocated up to whatever the map hands
     // out, so the map asks before it hands anything out.
+    gex_kernel::mem::set_low_arena_cursor(arena_cursor);
     kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     wire_host_pages(&mut kernel.mem.lock());
@@ -14957,6 +14964,7 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     // did not copy `IDENTITY` here is not root and every forked `dpkg` refuses.
     kernel.creds.set_uid(unsafe { IDENTITY.0 });
     kernel.creds.set_gid(unsafe { IDENTITY.1 });
+    gex_kernel::mem::set_low_arena_cursor(arena_cursor);
     kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     wire_host_pages(&mut kernel.mem.lock());
@@ -15373,7 +15381,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     }
     let dead: Option<Vec<(u64, u64)>> = dead
         .iter()
-        .map(|&(lo, hi)| memmap::guest_only(lo.max(gex_kernel::mem::arena_bottom()), hi.min(if gex_kernel::mem::place_window() { gex_abi::MMAP_TOP } else { winspace::arena_ceiling() })))
+        .map(|&(lo, hi)| memmap::guest_only(lo.max(gex_kernel::mem::arena_bottom()), hi.min(if gex_kernel::mem::place_window() && !gex_abi::mem64() { gex_abi::MMAP_TOP } else { winspace::arena_ceiling() })))
         .collect::<Option<Vec<_>>>()
         .map(|v| v.into_iter().flatten().collect());
     // Collect inherited islands while they are still protected in `memmap`,
@@ -15408,6 +15416,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     }
     h.kernel.mem.lock().renew(program.as_ref().map(|p| p.exe.brk).unwrap_or(0));
     // A fresh map for a fresh image, and it grows the same way.
+    gex_kernel::mem::set_low_arena_cursor(arena_cursor);
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     wire_host_pages(&mut h.kernel.mem.lock());
@@ -16358,6 +16367,7 @@ fn snap_put(h: &mut Host, raw: &[u8]) -> Option<LinkedImage> {
     let n = snap_read_u32(raw, &mut p)?;
 
     h.kernel.mem.lock().renew(brk);
+    gex_kernel::mem::set_low_arena_cursor(arena_cursor);
     h.kernel.mem.lock().grows_on_demand(arena_grow, arena_back);
     h.kernel.mem.lock().set_resident(gex_kernel::mem::Resident(Arc::new(resident_bytes)));
     wire_host_pages(&mut h.kernel.mem.lock());
