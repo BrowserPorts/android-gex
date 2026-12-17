@@ -547,6 +547,10 @@ export class ProcessHost {
   #workers = new Map();
   /** Live process `WebAssembly.Memory` host VA spans (`pid -> { lo, hi, memId, label }`). */
   #memRanges = new Map();
+  /** Live process `moduleStore` host VA spans (`pid -> { lo, hi }`) for census attribution. */
+  #storeRanges = new Map();
+  /** Diagnostics for `immediate` hibernation wakes (`GEX_HIB_DIAG`). */
+  #hibImm = { count: 0, sumDt: 0, maxDt: 0, sumDelta: 0, byKind: new Map() };
   /** Undelivered fork COW memories (`pid -> { mem, id }`) released if spawn fails before `postMessage`. */
   #cowPending = new Map();
   /** The wineserver's door, once published (`doorPublish`). */
@@ -1070,13 +1074,38 @@ export class ProcessHost {
   /** Hibernated thread Workers keyed by `pid:tid`. */
   #hibernated = new Map();
   /** Respawn counts for hibernated threads by wake cause (diagnostics). */
-  #hibRespawns = { notify: 0, timer: 0, immediate: 0, snap: 0 };
+  #hibRespawns = { notify: 0, timer: 0, immediate: 0, cantHib: 0, snap: 0 };
+  /** Skip-reason tallies for idle threads that did not hibernate (diagnostics). */
+  #hibSkips = new Map();
 
   #reuseStack(key) {
     if (!this.#stacks) return undefined;
     const slice = this.#stackOf.get(key);
     if (slice === undefined) return this.#nextKernelStack(key);
     return this.#stacks.area + slice * this.#stacks.size;
+  }
+
+  /** Clear `rec.slot`'s wait-queue bitmap bits in global kernel memory before
+   *  returning its stack slice to `#stacksFree` (matches `hosts/kernel/src/wait.rs`). */
+  #clearHibQueues(rec) {
+    const wqDir = this.#stacks?.wqDir;
+    const km = this.#kernel?.memory;
+    const slot = rec?.slot;
+    if (!wqDir || !km || !rec?.queues?.length || !(slot >= 0) || slot >= 2048) return;
+    const u32 = new Uint32Array(km.buffer);
+    const dirIdx = wqDir >>> 2;
+    const wordOff = slot >>> 5;
+    const clearMask = (~(1 << (slot & 31))) >>> 0;
+    for (let i = 0; i < rec.queues.length; i++) {
+      const q = rec.queues[i] >>> 0;
+      if (!q) continue;
+      const c = q >>> 10;
+      if (c >= 256) continue;
+      const chunkAddr = Atomics.load(u32, dirIdx + c) >>> 0;
+      if (!chunkAddr) continue;
+      const qAddr = chunkAddr + (q & 1023) * 320;
+      Atomics.and(u32, (qAddr >>> 2) + wordOff, clearMask);
+    }
   }
 
   /** Drop all hibernated thread records for `procStr` (or all when `null`),
@@ -1088,6 +1117,7 @@ export class ProcessHost {
       if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
       const slice = this.#stackOf.get(key);
       if (slice !== undefined) {
+        if (rec.slot === slice) this.#clearHibQueues(rec);
         this.#stackOf.delete(key);
         this.#stacksFree.push(slice);
       }
@@ -1107,12 +1137,17 @@ export class ProcessHost {
     if (!alive) {
       const slice = this.#stackOf.get(key);
       if (slice !== undefined) {
+        if (rec.slot === slice) this.#clearHibQueues(rec);
         this.#stackOf.delete(key);
         this.#stacksFree.push(slice);
       }
       return;
     }
     this.#hibRespawns[cause] = (this.#hibRespawns[cause] ?? 0) + 1;
+    const sleptMs = rec.hibAt ? performance.now() - rec.hibAt : Infinity;
+    const nextBackoff = (cause === 'notify' || cause === 'immediate')
+      ? (sleptMs < 30_000 ? Math.min((rec.backoff ?? 1) * 2, 4) : 1)
+      : (cause === 'timer' && sleptMs >= 30_000 ? 1 : (rec.backoff ?? 1));
     const lazyEntry = this.#procLazy.get(rec.proc);
     const lazyInherited = lazyEntry && lazyEntry.gen === rec.execGen ? lazyEntry.list : undefined;
     this.#threadWorker(rec.pid, key, {
@@ -1124,7 +1159,7 @@ export class ProcessHost {
       prevSlot: rec.slot,
       prevQueues: rec.queues,
       execGen: rec.execGen,
-      backoff: rec.backoff,
+      backoff: nextBackoff,
       noHibernateUntilRun: suppressHib,
       memory: rec.memory,
       moduleStore: rec.moduleStore,
@@ -1140,12 +1175,35 @@ export class ProcessHost {
 
   /** Live Worker counts (`total` includes `spares`; `warm` is the idle pool). */
   get workerStats() {
+    let mainLive = 0, threadLive = 0;
+    for (const k of this.#workers.keys()) {
+      if (String(k).includes(':')) threadLive++;
+      else mainLive++;
+    }
+    const hibByBackoff = {};
+    for (const rec of this.#hibernated.values()) {
+      const b = rec.backoff ?? 1;
+      hibByBackoff[b] = (hibByBackoff[b] ?? 0) + 1;
+    }
     return {
       total: this.#workers.size,
       hib: this.#hibernated.size,
       spares: this.#spares.length,
       warm: this.#warm.length,
       hibRespawns: { ...this.#hibRespawns },
+      hibSkips: Object.fromEntries(this.#hibSkips),
+      hibDiag: {
+        mainLive,
+        threadLive,
+        hibByBackoff,
+        imm: {
+          count: this.#hibImm.count,
+          avgDt: this.#hibImm.count ? +(this.#hibImm.sumDt / this.#hibImm.count).toFixed(1) : 0,
+          maxDt: +this.#hibImm.maxDt.toFixed(1),
+          avgDelta: this.#hibImm.count ? +(this.#hibImm.sumDelta / this.#hibImm.count).toFixed(2) : 0,
+          byKind: Object.fromEntries(this.#hibImm.byKind),
+        },
+      },
     };
   }
 
@@ -1166,6 +1224,8 @@ export class ProcessHost {
 
   /** Registered process `WebAssembly.Memory` VA ranges for Linux `smaps` census. */
   get memRanges() { return this.#memRanges; }
+  /** Registered process `moduleStore` VA ranges for Linux `smaps` census. */
+  get storeRanges() { return this.#storeRanges; }
 
   /**
    * Where the global kernel's per-Worker stacks are (`Gex#kernelStacks`'s
@@ -1664,6 +1724,7 @@ export class ProcessHost {
       try { this.#onMemGone?.(r.lo, r.hi - r.lo, r.memId ?? 0n, null); } catch {}
     }
     this.#memRanges.clear();
+    this.#storeRanges.clear();
     // Including the warm ones nobody claimed.
     for (const w of this.#warm) w.terminate();
     this.#warm = [];
@@ -2196,6 +2257,7 @@ export class ProcessHost {
         this.#memRanges.delete(Number(proc));
         try { this.#onMemGone?.(mr.lo, mr.hi - mr.lo, mr.memId ?? 0n, null); } catch {}
       }
+      this.#storeRanges.delete(Number(proc));
       this.#moduleCache.delete(proc);
       this.#procLazy.delete(proc);
       // Drop the spare record (which holds a strong ref to the process's
@@ -2408,6 +2470,13 @@ export class ProcessHost {
           });
         }
         break;
+      case 'storeRange': {
+        const spid = Number(m.pid ?? pid);
+        if (typeof m.lo === 'bigint' && typeof m.hi === 'bigint' && m.hi > m.lo && this.#memRanges.has(spid)) {
+          this.#storeRanges.set(spid, { lo: m.lo, hi: m.hi });
+        }
+        break;
+      }
       case 'loadOther':
         // An exec waits on the gate (`#otherGate`) for the answer.
         this.#loadOther().catch(() => {});
@@ -2716,17 +2785,22 @@ export class ProcessHost {
         this.#spawn(pid, { kind: 'adopt', child }).then(resolve, reject);
         break;
       }
+      case 'hib-skip': {
+        if (typeof m.reason === 'string') {
+          this.#hibSkips.set(m.reason, (this.#hibSkips.get(m.reason) ?? 0) + 1);
+        }
+        break;
+      }
       case 'hibernate': {
         const hib = m.hib;
         const proc = String(pid).split(':')[0];
         const slice = this.#stackOf.get(pid);
         this.#workers.delete(pid);
         this.#snapWait?.parked.delete(String(pid));
-        w.terminate();
         const hasOtherLive = [...this.#workers.keys()].some(
           (k) => String(k).split(':')[0] === proc && !this.#spares.some((sp) => sp.ref.key === k),
         );
-        const backoff = hib.ranGuest ? 1 : Math.min((hib.backoff ?? 1) * 2, 4);
+        const backoff = hib.backoff ?? 1;
         const st = this.#stacks;
         const canHib = !!(st && this.#kernel?.memory && slice !== undefined && hib.slot === slice && (hasOtherLive || this.#snapping));
         const waitWord = canHib ? (st.wsAddr + 4 * slice) : 0;
@@ -2752,6 +2826,7 @@ export class ProcessHost {
           park: hib.park,
           parkReport: hib.parkReport,
           backoff,
+          hibAt: performance.now(),
           timer: null,
           woken: false,
           wokenCause: null,
@@ -2759,7 +2834,8 @@ export class ProcessHost {
         this.#hibernated.set(pid, rec);
         if (this.#snapping) this.#snapWait?.check();
         if (!canHib) {
-          this.#wakeHibernated(pid, rec, 'immediate', true, !hasOtherLive);
+          w.terminate();
+          this.#wakeHibernated(pid, rec, 'cantHib', true, !hasOtherLive);
           break;
         }
         const words = new Int32Array(this.#kernel.memory.buffer);
@@ -2773,7 +2849,16 @@ export class ProcessHost {
           this.#wakeHibernated(pid, rec, cause);
         };
         const wa = Atomics.waitAsync(words, waitWord >>> 2, hib.seq);
+        w.terminate();
         if (!wa.async) {
+          const curSeq = Atomics.load(words, waitWord >>> 2);
+          const dt = typeof hib.detachAt === 'number' ? Math.max(0, Date.now() - hib.detachAt) : 0;
+          const wk = String(hib.waitKind || '?');
+          this.#hibImm.count++;
+          this.#hibImm.sumDt += dt;
+          if (dt > this.#hibImm.maxDt) this.#hibImm.maxDt = dt;
+          this.#hibImm.sumDelta += ((curSeq - hib.seq) | 0);
+          this.#hibImm.byKind.set(wk, (this.#hibImm.byKind.get(wk) ?? 0) + 1);
           onWake('immediate');
         } else {
           wa.value.then(() => onWake('notify'));

@@ -1692,6 +1692,11 @@ async function handle(msg) {
     // A restored snapshot's first thread is its process's, as the Worker
     // that ran `load` was (`ProcessHost.restore`).
     const asThread = msg.kind === 'thread' && !msg.snapMain;
+    if (asThread && globalThis.process?.env?.GEX_MEM_CENSUS_SECS) {
+      gex.onHibSkip = (reason) => {
+        try { port.post({ kind: 'hib-skip', reason }); } catch {}
+      };
+    }
     globalThis.GEX_REPORT_ABANDONED = !asThread;
     const runStarted = performance.now();
     // A thread's Worker joins a shared memory that another Worker may have
@@ -1714,6 +1719,21 @@ async function handle(msg) {
     // `host.mjs` can always release fork snapshots when the last Worker of a
     // process exits (even on `threadGone`, crash, or `terminate()`), and so
     // `GEX_MEM_CENSUS_SECS` can attribute Linux `smaps` entries by pid.
+    if (addon?.memBase) {
+      const reportStore = (sab) => {
+        if (!sab) return;
+        try {
+          const lo = addon.memBase(new Uint8Array(sab, 0, Math.min(4096, sab.byteLength)));
+          const maxB = BigInt(sab.maxByteLength || sab.byteLength);
+          if (lo > 0n && maxB > 0n) {
+            const myPid = Number(ex.gex_my_pid?.() ?? msg.child?.pid ?? msg.pid ?? 1);
+            port.post({ kind: 'storeRange', pid: myPid, lo, hi: lo + maxB });
+          }
+        } catch {}
+      };
+      gex.onModuleStore = reportStore;
+      if (!asThread && msg.moduleStore) reportStore(msg.moduleStore);
+    }
     if (!asThread && addon?.memBase && gex.memory) {
       try {
         const lo = addon.memBase(new Uint8Array(gex.memory.buffer));

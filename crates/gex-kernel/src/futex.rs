@@ -51,7 +51,11 @@ pub mod op {
 /// of their own (the page's) has no such futexes yet.
 pub fn shared() -> &'static Arc<FutexTable> {
     static TABLE: std::sync::OnceLock<Arc<FutexTable>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| Arc::new(FutexTable::new()))
+    TABLE.get_or_init(|| {
+        let mut t = FutexTable::new();
+        t.shared = true;
+        Arc::new(t)
+    })
 }
 
 /// The bits of a priority-inheritance futex word.
@@ -103,11 +107,17 @@ pub struct Parked {
     /// The guest address parked on, so a deadlock can be named rather than
     /// just counted.
     addr: u64,
+    /// Whether this park is on the cross-process shared futex table.
+    shared: bool,
 }
 
 impl Parked {
     pub fn addr(&self) -> u64 {
         self.addr
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     /// Whether anything has woken this address since the park.
@@ -175,6 +185,9 @@ pub struct FutexTable {
     /// unlock with nobody left clears the waiters bit, as Linux does (a
     /// trylock in user space takes only a bare 0).
     pi: Mutex<HashMap<u64, u32>>,
+    /// True only for the process-global [`shared`] table; private per-process
+    /// tables leave this false so hosts can isolate private futex keys by pid.
+    shared: bool,
 }
 
 /// [`FutexTable::pi_lock`]'s guard.
@@ -199,6 +212,7 @@ impl Default for FutexTable {
             woken: Mutex::new(VecDeque::new()),
             any_woken: std::sync::atomic::AtomicBool::new(false),
             pi: Mutex::new(HashMap::new()),
+            shared: false,
         }
     }
 }
@@ -338,7 +352,7 @@ impl FutexTable {
         let queue = self.queue(addr);
         let _guard = Arc::new(WaiterGuard::new(&queue));
         let at = *queue.generation.lock().unwrap();
-        Parked { queue, _guard, at, addr }
+        Parked { queue, _guard, at, addr, shared: self.shared }
     }
 
     /// Wake every waiter on every queue.
@@ -489,14 +503,14 @@ mod tests {
 /// A host's per-address wake generation across Workers (the browser's
 /// `k_futex_gen`), which a futex wait samples before it checks the word
 /// ([`crate::syscalls::BlockOp::FutexWait`]'s `shared_gen`). Unset: 0.
-static SHARED_GEN: std::sync::OnceLock<fn(u64) -> u32> = std::sync::OnceLock::new();
+static SHARED_GEN: std::sync::OnceLock<fn(u64, bool) -> u32> = std::sync::OnceLock::new();
 
 /// Set the host's generation reader ([`shared_gen`]), once at start.
-pub fn set_shared_gen(f: fn(u64) -> u32) {
+pub fn set_shared_gen(f: fn(u64, bool) -> u32) {
     let _ = SHARED_GEN.set(f);
 }
 
 /// The host's wake generation of `addr`, or 0 with none set.
-pub fn shared_gen(addr: u64) -> u32 {
-    SHARED_GEN.get().map_or(0, |f| f(addr))
+pub fn shared_gen(addr: u64, is_shared: bool) -> u32 {
+    SHARED_GEN.get().map_or(0, |f| f(addr, is_shared))
 }

@@ -1096,7 +1096,7 @@ extern "C" {
         out: gex_kernel::PAddr,
         out_cap: u32,
     ) -> i32;
-    fn k_binder_queue() -> u32;
+    fn k_binder_queue(handle: i32, target_proc: u64) -> u32;
     #[allow(clippy::too_many_arguments)]
     fn k_binder_ioctl(
         handle: i32,
@@ -2699,8 +2699,8 @@ fn binder_rebuild_fd(desc: &str) -> Option<Arc<gex_kernel::file::OpenFile>> {
     scm_rebuild(&ns, desc)
 }
 
-extern "C" fn rb_queue() -> u32 {
-    unsafe { k_binder_queue() }
+extern "C" fn rb_queue(handle: i32, target_proc: u64) -> u32 {
+    unsafe { k_binder_queue(handle, target_proc) }
 }
 #[allow(clippy::too_many_arguments)]
 extern "C" fn rb_ioctl(
@@ -6527,7 +6527,13 @@ fn install_panic_hook() {
         gex_kernel::mem::set_say(|s| unsafe { write_stderr(s) });
         // A futex wait's cross-Worker generation, sampled by the kernel
         // before it checks the word (BlockOp::FutexWait's `shared_gen`).
-        gex_kernel::futex::set_shared_gen(|a| if unsafe { k_present() } != 0 { unsafe { k_futex_gen(a) } } else { 0 });
+        gex_kernel::futex::set_shared_gen(|a, shared| {
+            if unsafe { k_present() } != 0 {
+                unsafe { k_futex_gen(futex_host_key(a, shared)) }
+            } else {
+                0
+            }
+        });
         // A 64-bit guest that outgrew the lowered memory gets the 64-bit
         // one at its next start, where the page runs both.
         gex_kernel::syscalls::set_outgrow_host(gex_kernel::syscalls::OutgrowHost {
@@ -10529,7 +10535,7 @@ pub extern "C" fn gex_wake() -> i32 {
                     if let Waiting::Futex { parked, val, wake_gen, .. } = &r.waiting {
                         let a = parked.addr();
                         let gen_now = if unsafe { k_present() } != 0 {
-                            unsafe { k_futex_gen(a) }
+                            unsafe { k_futex_gen(futex_host_key(a, parked.is_shared())) }
                         } else { 0 };
                         let word = guest().read_u32(a).unwrap_or(0);
                         out.push_str(&format!(
@@ -11487,8 +11493,12 @@ fn syscall_entry(ctx: i32, pc: i64) {
             // for an x86 or i386 process is in that ABI's numbering.
             let canon = h.kernel.syscall_nr;
             if matches!(canon, knr::KILL | knr::TKILL | knr::TGKILL) {
-                let sig = if canon == knr::TGKILL { a2 } else { a1 };
-                kill_sent(&gm, kstate.ctx_addr, h.kernel.pid, sig, &Px::of(h));
+                let (target_pid, target_tid, sig) = match canon {
+                    knr::KILL => (a0 as i32, 0, a1),
+                    knr::TKILL => (h.kernel.pid, a0 as i32, a1),
+                    _ => (a0 as i32, a1 as i32, a2),
+                };
+                kill_sent(&gm, kstate.ctx_addr, h.kernel.pid, target_pid, target_tid, sig, &Px::of(h));
             }
         }
         // Relay every futex this syscall woke to the shared per-address counter,
@@ -11497,9 +11507,13 @@ fn syscall_entry(ctx: i32, pc: i64) {
         // thread exit clearing its tid, a robust-list wake -- all go through the
         // kernel's `FutexTable::wake`, which recorded them.
         if unsafe { k_present() } != 0 {
-            for addr in h.kernel.futexes.take_woken().into_iter().chain(gex_kernel::futex::shared().take_woken()) {
+            for addr in h.kernel.futexes.take_woken() {
                 waitq::split_woke(addr);
-                unsafe { k_futex_wake(addr) };
+                unsafe { k_futex_wake(futex_host_key(addr, false)) };
+            }
+            for addr in gex_kernel::futex::shared().take_woken() {
+                waitq::split_woke(addr);
+                unsafe { k_futex_wake(futex_host_key(addr, true)) };
             }
         }
         if is_mem_call(nr) {
@@ -11622,7 +11636,7 @@ fn syscall_entry(ctx: i32, pc: i64) {
                     // it is taken (`PI_RETRY`); a short sleep between tries.
                     gex_kernel::BlockOp::FutexLockPi { uaddr, deadline, .. } => Waiting::Pi {
                         addr: *uaddr,
-                        gen: if unsafe { k_present() } != 0 { unsafe { k_futex_gen(*uaddr) } } else { 0 },
+                        gen: if unsafe { k_present() } != 0 { unsafe { k_futex_gen(futex_host_key(*uaddr, false)) } } else { 0 },
                         deadline: deadline.map(|d| turn_now() + d.as_nanos() as u64),
                     },
                     gex_kernel::BlockOp::ReadStream { handle, .. } => {
@@ -12195,6 +12209,24 @@ fn clock_syscall(ctx: i32) -> bool {
     true
 }
 
+/// Key for the global kernel's futex generation/wait-queue tables.
+///
+/// Cross-process shared futexes (`is_shared == true`) are already keyed by
+/// `(file.path, offset)` hash and must match across processes. Private futexes
+/// mix in `proc_pid()` (the address-space owner, ignoring any thread-local
+/// `vfork` child pid so `CLONE_VM|CLONE_VFORK` children still share private
+/// futexes with parent threads) so zygote children sharing identical virtual
+/// addresses do not collide in `FUTEX_GENS` / `FUTEX_QS`.
+#[inline]
+pub(crate) fn futex_host_key(addr: u64, is_shared: bool) -> u64 {
+    if is_shared {
+        addr
+    } else {
+        let pid = proc_pid() as u64;
+        addr ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) << 2)
+    }
+}
+
 /// After a `kill`, `tkill` or `tgkill` of signal `sig` from the thread whose
 /// context is at `ctx_addr`, with the kernel lock or without it.
 ///
@@ -12207,8 +12239,17 @@ fn clock_syscall(ctx: i32) -> bool {
 /// gone, so name who did it: the stack from the raiser holds `abort`'s
 /// saved return address (its caller), and x30 the nearest frame -- enough
 /// to say which library and function a silent abort came from.
-fn kill_sent(gm: &GuestMem<'_>, ctx_addr: u64, pid: i32, sig: u64, p: &Px<'_>) {
-    waitq::wake_process();
+fn kill_sent(gm: &GuestMem<'_>, ctx_addr: u64, pid: i32, target_pid: i32, target_tid: i32, sig: u64, p: &Px<'_>) {
+    // Only wake this process's parked/hibernated threads if a real signal may
+    // have targeted another thread in this process (cross-process `kill` is
+    // notified by `k_kill` on the target's own queue, `sig == 0` delivers no
+    // signal, and self-directed `tkill`/`tgkill` targets the running thread).
+    let wakes_local_other = sig != 0
+        && (target_pid <= 0 || target_pid == pid)
+        && (target_tid <= 0 || target_tid != my_tid());
+    if wakes_local_other {
+        waitq::wake_process();
+    }
     if sig != 6 {
         return;
     }
@@ -14577,6 +14618,8 @@ pub extern "C" fn gex_hibernate_detach() -> i32 {
         -8
     } else if !waitq::waiting_here() {
         -9
+    } else if !waitq::seq_is_current() {
+        -10
     } else {
         0
     };
@@ -17178,7 +17221,7 @@ fn wait_ready(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
             parked.woken()
                 || deadline.is_some_and(|d| now >= d)
                 || (unsafe { k_present() } != 0
-                    && unsafe { k_futex_gen(parked.addr()) } != *wake_gen)
+                    && unsafe { k_futex_gen(futex_host_key(parked.addr(), parked.is_shared())) } != *wake_gen)
                 || (unsafe { k_present() } == 0
                     && guest()
                         .word_mut(parked.addr())
@@ -17255,7 +17298,7 @@ fn wait_ready(waiting: &Waiting, blocked_on: &Option<gex_kernel::BlockOp>, now: 
         }
         Waiting::Pi { addr, gen, deadline } => {
             deadline.is_some_and(|d| now >= d)
-                || (unsafe { k_present() } != 0 && unsafe { k_futex_gen(*addr) } != *gen)
+                || (unsafe { k_present() } != 0 && unsafe { k_futex_gen(futex_host_key(*addr, false)) } != *gen)
                 || guest().word_mut(*addr).and_then(|w| gex_atomic::load_u32(w, 0))
                     .is_some_and(|v| v & gex_kernel::futex::pi::TID_MASK == 0)
         }
@@ -17411,7 +17454,7 @@ fn report_idle(why: u8) {
                 // slept value (differ => guest was woken but the gen never moved).
                 if let Waiting::Futex { parked, val, wake_gen, .. } = &r.waiting {
                     let a = parked.addr();
-                    let gen_now = if unsafe { k_present() } != 0 { unsafe { k_futex_gen(a) } } else { 0 };
+                    let gen_now = if unsafe { k_present() } != 0 { unsafe { k_futex_gen(futex_host_key(a, parked.is_shared())) } } else { 0 };
                     let word = guest().read_u32(a).unwrap_or(0);
                     out.push_str(&format!(
                         "[ftx a={a:#x} gen={wake_gen}/{gen_now} word={word:#x}/slept={val:#x} woken={}]",
@@ -17944,9 +17987,13 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
         // another Worker sees the wake.
         if unsafe { k_present() } != 0 {
             if let Some(home) = sigs::home() {
-                for addr in home.futexes.take_woken().into_iter().chain(gex_kernel::futex::shared().take_woken()) {
+                for addr in home.futexes.take_woken() {
                     waitq::split_woke(addr);
-                    unsafe { k_futex_wake(addr) };
+                    unsafe { k_futex_wake(futex_host_key(addr, false)) };
+                }
+                for addr in gex_kernel::futex::shared().take_woken() {
+                    waitq::split_woke(addr);
+                    unsafe { k_futex_wake(futex_host_key(addr, true)) };
                 }
             }
         }
@@ -17963,8 +18010,13 @@ fn free_syscall(ctx: i32, pc: i64, mapped: &mut Vec<gex_kernel::CodeMap>, compat
     }
     if matches!(n, nr::KILL | nr::TKILL | nr::TGKILL) {
         // As the locked call's end: the waits look again, an abort is named.
-        let sig = if n == nr::TGKILL { a2 } else { a1 };
-        with_px(|p| kill_sent(&gm, ctx_addr, my_pid(), sig, p));
+        let pid = my_pid();
+        let (target_pid, target_tid, sig) = match n {
+            nr::KILL => (a0 as i32, 0, a1),
+            nr::TKILL => (pid, a0 as i32, a1),
+            _ => (a0 as i32, a1 as i32, a2),
+        };
+        with_px(|p| kill_sent(&gm, ctx_addr, pid, target_pid, target_tid, sig, p));
     }
     if let FreeOutcome::Done(_) = &outcome {
         let ret = gm.read_u64(ctx_addr + ctx::x(0) as u64).unwrap_or(0);
@@ -18045,7 +18097,7 @@ fn park_free(op: gex_kernel::BlockOp, restore_sigmask: Option<u64>, binder_fd: O
         // taken.
         gex_kernel::BlockOp::FutexLockPi { uaddr, deadline, .. } => Waiting::Pi {
             addr: *uaddr,
-            gen: if unsafe { k_present() } != 0 { unsafe { k_futex_gen(*uaddr) } } else { 0 },
+            gen: if unsafe { k_present() } != 0 { unsafe { k_futex_gen(futex_host_key(*uaddr, false)) } } else { 0 },
             deadline: deadline.map(|d| turn_now() + d.as_nanos() as u64),
         },
         // A sleep, until its time (the clock alone ends it).

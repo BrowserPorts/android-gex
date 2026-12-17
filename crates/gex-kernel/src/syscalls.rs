@@ -11768,7 +11768,7 @@ pub fn futex_block(cx: &FutexCx<'_>, m: &GuestMem<'_>, a: [u64; 6]) -> Option<Bl
     }
     // The host's cross-Worker generation, likewise before the word (an
     // acquire load: the word's load below cannot move above it).
-    let shared_gen = futex::shared_gen(key);
+    let shared_gen = futex::shared_gen(key, parked.is_shared());
     // The word must still hold what the caller expects, or the
     // wake that changed it has already been and gone and the wait
     // would be permanent. A mismatch declines the wait (EAGAIN via

@@ -151,14 +151,33 @@ pub(crate) fn begin_turn() {
 /// Publish when this process's next timer fires, from its signal state
 /// (`sigs::timer_in_ns`): no kernel lock.
 pub(crate) fn publish_timer() {
+    use std::sync::atomic::Ordering::Relaxed;
     // No timer armed (almost always): no clock to read.
     let scale = gex_kernel::syscalls::time_scale() as u64;
     let at = crate::sigs::timer_in_ns().map_or(u64::MAX, |d| turn_now().saturating_add(d.saturating_mul(scale)));
-    let was = TIMER_AT.swap(at, std::sync::atomic::Ordering::Relaxed);
+    if at == u64::MAX {
+        TIMER_AT.store(u64::MAX, Relaxed);
+        return;
+    }
     // Sooner than the threads parked in other Workers sleep to: they look
-    // again (`park_ns` reads it when they park).
-    if at < was {
-        wake_process();
+    // again (`park_ns` reads it when they park). Allow 2ms hysteresis against
+    // the last value we actually published/woke for (do not lower `TIMER_AT`
+    // while suppressing a wake, so repeated <2ms earlier re-arms still wake
+    // once cumulative shift exceeds 2ms).
+    let mut was = TIMER_AT.load(Relaxed);
+    loop {
+        if was != u64::MAX && at <= was && at.saturating_add(2_000_000) >= was {
+            return;
+        }
+        match TIMER_AT.compare_exchange_weak(was, at, Relaxed, Relaxed) {
+            Ok(_) => {
+                if was == u64::MAX || at.saturating_add(2_000_000) < was {
+                    wake_process();
+                }
+                return;
+            }
+            Err(cur) => was = cur,
+        }
     }
 }
 
@@ -174,8 +193,12 @@ fn queues_of(mut qs: Vec<u32>, waiting: &Waiting, blocked_on: &Option<gex_kernel
         qs.push(q);
     };
     match waiting {
-        Waiting::Futex { parked, .. } => qs.push(unsafe { k_futex_queue(parked.addr()) }),
-        Waiting::Pi { addr, .. } => qs.push(unsafe { k_futex_queue(*addr) }),
+        Waiting::Futex { parked, .. } => qs.push(unsafe {
+            k_futex_queue(crate::futex_host_key(parked.addr(), parked.is_shared()))
+        }),
+        Waiting::Pi { addr, .. } => qs.push(unsafe {
+            k_futex_queue(crate::futex_host_key(*addr, false))
+        }),
         Waiting::Read(h) | Waiting::Write(h) | Waiting::Accept(h) => handle(h, &mut qs),
         Waiting::Lock => {
             if let Some(gex_kernel::BlockOp::FileLock { locks, .. }) = blocked_on {
@@ -705,6 +728,15 @@ pub extern "C" fn gex_wait_seq() -> i32 {
     SEQ.with(|q| q.get())
 }
 
+/// Whether the live kernel wait-slot sequence word still equals the `SEQ`
+/// sampled at the last `begin_turn()` (no notify has raced in since).
+pub(crate) fn seq_is_current() -> bool {
+    if unsafe { k_present() } == 0 {
+        return false;
+    }
+    unsafe { k_ws_seq(slot()) == SEQ.with(|q| q.get()) }
+}
+
 /// Where this process's wait queue is in the global kernel's memory, and
 /// where the slot words start: the page's compositor, which has no kernel
 /// instance of its own, wakes the process's parked threads after putting an
@@ -786,10 +818,41 @@ pub(crate) fn detach_for_hibernate() {
     IDLE_GAVE_BACK_MS.with(|f| f.set(0));
 }
 
+/// Whether a timed `poll`/`epoll_wait`/`select` wait (`Waiting::Net(Some(_))`,
+/// which sets page bit 4 only because of its deadline) can safely hibernate:
+/// no host stdin/terminal bit, no Wisp network on this process, and every
+/// watched handle is local with a kernel wait queue or clock (and for epoll,
+/// the set itself has a valid queue).
+fn timed_poll_hibernatable(m: &MyWait) -> bool {
+    if m.why & 1 != 0 || crate::have_net() {
+        return false;
+    }
+    if !matches!(m.waiting, Waiting::Net(Some(_))) {
+        return false;
+    }
+    match &m.blocked_on {
+        Some(gex_kernel::BlockOp::Poll { fds, report, .. }) => {
+            if let gex_kernel::syscalls::PollReport::Epoll { set, .. } = report {
+                if set.queue_id() == 0 {
+                    return false;
+                }
+            }
+            fds.iter().all(|p| {
+                p.handle.as_ref().is_none_or(|h| {
+                    !h.is_global_socket() && (h.wait_queue() != 0 || h.ready_in_ns().is_some())
+                })
+            })
+        }
+        None => false,
+        _ => false,
+    }
+}
+
 /// Check whether this Worker's parked thread is eligible for host-side
 /// hibernation and return its remaining deadline in ms:
 /// - `< 0.0`: not eligible (no kernel, snapshot pending, park-report active,
-///   vfork/callout/single/freeze, page wait, deadlock-watch candidate, or not waiting);
+///   vfork/callout/single/freeze, non-hibernatable page/input wait,
+///   deadlock-watch candidate, or not waiting);
 /// - `0.0`: eligible with an open-ended wait (no clock deadline);
 /// - `> 0.0`: eligible with a finite clock deadline (`>= 1.0` ms).
 #[no_mangle]
@@ -807,7 +870,11 @@ pub extern "C" fn gex_hibernate_deadline_ms() -> f64 {
         w.borrow()
             .as_ref()
             .filter(|m| m.thread == cur())
-            .is_some_and(|m| m.why & 5 == 0 && !m.all_blocked && !matches!(m.waiting, Waiting::Exited))
+            .is_some_and(|m| {
+                !m.all_blocked
+                    && !matches!(m.waiting, Waiting::Exited)
+                    && (m.why & 5 == 0 || timed_poll_hibernatable(m))
+            })
     });
     if !ok {
         return -1.0;

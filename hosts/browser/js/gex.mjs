@@ -2681,14 +2681,10 @@ export class Gex {
               ? this.#gl.submit(this.#memory, ring, this.wlToken(), true, this.#glWaitNote)
               : -1;
           },
-        gfxstream_open: (name, len) => {
-          this.#usedGpu = true;
-          return this.#gfxstream ? this.#gfxstream.open(this.#memory, name, len) : 0;
-        },
-        gfxstream_write: (handle, buf, len) => {
-          this.#usedGpu = true;
-          return this.#gfxstream ? this.#gfxstream.write(this.#memory, handle, buf, len) : -5;
-        },
+        gfxstream_open: (name, len) =>
+          (this.#gfxstream ? this.#gfxstream.open(this.#memory, name, len) : 0),
+        gfxstream_write: (handle, buf, len) =>
+          (this.#gfxstream ? this.#gfxstream.write(this.#memory, handle, buf, len) : -5),
         gfxstream_read: (handle, buf, len) =>
           (this.#gfxstream ? this.#gfxstream.read(this.#memory, handle, buf, len) : -5),
         gfxstream_poll: (handle) =>
@@ -3983,6 +3979,7 @@ export class Gex {
       // A session snapshot's word, and the wait slots it bumps
       // (`ProcessHost.snapshot`).
       ...(k.k_snap_word ? { snapWord: k.k_snap_word() >>> 0, wsAddr: k.k_ws_addr(0) >>> 0, wsCount: k.k_ws_count() >>> 0 } : {}),
+      ...(k.k_wq_dir ? { wqDir: k.k_wq_dir() >>> 0 } : {}),
       ...(k.k_mono_held_at ? { monoHeld: k.k_mono_held_at() >>> 0 } : {}),
       ...(k.k_snap_extents_at ? { extents: k.k_snap_extents_at() >>> 0 } : {}),
     };
@@ -9559,24 +9556,41 @@ export class Gex {
       const ws = this.#ws, wt = ws ? performance.now() : 0, wk = ws ? (e.gex_wait_code?.(ctx) ?? -1) : 0;
       let gaveBackMs = e.gex_idle_gave_back?.() | 0;
       let idleSince = performance.now();
+      let synthGaveBack = false;
+      let hibSkipReported = null;
       let snap = this.#netSnap();
       const SNAP_WAKE = Symbol('snapWake');
+      const noteHibSkip = (reason) => {
+        if (!this.onHibSkip || reason === hibSkipReported) return null;
+        hibSkipReported = reason;
+        this.onHibSkip(reason);
+        return null;
+      };
+      const waitTag = () => {
+        const c = e.gex_wait_code?.(ctx) ?? -1;
+        return (c >= 0 && c < WAIT_KINDS.length ? WAIT_KINDS[c] : `w${c}`).replace(/\s+/g, '_');
+      };
       const tryHibernate = () => {
-        if (this.#threadTid === 0 || this.#hibernateSuppressed) return null;
+        if (this.#threadTid === 0) return null;
         const hibMs = this.#hibernateThresholdMs();
         if (!hibMs || performance.now() - idleSince < hibMs) return null;
-        if (this.#usedGpu || (this.#net && !this.#netShared)) return null;
-        if ((SP_CODE && single.on) || this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return null;
-        if (e.gex_exited?.() || (e.gex_exec_gen?.() ?? 0) !== this.adoptGen) return null;
+        if (this.#hibernateSuppressed) return noteHibSkip('suppressed');
+        if (this.#usedGpu) return noteHibSkip('gpu');
+        if (this.#net && !this.#netShared) return noteHibSkip('net');
+        if ((SP_CODE && single.on) || this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return noteHibSkip('guard');
+        if (e.gex_exited?.() || (e.gex_exec_gen?.() ?? 0) !== this.adoptGen) return noteHibSkip('exited');
         const deadlineMs = e.gex_hibernate_deadline_ms?.() ?? -1;
-        if (deadlineMs < 0 || (deadlineMs > 0 && deadlineMs < 2 * hibMs)) return null;
+        if (deadlineMs < 0) return noteHibSkip(`dlNeg:${waitTag()}`);
+        const baseHibMs = this.#baseHibernateThresholdMs();
+        if (deadlineMs > 0 && deadlineMs < 2 * baseHibMs) return noteHibSkip(`dlShort:${waitTag()}`);
         const slot = e.gex_wait_slot?.() ?? -1;
-        if (slot <= 0) return null;
+        if (slot <= 0) return noteHibSkip('slot');
         const seq = e.gex_wait_seq?.() | 0;
         const qn = e.gex_wait_queue_count?.() >>> 0;
         const queues = new Uint32Array(qn);
         for (let i = 0; i < qn; i++) queues[i] = e.gex_wait_queue_at(i) >>> 0;
-        if (e.gex_hibernate_detach?.() !== 1) return null;
+        const rc = e.gex_hibernate_detach?.() ?? -99;
+        if (rc !== 1) return noteHibSkip(`detach:${rc}`);
         return {
           hibernate: {
             tid: this.#threadTid,
@@ -9591,6 +9605,8 @@ export class Gex {
             procOpts: this.#opts,
             ranGuest: this.#ranGuestSinceResume,
             backoff: this.#hibernateBackoff,
+            waitKind: waitTag(),
+            detachAt: Date.now(),
           },
         };
       };
@@ -9627,13 +9643,27 @@ export class Gex {
           gaveBackMs = 0;
           if (gb > 0) {
             idleSince = Math.min(idleSince, performance.now() - gb);
+            synthGaveBack = true;
+            this.#reapDead();
+            this.#evictColdDense(true);
+            this.#maybeParkGc(true);
+          } else if (this.#idleGivebackMs > 0 && !synthGaveBack && performance.now() - idleSince >= this.#idleGivebackMs) {
+            synthGaveBack = true;
             this.#reapDead();
             this.#evictColdDense(true);
             this.#maybeParkGc(true);
           } else if (this.#evictStash.size) {
             this.#evictColdDense(false);
           }
-          const hib = tryHibernate();
+          const hibPermSkip = this.#hibernateSuppressed || this.#usedGpu || (this.#net && !this.#netShared);
+          const hibCheckMs = (this.#threadTid !== 0 && !hibPermSkip) ? this.#hibernateThresholdMs() : 0;
+          if (hibCheckMs > 0 && performance.now() - idleSince >= hibCheckMs) {
+            woke = e.gex_wake();
+            if (woke === 1) break;
+            if (e.gex_exited?.()) return { exit: e.gex_exit_code() };
+            if (!(e.gex_paused_for_net() || e.gex_paused_for_input())) break;
+          }
+          const hib = (!hibPermSkip || !hibSkipReported) ? tryHibernate() : null;
           if (hib) return hib;
           let capMs = this.#evictStash.size ? this.#nextEvictSweepMs() : 0;
           if (this.#threadTid !== 0 && !this.#hibernateSuppressed && !this.#usedGpu && !(this.#net && !this.#netShared)) {
@@ -9647,7 +9677,8 @@ export class Gex {
                 elapsed = 0;
               }
               const dl = e.gex_hibernate_deadline_ms?.() ?? -1;
-              if (dl === 0 || dl >= 2 * hibMs) {
+              const baseHibMs = this.#baseHibernateThresholdMs();
+              if (dl === 0 || dl >= 2 * baseHibMs) {
                 const rem = Math.max(100, Math.ceil(hibMs - elapsed));
                 capMs = capMs > 0 ? Math.min(capMs, rem) : rem;
               }
@@ -9753,7 +9784,6 @@ export class Gex {
         }
       }
       this.#ranGuestSinceResume = true;
-      this.#hibernateBackoff = 1;
       this.#hibernateSuppressed = false;
       try {
         // Address zero is never a guest instruction: entering there is how a
@@ -11397,7 +11427,10 @@ export class Gex {
       this.#selfInstalled.clear();
       this.#rowMemo = null;
     }
-    if (make) this.#moduleStore ??= makeModuleStore(epoch);
+    if (make && !this.#moduleStore) {
+      this.#moduleStore = makeModuleStore(epoch);
+      if (this.#moduleStore) this.onModuleStore?.(this.#moduleStore);
+    }
     return this.#moduleStore;
   }
 
@@ -11483,13 +11516,22 @@ export class Gex {
   #ranGuestSinceResume = false;
   #hibernateBackoff = 1;
   #hibernateSuppressed = false;
+  /** Optional diagnostic callback invoked when an idle thread skips hibernation. */
+  onHibSkip = null;
+  /** Optional diagnostic callback invoked when a process creates a moduleStore. */
+  onModuleStore = null;
 
-  #hibernateThresholdMs() {
+  #baseHibernateThresholdMs() {
     if ((SP_CODE && single.on) || denseArg(this.#opts, this.#dense) !== 1) return 0;
     const raw = globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
     if (raw === undefined) return 0;
     const ms = Number(raw);
-    return ms > 0 && Number.isFinite(ms) ? ms * this.#hibernateBackoff : 0;
+    return ms > 0 && Number.isFinite(ms) ? ms : 0;
+  }
+
+  #hibernateThresholdMs() {
+    const base = this.#baseHibernateThresholdMs();
+    return base > 0 ? base * this.#hibernateBackoff : 0;
   }
 
   /** Configure the idle give-back period so Workers parked inside a wasm

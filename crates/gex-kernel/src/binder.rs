@@ -293,7 +293,7 @@ fn nanos(clock: crate::syscalls::ClockFn) -> u128 {
 /// one Rust address space (the browser/Node host).
 #[derive(Clone, Copy)]
 pub struct Remote {
-    pub queue: extern "C" fn() -> u32,
+    pub queue: extern "C" fn(handle: i32, target_proc: u64) -> u32,
     #[allow(clippy::type_complexity)]
     pub ioctl: extern "C" fn(
         handle: i32,
@@ -336,6 +336,10 @@ pub fn driver_queue_id() -> u32 {
     driver().queue.id()
 }
 
+pub fn proc_queue_id(proc: u64) -> u32 {
+    lock().procs.get(&proc).and_then(|p| p.queue.as_ref()).map(crate::wait::Queue::id).unwrap_or_else(|| driver().queue.id())
+}
+
 pub fn freeze_target_ready(target_proc: u64) -> bool {
     lock().procs.get(&target_proc).is_none_or(|p| p.outstanding <= 0)
 }
@@ -361,7 +365,7 @@ pub enum WaitKind {
 /// of them all).
 struct Driver {
     st: Mutex<State>,
-    /// Notified whenever work is queued for anyone.
+    /// Fallback wait queue when a process/handle has already been released.
     queue: crate::wait::Queue,
 }
 
@@ -424,10 +428,21 @@ struct State {
     ctxs: HashMap<u64, Ctx>,
     freezes: HashMap<u64, Freeze>,
     next_id: u64,
+    /// Executing `(proc, tid)` inside `ioctl_with`, so self-targeted
+    /// `to_thread` work consumed in the same `write_read` avoids waking
+    /// sibling threads unless left unread.
+    caller: Option<(u64, i32)>,
+    /// Per-process wait queue IDs to notify after releasing `driver().st`.
+    dirty: Vec<u32>,
+    /// Released processes' wait queues, dropped after releasing `driver().st`.
+    dropped_queues: Vec<crate::wait::Queue>,
 }
 
 #[derive(Default)]
 struct Proc {
+    /// Per-process wait queue notified only when this process's work or
+    /// freeze-drain readiness changes.
+    queue: Option<crate::wait::Queue>,
     /// Its device.
     ctx: u64,
     pid: i32,
@@ -772,11 +787,42 @@ impl State {
         self.procs.get_mut(&proc).expect("a binder process").threads.entry(tid).or_default()
     }
 
+    fn mark_dirty(&mut self, proc: u64) {
+        if let Some(q) = self.procs.get(&proc).and_then(|p| p.queue.as_ref()).map(crate::wait::Queue::id) {
+            if q != 0 && !self.dirty.contains(&q) {
+                self.dirty.push(q);
+            }
+        }
+    }
+
+    fn take_dirty(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.dirty)
+    }
+
+    fn take_dropped_queues(&mut self) -> Vec<crate::wait::Queue> {
+        std::mem::take(&mut self.dropped_queues)
+    }
+
     /// `binder_enqueue_thread_work`: work the thread returns for.
     fn to_thread(&mut self, proc: u64, tid: i32, w: Work) {
         let t = self.thread(proc, tid);
         t.todo.push_back(w);
         t.process_todo = true;
+        if self.caller != Some((proc, tid)) {
+            self.mark_dirty(proc);
+        }
+    }
+
+    /// Queue work on a process's shared todo list and wake its waiters.
+    fn to_proc(&mut self, proc: u64, w: Work) {
+        if let Some(p) = self.procs.get_mut(&proc) {
+            p.todo.push_back(w);
+            if let Some(q) = p.queue.as_ref().map(crate::wait::Queue::id) {
+                if q != 0 && !self.dirty.contains(&q) {
+                    self.dirty.push(q);
+                }
+            }
+        }
     }
 
     /// The thread's work if it loops for the process, else the process's
@@ -784,8 +830,8 @@ impl State {
     fn to_looper_or_proc(&mut self, proc: u64, tid: i32, w: Work) {
         if self.thread(proc, tid).looper & (LOOPER_REGISTERED | LOOPER_ENTERED) != 0 {
             self.to_thread(proc, tid, w);
-        } else if let Some(p) = self.procs.get_mut(&proc) {
-            p.todo.push_back(w);
+        } else {
+            self.to_proc(proc, w);
         }
     }
 
@@ -821,11 +867,19 @@ impl State {
     /// Take a node's work off whichever list it is on.
     fn dequeue_node_work(&mut self, node: u64) {
         let Some(owner) = self.nodes.get(&node).and_then(|n| n.owner) else { return };
+        let mut wake_owner = false;
         if let Some(p) = self.procs.get_mut(&owner) {
             p.todo.retain(|w| !matches!(w, Work::Node(n) if *n == node));
             for t in p.threads.values_mut() {
+                let was_non_empty = !t.todo.is_empty();
                 t.todo.retain(|w| !matches!(w, Work::Node(n) if *n == node));
+                if was_non_empty && t.todo.is_empty() && t.stack.is_none() && !p.todo.is_empty() {
+                    wake_owner = true;
+                }
             }
+        }
+        if wake_owner {
+            self.mark_dirty(owner);
         }
         if let Some(n) = self.nodes.get_mut(&node) {
             n.queued = false;
@@ -891,9 +945,7 @@ impl State {
             Some(owner) if n.has_strong || n.has_weak => {
                 if !n.queued {
                     n.queued = true;
-                    if let Some(p) = self.procs.get_mut(&owner) {
-                        p.todo.push_back(Work::Node(node));
-                    }
+                    self.to_proc(owner, Work::Node(node));
                 }
             }
             _ => {
@@ -1096,8 +1148,8 @@ impl State {
                 }
                 w
             });
-            if let (Some(w), Some(p)) = (next, self.procs.get_mut(&proc)) {
-                p.todo.push_back(w);
+            if let Some(w) = next {
+                self.to_proc(proc, w);
             }
         }
         self.release_objects(proc, &objects);
@@ -1167,7 +1219,7 @@ impl State {
         };
         match thread {
             Some(tid) => self.to_thread(proc, tid, Work::Txn(txn)),
-            None if !pending_async => self.procs.get_mut(&proc).expect("the target").todo.push_back(Work::Txn(txn)),
+            None if !pending_async => self.to_proc(proc, Work::Txn(txn)),
             None => {
                 if frozen && flags & TF_UPDATE_TXN != 0 {
                     self.supersede(txn, proc);
@@ -1234,8 +1286,16 @@ impl State {
     /// A call is done with (`binder_free_transaction`).
     fn drop_txn(&mut self, txn: u64) {
         if let Some(t) = self.txns.remove(&txn) {
-            if let (true, Some(p)) = (t.counted, t.to_proc.and_then(|p| self.procs.get_mut(&p))) {
-                p.outstanding -= 1;
+            if let (true, Some(tp)) = (t.counted, t.to_proc) {
+                let drained = if let Some(p) = self.procs.get_mut(&tp) {
+                    p.outstanding -= 1;
+                    p.outstanding <= 0
+                } else {
+                    false
+                };
+                if drained {
+                    self.mark_dirty(tp);
+                }
             }
             if let (Some(proc), Some(at)) = (t.to_proc, t.buffer) {
                 if let Some(b) = self.procs.get_mut(&proc).and_then(|p| p.buffers.get_mut(&at)) {
@@ -1805,7 +1865,7 @@ impl State {
             if let Some(owner) = owner {
                 f.is_frozen = self.procs.get(&owner).is_some_and(|p| p.is_frozen);
                 f.listed = true;
-                self.procs.get_mut(&proc).expect("a binder process").todo.push_back(Work::Freeze(id));
+                self.to_proc(proc, Work::Freeze(id));
             }
             self.freezes.insert(id, f);
         } else {
@@ -1822,7 +1882,7 @@ impl State {
             f.clear = true;
             if !f.listed {
                 f.listed = true;
-                self.procs.get_mut(&proc).expect("a binder process").todo.push_back(Work::Freeze(id));
+                self.to_proc(proc, Work::Freeze(id));
             } else if f.sent {
                 f.resend = true;
             }
@@ -1841,7 +1901,7 @@ impl State {
         if f.resend {
             f.resend = false;
             f.listed = true;
-            p.todo.push_back(Work::Freeze(id));
+            self.to_proc(proc, Work::Freeze(id));
         }
         Ok(())
     }
@@ -1856,9 +1916,7 @@ impl State {
             if !f.listed {
                 f.is_frozen = is_frozen;
                 f.listed = true;
-                if let Some(p) = self.procs.get_mut(&rp) {
-                    p.todo.push_back(Work::Freeze(id));
-                }
+                self.to_proc(rp, Work::Freeze(id));
             } else {
                 if f.sent && f.is_frozen != is_frozen {
                     f.resend = true;
@@ -2159,8 +2217,14 @@ impl State {
             let Some(t) = self.txns.get_mut(&id) else { break };
             if t.to_thread == Some(tid) && t.to_proc == Some(proc) {
                 if std::mem::take(&mut t.counted) {
-                    if let Some(p) = self.procs.get_mut(&proc) {
+                    let drained = if let Some(p) = self.procs.get_mut(&proc) {
                         p.outstanding -= 1;
+                        p.outstanding <= 0
+                    } else {
+                        false
+                    };
+                    if drained {
+                        self.mark_dirty(proc);
                     }
                 }
                 let t = self.txns.get_mut(&id).expect("the call");
@@ -2226,9 +2290,7 @@ impl State {
             }
             for (rp, h) in refs {
                 let Some(d) = self.procs.get(&rp).and_then(|p| p.refs.get(&h)).and_then(|r| r.death) else { continue };
-                if let Some(p) = self.procs.get_mut(&rp) {
-                    p.todo.push_back(Work::DeadBinder(d));
-                }
+                self.to_proc(rp, Work::DeadBinder(d));
             }
         }
         // Its handles go, and their nodes' owners are told.
@@ -2237,6 +2299,9 @@ impl State {
             self.cleanup_ref(proc, h);
         }
         let Some(mut p) = self.procs.remove(&proc) else { return };
+        if let Some(q) = p.queue.take() {
+            self.dropped_queues.push(q);
+        }
         self.freezes.retain(|_, f| f.proc != proc);
         self.release_work(std::mem::take(&mut p.todo));
         // Calls whose bytes lay in its buffers have nowhere to be read.
@@ -2254,6 +2319,7 @@ impl State {
 pub struct BinderFile {
     ctx: Option<Arc<Context>>,
     id: u64,
+    queue_id: u32,
     remote_handle: Option<i32>,
     /// What `fstat` says: its node's metadata, where it has a node.
     node: Option<Arc<dyn Fn() -> Metadata + Send + Sync>>,
@@ -2272,15 +2338,17 @@ impl std::fmt::Debug for BinderFile {
 
 impl BinderFile {
     pub fn open(ctx: Arc<Context>) -> BinderFile {
+        let queue = crate::wait::Queue::new();
+        let queue_id = queue.id();
         let mut st = lock();
         let id = st.id();
-        st.procs.insert(id, Proc { ctx: ctx.id, ..Proc::default() });
+        st.procs.insert(id, Proc { queue: Some(queue), ctx: ctx.id, ..Proc::default() });
         drop(st);
-        BinderFile { ctx: Some(ctx), id, remote_handle: None, node: None }
+        BinderFile { ctx: Some(ctx), id, queue_id, remote_handle: None, node: None }
     }
 
     pub fn from_remote(handle: i32, metadata: Arc<dyn Fn() -> Metadata + Send + Sync>) -> BinderFile {
-        BinderFile { ctx: None, id: 0, remote_handle: Some(handle), node: Some(metadata) }
+        BinderFile { ctx: None, id: 0, queue_id: 0, remote_handle: Some(handle), node: Some(metadata) }
     }
 
     pub fn remote_handle(&self) -> Option<i32> {
@@ -2296,6 +2364,10 @@ impl BinderFile {
 
     pub fn wait_work_ready(&self, tid: i32) -> bool {
         lock().has_work(self.id, tid)
+    }
+
+    pub fn proc_queue_id(&self) -> u32 {
+        if self.queue_id != 0 { self.queue_id } else { proc_queue_id(self.id) }
     }
 
     /// The open is of a node with this metadata.
@@ -2326,13 +2398,28 @@ impl BinderFile {
             return (Outcome::Done(Err(Errno::EINVAL)), None);
         }
         st.thread(self.id, cx.tid);
+        st.caller = Some((self.id, cx.tid));
         let (out, wait_kind) = self.ioctl_locked(&mut st, cx, m, request, arg);
-        // Its first ioctl is over (`looper_need_return`).
-        if let Some(t) = st.procs.get_mut(&self.id).and_then(|p| p.threads.get_mut(&cx.tid)) {
+        st.caller = None;
+        // Its first ioctl is over (`looper_need_return`). If caller-targeted
+        // work was left unread (e.g. write-only `write_read`), wake any epoll
+        // watcher on this process's queue.
+        let caller_unread = if let Some(t) = st.procs.get_mut(&self.id).and_then(|p| p.threads.get_mut(&cx.tid)) {
             t.need_return = false;
+            t.process_todo
+        } else {
+            false
+        };
+        if caller_unread {
+            st.mark_dirty(self.id);
         }
+        let wakes = st.take_dirty();
+        let dropped = st.take_dropped_queues();
         drop(st);
-        driver().queue.notify();
+        for q in wakes {
+            crate::wait::notify(q);
+        }
+        drop(dropped);
         (out, wait_kind)
     }
 
@@ -2771,8 +2858,15 @@ impl Drop for BinderFile {
             }
             return;
         }
-        lock().proc_release(self.id);
-        driver().queue.notify();
+        let mut st = lock();
+        st.proc_release(self.id);
+        let wakes = st.take_dirty();
+        let dropped = st.take_dropped_queues();
+        drop(st);
+        for q in wakes {
+            crate::wait::notify(q);
+        }
+        drop(dropped);
     }
 }
 
@@ -3155,6 +3249,7 @@ pub fn unsnap(r: &mut SnapR<'_>, cx: &mut dyn crate::snap::Restore) -> Result<()
         p.requested_threads_started = r.u32()?;
         p.delivered_death = (0..r.len_of()?).map(|_| r_death(r)).collect::<Result<_, _>>()?;
         p.delivered_freeze = (0..r.len_of()?).map(|_| r.u64()).collect::<Result<_, _>>()?;
+        p.queue = Some(crate::wait::Queue::new());
         st.procs.insert(id, p);
     }
     for _ in 0..r.len_of()? {
@@ -3268,7 +3363,8 @@ pub fn unsnap_file(r: &mut SnapR<'_>) -> Result<Arc<dyn FileHandle>, Refused> {
         return Err(Refused::new(format!("binder process {id} not in the restored driver")));
     }
     let node: Option<Arc<dyn Fn() -> Metadata + Send + Sync>> = meta.map(|m| Arc::new(move || m.clone()) as Arc<dyn Fn() -> Metadata + Send + Sync>);
-    Ok(Arc::new(BinderFile { ctx: Some(ctx), id, remote_handle: None, node }))
+    let queue_id = proc_queue_id(id);
+    Ok(Arc::new(BinderFile { ctx: Some(ctx), id, queue_id, remote_handle: None, node }))
 }
 
 fn device_metadata() -> Metadata {
@@ -3341,10 +3437,10 @@ impl FileHandle for BinderFile {
     }
 
     fn wait_queue(&self) -> u32 {
-        if self.remote_handle.is_some() {
-            return remote().map_or(0, |r| (r.queue)());
+        if let Some(handle) = self.remote_handle {
+            return remote().map_or(0, |r| (r.queue)(handle, 0));
         }
-        driver().queue.id()
+        self.proc_queue_id()
     }
 }
 
@@ -3379,7 +3475,7 @@ impl FileHandle for Waiter {
     }
 
     fn wait_queue(&self) -> u32 {
-        driver().queue.id()
+        proc_queue_id(self.proc)
     }
 }
 
@@ -3422,7 +3518,7 @@ impl FileHandle for FreezeWaiter {
     }
 
     fn wait_queue(&self) -> u32 {
-        driver().queue.id()
+        proc_queue_id(self.proc)
     }
 }
 
@@ -3470,7 +3566,8 @@ impl FileHandle for RemoteWaiter {
     }
 
     fn wait_queue(&self) -> u32 {
-        remote().map_or(0, |r| (r.queue)())
+        let target = self.freeze.map_or(0, |(t, _)| t);
+        remote().map_or(0, |r| (r.queue)(self.handle, target))
     }
 }
 

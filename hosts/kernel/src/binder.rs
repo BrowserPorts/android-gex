@@ -208,8 +208,11 @@ fn binder_clock() -> (u64, u32) {
 }
 
 #[no_mangle]
-pub extern "C" fn k_binder_queue() -> u32 {
-    gex_kernel::binder::driver_queue_id()
+pub extern "C" fn k_binder_queue(handle: i32, target_proc: u64) -> u32 {
+    if target_proc != 0 {
+        return gex_kernel::binder::proc_queue_id(target_proc);
+    }
+    handle_at(handle).map_or_else(gex_kernel::binder::driver_queue_id, |f| f.proc_queue_id())
 }
 
 #[no_mangle]

@@ -1821,10 +1821,14 @@ const logMemCensus = () => {
     const gfxJStr = typeof glAddon?.gfxstreamJournalBytes === 'function'
       ? ` gfxJ=${mib(glAddon.gfxstreamJournalBytes())}M`
       : '';
+    const hr = ws.hibRespawns;
+    const hrStr = hr ? ` hibR=${hr.notify}/${hr.timer}/${hr.immediate}/${hr.cantHib ?? 0}/${hr.snap}` : '';
+    const hsEntries = ws.hibSkips ? Object.entries(ws.hibSkips).sort((a, b) => b[1] - a[1]).slice(0, 6) : [];
+    const hsStr = hsEntries.length ? ` hibSkip=${hsEntries.map(([k, v]) => `${k}:${v}`).join(',')}` : '';
     if (process.platform !== 'linux') {
       process.stderr.write(
         `[census] rss=${mib(mu.rss)}M heap=${mib(mu.heapUsed)}M ext=${mib(mu.external)}M ab=${mib(mu.arrayBuffers)}M${gfxJStr} `
-        + `workers=${ws.total} hib=${ws.hib ?? 0} spares=${ws.spares} warm=${ws.warm}\n`,
+        + `workers=${ws.total} hib=${ws.hib ?? 0}${hrStr}${hsStr} spares=${ws.spares} warm=${ws.warm}\n`,
       );
       return;
     }
@@ -1834,9 +1838,20 @@ const logMemCensus = () => {
       return m ? Number(m[1]) : 0;
     };
     const ranges = [...host.memRanges.entries()].map(([pid, r]) => ({ pid, ...r, rssKb: 0, swapKb: 0, pssKb: 0 }));
+    const storeRanges = [...host.storeRanges.entries()].map(([pid, r]) => ({ pid, ...r }));
+    let kLo = 0n, kHi = 0n;
+    if (kernel?.memory && typeof hostAddon?.memBase === 'function') {
+      try {
+        const b = hostAddon.memBase(new Uint8Array(kernel.memory.buffer, 0, 4096));
+        if (b > 0n) { kLo = b; kHi = b + (4n << 30n); }
+      } catch {}
+    }
+    const hibDiag = process.env.GEX_HIB_DIAG === '1';
+    const anonVmas = hibDiag ? [] : null;
     const smaps = readFileSync('/proc/self/smaps', 'utf8');
-    let curLo = 0n, curHi = 0n, curPerms = '', curName = '', curProc = null;
+    let curLo = 0n, curHi = 0n, curPerms = '', curName = '', curProc = null, curKind = '';
     let wasmCodeKb = 0, memfdKb = 0, v8AnonKb = 0, fileKb = 0, guestRssKb = 0, guestPssKb = 0, guestSwapKb = 0;
+    let kMemKb = 0, modStoreKb = 0;
     let v8HeapKb = 0, v8P256Kb = 0, v8MidKb = 0, v8BigKb = 0, v8SmallKb = 0;
     let curRss = 0, curPss = 0, curSwap = 0;
     const flushVma = () => {
@@ -1849,6 +1864,10 @@ const logMemCensus = () => {
         guestRssKb += curRss;
         guestPssKb += curPss;
         guestSwapKb += curSwap;
+      } else if (curKind === 'kmem') {
+        kMemKb += curRss;
+      } else if (curKind === 'store') {
+        modStoreKb += curRss;
       } else if (curPerms.includes('x') && (!curName || curName.startsWith('['))) {
         wasmCodeKb += curRss;
       } else if (curName && !curName.startsWith('[')) {
@@ -1861,6 +1880,9 @@ const logMemCensus = () => {
         else if (sz > 67108864n) v8BigKb += curRss;
         else if (sz > 262144n) v8MidKb += curRss;
         else v8SmallKb += curRss;
+        if (anonVmas && curRss >= 4096) {
+          anonVmas.push({ szM: Number(sz / 1048576n), rssKb: curRss, perms: curPerms, name: curName || 'anon' });
+        }
       }
     };
     for (const line of smaps.split('\n')) {
@@ -1873,8 +1895,16 @@ const logMemCensus = () => {
         curName = hdr[4].trim();
         curRss = 0; curPss = 0; curSwap = 0;
         curProc = null;
+        curKind = '';
         for (const r of ranges) {
           if (curLo >= r.lo && curHi <= r.hi) { curProc = r; break; }
+        }
+        if (!curProc && kHi > kLo && curLo >= kLo && curHi <= kHi) {
+          curKind = 'kmem';
+        } else if (!curProc) {
+          for (const s of storeRanges) {
+            if (curLo >= s.lo && curHi <= s.hi) { curKind = 'store'; break; }
+          }
         }
         continue;
       }
@@ -1897,14 +1927,28 @@ const logMemCensus = () => {
     const trimStr = lastTrim ? ` trim=${lastTrim.r}/${lastTrim.ms}ms` : '';
     const ms = host.moduleStats;
     const modStr = ` mods=p${ms.page}/c${ms.cgen}/l${ms.late}/pl${ms.plan}/u${ms.units}/pm${ms.procMods}`;
+    let diagStr = '';
+    if (hibDiag && ws.hibDiag) {
+      const hd = ws.hibDiag;
+      const bkStr = Object.entries(hd.hibByBackoff).map(([k, v]) => `b${k}:${v}`).join(',');
+      const ikStr = Object.entries(hd.imm.byKind).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k}:${v}`).join(',');
+      diagStr += `[hib-diag] main=${hd.mainLive} thr=${hd.threadLive} hibBk={${bkStr}} imm=${hd.imm.count}(avgDt=${hd.imm.avgDt}ms,maxDt=${hd.imm.maxDt}ms,avgD=${hd.imm.avgDelta},byKind=${ikStr})\n`;
+      if (anonVmas?.length) {
+        anonVmas.sort((a, b) => b.rssKb - a.rssKb);
+        const topVma = anonVmas.slice(0, 14).map((v) => `${kbM(v.rssKb)}M/${v.szM}M(${v.perms},${v.name})`).join(' ');
+        diagStr += `[hib-diag] topAnon: ${topVma}\n`;
+      }
+    }
     process.stderr.write(
       `[census] rss=${kbM(rk('Rss'))}M pss=${kbM(rk('Pss'))}M privDirty=${kbM(rk('Private_Dirty'))}M `
       + `sharedClean=${kbM(rk('Shared_Clean'))}M swap=${kbM(rk('Swap'))}M swapPss=${kbM(rk('SwapPss'))}M | `
-      + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S wasmCode=${kbM(wasmCodeKb)}M `
+      + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S `
+      + `kMem=${kbM(kMemKb)}M modStore=${kbM(modStoreKb)}M(n=${storeRanges.length}) wasmCode=${kbM(wasmCodeKb)}M `
       + `v8Anon=${kbM(v8AnonKb)}M(heap=${kbM(v8HeapKb)},256k=${kbM(v8P256Kb)},mid=${kbM(v8MidKb)},big=${kbM(v8BigKb)},sm=${kbM(v8SmallKb)}) `
       + `file=${kbM(fileKb)}M${miStr}${trimStr}${modStr}${gfxJStr} | `
-      + `workers=${ws.total} hib=${ws.hib ?? 0} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
-      + (top ? `[census] top: ${top}\n` : ''),
+      + `workers=${ws.total} hib=${ws.hib ?? 0}${hrStr}${hsStr} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
+      + (top ? `[census] top: ${top}\n` : '')
+      + diagStr,
     );
   } catch (err) {
     process.stderr.write(`[census] error: ${err?.message ?? err}\n`);
