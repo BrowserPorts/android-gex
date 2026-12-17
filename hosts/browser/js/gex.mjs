@@ -51,6 +51,25 @@ const RELAY_MIN_BYTES = 256 * 1024;
  *  process-wide NativeModuleCache deduplicates smaller zero-base units across
  *  all Workers, so the host relay only holds large units to skip decode CPU. */
 const UNIT_RELAY_MIN_BYTES = 256 * 1024;
+/** Byte size encoded in a translated unit key (`u:<len>:<hi>:<lo>`), or 0. */
+function unitKeyBytes(key) {
+  if (typeof key !== 'string' || !key.startsWith('u:')) return 0;
+  return Number(key.split(':')[1]) || 0;
+}
+/** Whether a compiled module key should be cached/relayed through the host. */
+function shouldRelayModule(key, bytes) {
+  const k = String(key);
+  const min = k.startsWith('u:') ? UNIT_RELAY_MIN_BYTES : RELAY_MIN_BYTES;
+  return bytes >= min || /^(wasm|cgen|cold|late|plan):/.test(k);
+}
+/** Magic prefix (`"ZGX1"` LE) for deflateRaw-compressed module-store records;
+ *  cannot collide with WebAssembly's `\0asm` header (`0x6d736100`). */
+const STORE_ZMAGIC = 0x3158475a;
+let _nodeZlib;
+function nodeZlib() {
+  if (_nodeZlib === undefined) _nodeZlib = globalThis.process?.getBuiltinModule?.('zlib') ?? null;
+  return _nodeZlib;
+}
 // Run switches a Worker takes at the top of its message as well as in its
 // run options (worker.mjs's `run`), which an exec it adopts takes too.
 const EXEC_SWITCHES = ['link', 'dense', 'fjit', 'fjitMax', 'fjitOnly', 'liftMax', 'inlineDispatch', 'xlateReport', 'discoverSkip', 't1Fold', 'providers', 'xcache'];
@@ -5217,6 +5236,9 @@ export class Gex {
     console.error(`[gex] pid ${this.wlToken()}: a CLONE_VM|CLONE_VFORK child is copied, not run in place (${reason}); said once per Worker`);
   }
 
+  /** True once this Worker has forked in its current program (gates main-thread
+   *  cold dense eviction so forking parents like zygote64 keep shared Modules). */
+  #hasForked = false;
   /** How many posix_spawn children ran in this Worker (`#vforkChild`). */
   #vforks = 0;
   get vforks() {
@@ -5232,6 +5254,7 @@ export class Gex {
   }
 
   async #startFork(pid) {
+    this.#hasForked = true;
     const e = this.#shim.exports;
     let wasm32Link = null;
     let forkSlots = 0;
@@ -10431,6 +10454,7 @@ export class Gex {
     this.#lazySentGen = -1;
     this.#compiled = [];
     this.#evictStash.clear();
+    this.#hasForked = false;
     this.#lastWant = 0;
     for (const k of this.#sharedModules.keys()) {
       if (!/^(?:u|wasm|cgen|cgenfile|cold|late|plan):/.test(k)) this.#sharedModules.delete(k);
@@ -11487,14 +11511,35 @@ export class Gex {
     const r = this.#registryRow(i);
     const { ptr, len, ext } = r;
     if (!len || (!ext && !ptr)) return null;
-    let from;
+    let out;
     if (ext) {
-      if (!this.#moduleStore) throw new Error(`gex: registry module ${i} is in the module store, and this Worker has none`);
-      from = new Uint8Array(this.#moduleStore, ext - 1, len);
+      const sab = this.#moduleStore;
+      if (!sab) throw new Error(`gex: registry module ${i} is in the module store, and this Worker has none`);
+      const off = ext - 1;
+      if (off + 8 <= sab.byteLength && new DataView(sab, off, 4).getUint32(0, true) === STORE_ZMAGIC) {
+        const clen = new DataView(sab, off + 4, 4).getUint32(0, true);
+        if (off + 8 + clen > sab.byteLength) {
+          throw new Error(`gex: truncated compressed registry module ${i} (${off}+8+${clen} > ${sab.byteLength})`);
+        }
+        const zlib = nodeZlib();
+        if (!zlib) {
+          throw new Error(`gex: registry module ${i} is compressed (ZGX1) and zlib is unavailable`);
+        }
+        const inflated = zlib.inflateRawSync(new Uint8Array(sab, off + 8, clen), { maxOutputLength: len });
+        if (inflated.byteLength !== len) {
+          throw new Error(`gex: registry module ${i} inflated to ${inflated.byteLength} bytes, expected ${len}`);
+        }
+        out = new Uint8Array(len);
+        out.set(inflated);
+      } else {
+        if (off + len > sab.byteLength) {
+          throw new Error(`gex: truncated registry module ${i} (${off}+${len} > ${sab.byteLength})`);
+        }
+        out = new Uint8Array(sab, off, len).slice();
+      }
     } else {
-      from = this.#bytes().subarray(ptr, ptr + len);
+      out = this.#bytes().subarray(ptr, ptr + len).slice();
     }
-    const out = from.slice();
     // Heap-held rows are cleared by `dense_die` without the JIT lock held by
     // this reader; re-check after copying so a racing retirement drops the
     // stale slice instead of passing freed bytes to `WebAssembly.Module`.
@@ -11573,14 +11618,29 @@ export class Gex {
   #noteExternal(bytes, key) {
     const e = this.#shim.exports;
     if (!key || !e.gex_jit_note_external || !e.gex_jit_keeps?.() || !this.#programStore(false)) return;
-    const off = storeAppend(this.#moduleStore, bytes);
+    let stored = bytes;
+    if (bytes.length >= 256 && globalThis.process?.env?.GEX_STORE_COMPRESS !== '0') {
+      const zlib = nodeZlib();
+      if (zlib) {
+        const comp = zlib.deflateRawSync(bytes, { level: 1 });
+        if (comp.byteLength + 8 < bytes.length) {
+          const rec = new Uint8Array(comp.byteLength + 8);
+          const dv = new DataView(rec.buffer);
+          dv.setUint32(0, STORE_ZMAGIC, true);
+          dv.setUint32(4, comp.byteLength, true);
+          rec.set(comp, 8);
+          stored = rec;
+        }
+      }
+    }
+    const off = storeAppend(this.#moduleStore, stored);
     if (off < 0) return;
     // Its size now and then (every 64 MiB; every MiB under
     // GEX_REGISTRY_TRACE), beside what the registry still holds in the heap.
     const trace = globalThis.GEX_REGISTRY_TRACE || globalThis.process?.env?.GEX_REGISTRY_TRACE;
     const step = trace ? 20 : 26;
-    if (Math.floor((off + bytes.length) / 2 ** step) !== Math.floor(off / 2 ** step)) {
-      const line = `[gex] module store at ${((off + bytes.length) / 1048576).toFixed(0)} MiB; registry bytes in the shim heap: ${e.gex_registry_mib?.(0) ?? '?'} MiB`;
+    if (Math.floor((off + stored.length) / 2 ** step) !== Math.floor(off / 2 ** step)) {
+      const line = `[gex] module store at ${((off + stored.length) / 1048576).toFixed(0)} MiB stored (${e.gex_registry_mib?.(1) ?? '?'} MiB uncompressed); registry bytes in the shim heap: ${e.gex_registry_mib?.(0) ?? '?'} MiB`;
       // Traced under Node, straight to fd 2: a Worker's console output can be
       // lost when the process exits soon after.
       const fs = trace ? globalThis.process?.getBuiltinModule?.('fs') : null;
@@ -11590,6 +11650,23 @@ export class Gex {
     }
     const [, a, b] = key.split(':');
     e.gex_jit_note_external(BigInt(off), bytes.length, Number(a) | 0, Number(b) | 0);
+  }
+
+  /** Mark a newly installed pure-dense registry module as cold-evictable once
+   *  `gex_jit_installed` confirms it lives in the process registry (`regIdx >= 0`). */
+  #markEvictable(beforeLen, regIdx, key, expectedDenseBase) {
+    if (typeof regIdx !== 'number' || regIdx < 0) return;
+    const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+    if (!rec || !rec.pureDense || rec.denseBase === undefined) return;
+    if (expectedDenseBase !== undefined && rec.denseBase !== expectedDenseBase) return;
+    const e = this.#shim.exports;
+    const span = e.gex_registry_dense_n ? (e.gex_registry_dense_n(regIdx) >>> 0) : 0;
+    if (!(span > 0)) return;
+    rec.denseSpan = span;
+    rec.reg = regIdx;
+    rec.regEpoch = this.#registryEpoch;
+    rec.key = key;
+    rec.evictable = true;
   }
 
   /** `#installTranslation` without yielding, for the nested loops. */
@@ -11607,9 +11684,12 @@ export class Gex {
     } finally {
       e.gex_jit_pending_release?.();
     }
-    let key, ukey;
+    const beforeLen = this.#compiled.length;
+    let key, ukey, expectedDenseBase;
     try {
       [key, ukey] = this.#pendingKeys(bytes);
+      const baseAt = denseBaseAt(bytes);
+      if (baseAt >= 0) expectedDenseBase = new DataView(bytes.buffer, bytes.byteOffset + baseAt, 4).getUint32(0, true);
       this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'nt-callback', this.#unitGet(ukey), true);
       this.#unitShare(ukey);
       this.#noteExternal(bytes, key);
@@ -11621,6 +11701,7 @@ export class Gex {
       if (regIdx >= 0) {
         if (this.#installed === regIdx) this.#installed = regIdx + 1;
         else if (this.#installed < regIdx) this.#selfInstalled.add(regIdx);
+        this.#markEvictable(beforeLen, regIdx, key, expectedDenseBase);
         const mod = this.#compiled[this.#compiled.length - 1]?.mod;
         if (mod && key && !this.#sharedModules.has(key)) {
           this.#sharedModules.set(key, mod);
@@ -11699,11 +11780,16 @@ export class Gex {
   /** The module just installed, to the page's unit cache under `ukey`. */
   #unitShare(ukey) {
     if (!ukey || this.#sharedModules.has(ukey)) return;
+    const bytes = unitKeyBytes(ukey);
+    if (!shouldRelayModule(ukey, bytes)) {
+      this.#relaySkipped++;
+      return;
+    }
     const mod = this.#compiled[this.#compiled.length - 1]?.mod;
     if (!mod) return;
     this.#sharedModules.set(ukey, mod);
     this.#deadKeys.delete(ukey);
-    this.#offerModule(ukey, mod, Number(ukey.split(':')[1]) || 0);
+    this.#offerModule(ukey, mod, bytes);
   }
 
   /** `#catchUp` (eager) without yielding, for the nested loops. */
@@ -11767,9 +11853,12 @@ export class Gex {
     }
     // A module another process compiled (a served unit) comes from the
     // page's unit cache: instantiated, not compiled again.
-    let key, ukey;
+    const beforeLen = this.#compiled.length;
+    let key, ukey, expectedDenseBase;
     try {
       [key, ukey] = this.#pendingKeys(bytes);
+      const baseAt = denseBaseAt(bytes);
+      if (baseAt >= 0) expectedDenseBase = new DataView(bytes.buffer, bytes.byteOffset + baseAt, 4).getUint32(0, true);
       await this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'jit2878', this.#unitGet(ukey));
       this.#unitShare(ukey);
       this.#noteExternal(bytes, key);
@@ -11803,6 +11892,7 @@ export class Gex {
       if (regIdx >= 0) {
         if (this.#installed === regIdx) this.#installed = regIdx + 1;
         else if (this.#installed < regIdx) this.#selfInstalled.add(regIdx);
+        this.#markEvictable(beforeLen, regIdx, key, expectedDenseBase);
         const mod = this.#compiled[this.#compiled.length - 1]?.mod;
         if (mod && key && !this.#sharedModules.has(key)) {
           this.#sharedModules.set(key, mod);
@@ -12670,24 +12760,34 @@ export class Gex {
   #denseEvicted = 0;
   #denseRestored = 0;
 
+  /** Pass 2 sweep delay for `#evictColdDense` (ms, configurable via GEX_COLD_EVICT_MS). */
+  #coldEvictMs() {
+    const raw = globalThis.GEX_COLD_EVICT_MS ?? globalThis.process?.env?.GEX_COLD_EVICT_MS;
+    if (raw === undefined) return 60000;
+    const ms = Number(raw);
+    return ms > 0 && Number.isFinite(ms) ? ms : 60000;
+  }
+
   /** Milliseconds until the oldest stashed module is eligible for sweep. */
   #nextEvictSweepMs() {
+    if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
     let oldest = Infinity;
     for (const st of this.#evictStash.values()) {
       if (st.markedAt < oldest) oldest = st.markedAt;
     }
     if (!Number.isFinite(oldest)) return 0;
-    const rem = 60000 - (performance.now() - oldest);
+    const rem = this.#coldEvictMs() - (performance.now() - oldest);
     return rem <= 0 ? 1000 : Math.ceil(rem);
   }
 
   /** Two-pass second-chance eviction of cold pure-dense registry modules on
-   *  idle thread Workers (`#threadTid !== 0`). Pass 1 stashes `blocks` entries
-   *  and resets them to the miss stub (a re-miss restores in microseconds with
-   *  no compile/instantiate); Pass 2 drops stashed modules untouched for >=60s
-   *  so V8 frees their instances and trusted tables. */
+   *  idle Workers (thread Workers, and non-forking main threads). Pass 1
+   *  stashes `blocks` entries and resets them to the miss stub (a re-miss
+   *  restores in microseconds with no compile/instantiate); Pass 2 drops
+   *  stashed modules untouched for >= `#coldEvictMs()` so V8 frees their
+   *  instances, NativeModules, and trusted tables. */
   #evictColdDense(mark = true) {
-    if (this.#threadTid === 0) return 0;
+    if (this.#threadTid === 0 && this.#hasForked) return 0;
     if (denseArg(this.#opts, this.#dense) !== 1) return 0;
     if (SP_CODE && single.on) return 0;
     if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return 0;
@@ -12696,23 +12796,31 @@ export class Gex {
     if (!b) return 0;
     const stub = b.get(0);
     const now = performance.now();
-    // Pass 2: sweep modules stashed >= 60s ago without a re-miss.
+    const sweepMs = this.#coldEvictMs();
+    // Pass 2: sweep modules stashed >= sweepMs ago without a re-miss.
     const sweptBases = new Set();
     const sweptKeys = new Set();
     for (const [base, st] of this.#evictStash) {
-      if (now - st.markedAt < 60000) continue;
+      if (now - st.markedAt < sweepMs) continue;
       this.#evictStash.delete(base);
       sweptBases.add(base);
       if (st.key) sweptKeys.add(st.key);
     }
     let swept = 0;
     if (sweptBases.size) {
+      const sweptMods = new Set();
       this.#compiled = this.#compiled.filter((c) => {
         if (!c.evictable || c.denseBase === undefined || !sweptBases.has(c.denseBase)) return true;
         swept++;
+        if (c.mod) sweptMods.add(c.mod);
         return false;
       });
       for (const k of sweptKeys) this.#sharedModules.delete(k);
+      if (sweptMods.size) {
+        for (const [k, m] of this.#sharedModules) {
+          if (sweptMods.has(m)) this.#sharedModules.delete(k);
+        }
+      }
       this.#denseEvicted += swept;
     }
     if (mark) {
@@ -12744,7 +12852,9 @@ export class Gex {
         this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now });
       }
     }
-    if (swept >= 32 && globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function') {
+    if (swept > 0 && now - this.#lastParkGcAt >= 30000
+        && globalThis.process?.env?.GEX_WORKER_GC !== '0'
+        && typeof globalThis.gc === 'function') {
       this.#lastParkGcAt = now;
       this.#lastParkGcInstalls = this.#installs;
       globalThis.gc();
@@ -12857,9 +12967,7 @@ export class Gex {
     // go to the page at any size; translated units (`u:`) share above
     // UNIT_RELAY_MIN_BYTES (256 KiB) since V8's process-wide NativeModuleCache
     // already deduplicates smaller zero-base units across Workers.
-    const k = String(key);
-    const min = k.startsWith('u:') ? UNIT_RELAY_MIN_BYTES : RELAY_MIN_BYTES;
-    if (!(bytes >= min) && !/^(wasm|cgen|cold|late|plan):/.test(k)) {
+    if (!shouldRelayModule(key, bytes)) {
       this.#relaySkipped++;
       return;
     }
