@@ -1170,6 +1170,7 @@ export class ProcessHost {
       procOpts: rec.procOpts,
       cloneAt: rec.cloneAt,
       lazyInherited,
+      fromSnap: rec.fromSnap || undefined,
     });
   }
 
@@ -1360,6 +1361,7 @@ export class ProcessHost {
       // when the session stopped, on the clock every Worker shares
       // (`hostNowNs`): a restored one skips the time since
       const at = snapNow();
+      const snapAtMs = Date.now();
       clearTimeout(timer);
       this.#snapWait = null;
       const stopMs = performance.now() - t0;
@@ -1410,6 +1412,21 @@ export class ProcessHost {
           if (!electedMain.has(pid) || isMain) electedMain.set(pid, key);
           if (m.canScan64 && (!scannerKeyOfPid.has(pid) || isMain)) {
             scannerKeyOfPid.set(pid, key);
+          }
+        }
+        // Refuse if any hibernated thread belongs to a process with no live
+        // parked Worker (which would drop the process's memory image) or lacks
+        // a valid kernel wait slot/word.
+        for (const r of this.#hibernated.values()) {
+          if (!electedMain.has(r.pid)) {
+            settled = true;
+            release();
+            return { refused: `hibernated thread ${r.key} has no live parked worker for pid ${r.pid}`, stopMs };
+          }
+          if (!(r.slot > 0) || !(r.waitWord > 0)) {
+            settled = true;
+            release();
+            return { refused: `hibernated thread ${r.key} has invalid wait slot ${r.slot}`, stopMs };
           }
         }
         // Phase 2: while every thread of every process is parked and quiescent,
@@ -1512,6 +1529,9 @@ export class ProcessHost {
         }
         for (const r of this.#hibernated.values()) {
           if (!seenPids.has(r.pid)) continue;
+          const remDeadlineMs = r.deadlineAt > 0
+            ? Math.max(1, Math.ceil(r.deadlineAt - snapAtMs))
+            : (r.deadlineMs > 0 ? Math.ceil(r.deadlineMs) : 0);
           threads.push({
             key: r.key,
             pid: r.pid,
@@ -1521,6 +1541,20 @@ export class ProcessHost {
             ctx: BigInt(r.ctx),
             mode: 'blocked',
             main: false,
+            hibernated: true,
+            slot: r.slot,
+            seq: r.seq,
+            queues: Array.from(r.queues ?? []),
+            deadlineMs: remDeadlineMs,
+            execGen: r.execGen,
+            cloneAt: r.cloneAt,
+            compat: r.compat,
+            mem64: r.mem64,
+            park: r.park,
+            parkReport: r.parkReport,
+            backoff: r.backoff ?? 1,
+            woken: !!r.woken,
+            wokenCause: r.wokenCause ?? null,
           });
         }
         const meta = {
@@ -1592,6 +1626,43 @@ export class ProcessHost {
     const words = new Int32Array(km.buffer), word = meta.stacks.snapWord >>> 2;
     Atomics.store(words, word, 1);
     this.#stacks = meta.stacks;
+    // Reserve saved kernel stack slices for hibernated threads synchronously
+    // before any Worker is spawned or preattached, so `#nextKernelStack` never
+    // hands a hibernated wait-slot slice to a live restored Worker.
+    const hibSlots = new Set();
+    const maxWorkerSlot = (this.#stacks.count ?? 0) - HELPER_STACK_COUNT;
+    const wsCount = this.#stacks.wsCount ?? 2048;
+    const wsAddr = this.#stacks.wsAddr >>> 0;
+    const usedSlices = new Set(this.#stackOf.values());
+    let maxReservedSlot = 0;
+    for (const t of meta.threads) {
+      if (!t.hibernated) continue;
+      const slot = t.slot;
+      if (t.main || !Number.isInteger(slot) || slot <= 0 || slot > maxWorkerSlot || slot >= wsCount || slot >= 2048 || !wsAddr || !Array.isArray(t.queues)) {
+        throw new Error(`restore: invalid hibernated thread record ${t.key} (slot=${slot})`);
+      }
+      if (hibSlots.has(slot) || usedSlices.has(slot)) {
+        throw new Error(`restore: duplicate or in-use kernel stack slot ${slot} for hibernated thread ${t.key}`);
+      }
+      hibSlots.add(slot);
+      if (slot > maxReservedSlot) maxReservedSlot = slot;
+    }
+    if (hibSlots.size) {
+      if (this.#stacksFree.length) {
+        this.#stacksFree = this.#stacksFree.filter((s) => !hibSlots.has(s));
+      }
+      const inFree = new Set(this.#stacksFree);
+      for (let s = this.#stacksTaken + 1; s <= maxReservedSlot; s++) {
+        if (!hibSlots.has(s) && !usedSlices.has(s) && !inFree.has(s)) {
+          this.#stacksFree.push(s);
+          inFree.add(s);
+        }
+      }
+      if (maxReservedSlot > this.#stacksTaken) this.#stacksTaken = maxReservedSlot;
+      for (const t of meta.threads) {
+        if (t.hibernated) this.#stackOf.set(String(t.key), t.slot);
+      }
+    }
     const hostMem64 = !!this.#extra?.mem64;
     if (meta.procMem64) {
       for (const [p, is64] of Object.entries(meta.procMem64)) {
@@ -1608,79 +1679,184 @@ export class ProcessHost {
         else this.#flavourOf.delete(pid);
       }
     }
-    inform(`[gex] restore: ${meta.threads.length} threads of ${memories.size} processes`);
+    const hibCount = hibSlots.size;
+    inform(`[gex] restore: ${meta.threads.length} threads (${meta.threads.length - hibCount} live, ${hibCount} hibernated) of ${memories.size} processes`);
     const byPid = new Map();
     for (const t of meta.threads) {
       if (!byPid.has(t.pid)) byPid.set(t.pid, []);
       byPid.get(t.pid).push(t);
     }
+    const attachTimeoutRaw = Number(globalThis.GEX_SNAP_RESTORE_TIMEOUT_MS ?? globalThis.process?.env?.GEX_SNAP_RESTORE_TIMEOUT_MS ?? 120000);
+    const attachTimeoutMs = Number.isFinite(attachTimeoutRaw) && attachTimeoutRaw > 0 ? attachTimeoutRaw : 120000;
     let first = null;
     const ups = [];
+    const restoredHib = [];
     // The wineserver's process first: its Worker publishes the door
     // (`Gex#snapThread`), which the others' start messages then carry.
     const order = [...byPid].sort(([a], [b]) => (b === meta.door?.pid) - (a === meta.door?.pid));
-    for (const [pid, ts] of order) {
-      const bytes = memories.get(pid);
-      const is64 = this.#mem64(pid);
-      const initPages = Math.ceil(snapLength(bytes) / 65536);
-      const rawMax = meta.maxPages?.[pid];
-      const maxPages = Math.max(initPages, rawMax !== undefined ? Number(rawMax) : (is64 ? 1048576 : 65536));
-      const memory = wasmMemory(
-        is64
-          ? { address: 'i64', initial: BigInt(initPages), maximum: BigInt(maxPages), shared: true }
-          : { initial: initPages, maximum: maxPages, shared: true },
-        is64 ? 'a restored process memory64' : 'a restored process memory',
-        this.#kernel?.spare,
-      );
-      snapFill(memory, bytes);
-      let moduleStore;
-      const sb = stores.get(pid);
-      if (sb) {
-        const initBytes = Math.max(1 << 20, sb.length);
-        for (const max of [32, 16, 8, 4, 2, 1].map((g) => g * 1024 * 1024 * 1024)) {
-          if (max < initBytes) continue;
-          try {
-            moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: max });
-            break;
-          } catch {}
+    try {
+      for (const [pid, ts] of order) {
+        const bytes = memories.get(pid);
+        const is64 = this.#mem64(pid);
+        const initPages = Math.ceil(snapLength(bytes) / 65536);
+        const rawMax = meta.maxPages?.[pid];
+        const maxPages = Math.max(initPages, rawMax !== undefined ? Number(rawMax) : (is64 ? 1048576 : 65536));
+        const memory = wasmMemory(
+          is64
+            ? { address: 'i64', initial: BigInt(initPages), maximum: BigInt(maxPages), shared: true }
+            : { initial: initPages, maximum: maxPages, shared: true },
+          is64 ? 'a restored process memory64' : 'a restored process memory',
+          this.#kernel?.spare,
+        );
+        snapFill(memory, bytes);
+        let moduleStore;
+        const sb = stores.get(pid);
+        if (sb) {
+          const initBytes = Math.max(1 << 20, sb.length);
+          for (const max of [32, 16, 8, 4, 2, 1].map((g) => g * 1024 * 1024 * 1024)) {
+            if (max < initBytes) continue;
+            try {
+              moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: max });
+              break;
+            } catch {}
+          }
+          if (!moduleStore) moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: initBytes });
+          if (typeof sb.fillInto === 'function') sb.fillInto(moduleStore);
+          else new Uint8Array(moduleStore).set(sb);
         }
-        if (!moduleStore) moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: initBytes });
-        if (typeof sb.fillInto === 'function') sb.fillInto(moduleStore);
-        else new Uint8Array(moduleStore).set(sb);
+        if (MEMORIES) (globalThis.__gexMemories ??= new Map()).set(pid, memory);
+        const main = ts.find((t) => t.main);
+        if (!main) throw new Error(`restore: pid ${pid} has no first thread`);
+        const one = (t, reset, door) => {
+          const key = String(t.main ? pid : t.key);
+          let entry;
+          const attached = new Promise((resolve, reject) => {
+            const fail = (err) => {
+              if (this.#snapUp.get(key) !== entry) return;
+              this.#snapUp.delete(key);
+              clearTimeout(entry.timer);
+              reject(err instanceof Error ? err : new Error(String(err)));
+            };
+            const timer = setTimeout(
+              () => fail(new Error(`restore: ${key} (pid ${pid} tid ${t.tid}) timed out waiting for snap-attached after ${attachTimeoutMs} ms`)),
+              attachTimeoutMs,
+            );
+            timer.unref?.();
+            entry = {
+              resolve: () => {
+                if (this.#snapUp.get(key) !== entry) return;
+                this.#snapUp.delete(key);
+                clearTimeout(timer);
+                resolve();
+              },
+              reject: fail,
+              timer,
+            };
+            this.#snapUp.set(key, entry);
+          });
+          // Suppress unhandledRejection if an earlier `await m.attached` throws
+          // and `#end()` rejects remaining queued promises in `ups`.
+          attached.catch(() => {});
+          const done = this.#spawn(t.main ? pid : t.key, {
+            kind: 'thread', tid: t.tid, memory, moduleStore,
+            ctx: BigInt(t.ctx ?? 0n), pc: BigInt(t.pc ?? 0n),
+            snap: { pc: t.pc ?? 0n, sp: t.sp ?? 0n, ctx: t.ctx ?? 0n, mode: t.mode ?? 'wasmprog', door },
+            snapMain: t.main || undefined, snapThreads: ts.length, snapReset: reset || undefined,
+          });
+          done.then(
+            (code) => entry.reject(new Error(`restore: ${key} (pid ${pid} tid ${t.tid}) exited (${code}) before snap-attached`)),
+            (err) => entry.reject(new Error(`restore: ${key} (pid ${pid} tid ${t.tid}) failed before snap-attached: ${err?.message ?? err}`)),
+          );
+          return { attached, done };
+        };
+        const m = one(main, true, pid === meta.door?.pid ? meta.door.area : undefined);
+        if (pid === 1) first = m.done;
+        else m.done.catch((e) => console.error(`[gex] restore: pid ${pid}: ${e?.message ?? e}`));
+        await m.attached;
+        for (const t of ts) {
+          if (t === main) continue;
+          if (t.hibernated) {
+            const key = String(t.key);
+            const rec = {
+              key,
+              pid: Number(pid),
+              proc: String(pid),
+              tid: t.tid,
+              ctx: Number(t.ctx ?? 0n),
+              pc: BigInt(t.pc ?? 0n),
+              slot: t.slot,
+              waitWord: wsAddr + 4 * t.slot,
+              seq: t.seq | 0,
+              queues: Uint32Array.from(t.queues),
+              deadlineMs: Number(t.deadlineMs ?? 0),
+              deadlineAt: 0,
+              execGen: t.execGen ?? 0,
+              cloneAt: t.cloneAt,
+              procOpts: undefined,
+              memory,
+              moduleStore,
+              compat: t.compat,
+              mem64: t.mem64 ?? is64,
+              park: t.park,
+              parkReport: t.parkReport,
+              backoff: t.backoff ?? 1,
+              hibAt: performance.now(),
+              timer: null,
+              woken: !!t.woken,
+              wokenCause: t.wokenCause ?? null,
+              fromSnap: true,
+            };
+            this.#hibernated.set(key, rec);
+            restoredHib.push(rec);
+          } else {
+            ups.push(one(t, false).attached);
+          }
+        }
       }
-      if (MEMORIES) (globalThis.__gexMemories ??= new Map()).set(pid, memory);
-      const main = ts.find((t) => t.main);
-      if (!main) throw new Error(`restore: pid ${pid} has no first thread`);
-      const one = (t, reset, door) => {
-        let up;
-        const attached = new Promise((r) => { up = r; });
-        this.#snapUp.set(t.key, up);
-        const done = this.#spawn(t.main ? pid : t.key, {
-          kind: 'thread', tid: t.tid, memory, moduleStore,
-          ctx: BigInt(t.ctx ?? 0n), pc: BigInt(t.pc ?? 0n),
-          snap: { pc: t.pc ?? 0n, sp: t.sp ?? 0n, ctx: t.ctx ?? 0n, mode: t.mode ?? 'wasmprog', door },
-          snapMain: t.main || undefined, snapThreads: ts.length, snapReset: reset || undefined,
-        });
-        return { attached, done };
-      };
-      const m = one(main, true, pid === meta.door?.pid ? meta.door.area : undefined);
-      if (pid === 1) first = m.done;
-      else m.done.catch((e) => console.error(`[gex] restore: pid ${pid}: ${e?.message ?? e}`));
-      await m.attached;
-      for (const t of ts) if (t !== main) ups.push(one(t, false).attached);
+      if (!first) throw new Error('restore: no pid 1');
+      await Promise.all(ups);
+    } catch (err) {
+      await this.stop();
+      throw err;
     }
-    if (!first) throw new Error('restore: no pid 1');
-    // All up: the session goes on, its monotonic clocks held back the time
-    // since it stopped (every Worker's, as each is let go).
-    Promise.all(ups).then(() => {
-      const held = meta.at ? BigInt(snapNow()) - BigInt(meta.at) : 0n;
-      if (held > 0n && meta.stacks.monoHeld) Atomics.add(new BigUint64Array(km.buffer), meta.stacks.monoHeld >>> 3, held);
-      Atomics.store(words, word, 0);
-      Atomics.notify(words, word);
-      onRunning?.(performance.now() - t0);
-    });
+    // All live Workers attached: advance `monoHeld`, clear the snapshot
+    // barrier, and synchronously arm restored hibernated waiters before
+    // notifying `onRunning` so clocks and wakeups stay consistent.
+    const held = meta.at ? BigInt(snapNow()) - BigInt(meta.at) : 0n;
+    if (held > 0n && meta.stacks.monoHeld) Atomics.add(new BigUint64Array(km.buffer), meta.stacks.monoHeld >>> 3, held);
+    Atomics.store(words, word, 0);
+    Atomics.notify(words, word);
+    for (const rec of restoredHib) {
+      if (this.#hibernated.get(rec.key) !== rec) continue;
+      if (rec.woken) {
+        this.#wakeHibernated(rec.key, rec, rec.wokenCause ?? 'immediate');
+        continue;
+      }
+      const onWake = (cause) => {
+        if (this.#hibernated.get(rec.key) !== rec) return;
+        if (this.#snapping) {
+          rec.woken = true;
+          rec.wokenCause ??= cause;
+          return;
+        }
+        this.#wakeHibernated(rec.key, rec, cause);
+      };
+      const wa = Atomics.waitAsync(words, rec.waitWord >>> 2, rec.seq);
+      if (!wa.async) {
+        onWake('immediate');
+      } else {
+        wa.value.then(() => onWake('notify'));
+      }
+      if (rec.deadlineMs > 0 && this.#hibernated.get(rec.key) === rec && !rec.woken) {
+        const remMs = Math.max(1, Math.ceil(rec.deadlineMs));
+        rec.deadlineAt = Date.now() + remMs;
+        rec.timer = setTimeout(() => onWake('timer'), Math.min(remMs, 0x7fffffff));
+        rec.timer.unref?.();
+      }
+    }
+    onRunning?.(performance.now() - t0);
     const status = await first;
-    this.stop();
+    await this.stop();
     return status;
   }
   /** A restored thread's Worker is up (`snap-attached`): by key. */
@@ -1713,6 +1889,11 @@ export class ProcessHost {
     clearTimeout(this.#evictTimer);
     this.#evictTimer = null;
     this.#pendingEvict.clear();
+    for (const [k, entry] of [...this.#snapUp]) {
+      this.#snapUp.delete(k);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`restore: stopped while waiting for ${k} to attach`));
+    }
     this.#purgeHibernated(null);
     for (const w of this.#workers.values()) w.terminate();
     this.#workers.clear();
@@ -2505,9 +2686,8 @@ export class ProcessHost {
         this.#snapRunsWait?.check();
         break;
       case 'snap-attached': {
-        const up = this.#snapUp.get(String(pid));
-        this.#snapUp.delete(String(pid));
-        up?.();
+        const entry = this.#snapUp.get(String(pid));
+        entry?.resolve();
         break;
       }
       case 'kernelStacks':
@@ -2816,6 +2996,7 @@ export class ProcessHost {
           seq: hib.seq,
           queues: hib.queues,
           deadlineMs: hib.deadlineMs,
+          deadlineAt: 0,
           execGen: hib.execGen,
           cloneAt: hib.cloneAt,
           procOpts: hib.procOpts,
@@ -2864,8 +3045,17 @@ export class ProcessHost {
           wa.value.then(() => onWake('notify'));
         }
         if (hib.deadlineMs > 0 && this.#hibernated.get(pid) === rec && !rec.woken) {
-          rec.timer = setTimeout(() => onWake('timer'), Math.min(hib.deadlineMs, 0x7fffffff));
-          rec.timer.unref?.();
+          const now = Date.now();
+          const remMs = hib.deadlineAt > 0
+            ? Math.min(hib.deadlineMs, Math.max(0, Math.round(hib.deadlineAt - now)))
+            : hib.deadlineMs;
+          if (remMs <= 0) {
+            onWake('timer');
+          } else {
+            rec.deadlineAt = now + remMs;
+            rec.timer = setTimeout(() => onWake('timer'), Math.min(remMs, 0x7fffffff));
+            rec.timer.unref?.();
+          }
         }
         break;
       }

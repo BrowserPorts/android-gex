@@ -15,6 +15,7 @@ const LEN = 4;
 const RESULT = 5;
 const LOCK = 6;
 const HOST = 7; // 0 not yet, 1 served, -1 unavailable
+const HOST_US = 8; // optional host-side glAddon execution time in microseconds
 
 const IDLE = 0;
 const REQUEST = 1;
@@ -32,6 +33,18 @@ const OP_DMA_READ = 9;
 const OP_DMA_WRITE = 10;
 const OP_DMA_CHANGES = 11;
 
+const OP_NAMES = [
+  '', 'open', 'write', 'read', 'poll', 'close',
+  'waitFence', 'dmaAlloc', 'dmaFree', 'dmaRead', 'dmaWrite', 'dmaChanges',
+];
+
+function gfxSlowMs() {
+  const raw = globalThis.GEX_GFX_SLOW_MS ?? globalThis.process?.env?.GEX_GFX_SLOW_MS;
+  if (raw === undefined || raw === '') return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 export const GFXSTREAM_DATA_BYTES = 4 * 1024 * 1024;
 
 export function makeGfxstreamChannel() {
@@ -45,11 +58,13 @@ export function serveGfxstream(glAddon, channel) {
   const ctl = new Int32Array(channel.control);
   const data = new Uint8Array(channel.data);
   const dec = new TextDecoder();
+  const slowMs = gfxSlowMs();
   Atomics.store(ctl, HOST, 1);
   let active = true;
 
   function handleOne() {
     if (Atomics.load(ctl, STATE) !== REQUEST) return;
+    const t0 = slowMs > 0 ? performance.now() : 0;
     const op = Atomics.load(ctl, OP);
     const arg0 = Atomics.load(ctl, ARG0) >>> 0;
     const arg1 = Atomics.load(ctl, ARG1) >>> 0;
@@ -92,6 +107,10 @@ export function serveGfxstream(glAddon, channel) {
       console.error('[gex-gfxstream-bridge]', e);
       res = -5;
     }
+    if (slowMs > 0) {
+      const hostUs = Math.min(0x7fffffff, Math.max(0, Math.round((performance.now() - t0) * 1000)));
+      Atomics.store(ctl, HOST_US, hostUs);
+    }
     Atomics.store(ctl, RESULT, res);
     Atomics.store(ctl, STATE, REPLY);
     Atomics.notify(ctl, STATE, 1);
@@ -126,6 +145,7 @@ export function serveGfxstream(glAddon, channel) {
       Atomics.store(ctl, HOST, -1);
       Atomics.store(ctl, STATE, REPLY);
       Atomics.notify(ctl, STATE, Infinity);
+      Atomics.notify(ctl, LOCK, Infinity);
     },
   };
 }
@@ -133,19 +153,27 @@ export function serveGfxstream(glAddon, channel) {
 export class GfxstreamProxy {
   #ctl;
   #data;
+  #slowMs;
+  #fenceErrLogged = false;
 
   constructor(channel) {
     this.#ctl = new Int32Array(channel.control);
     this.#data = new Uint8Array(channel.data);
+    this.#slowMs = gfxSlowMs();
   }
 
   #call(op, arg0, arg1, len, fill, take) {
     const ctl = this.#ctl;
     if (Atomics.load(ctl, HOST) <= 0) return -5;
+    const slowMs = this.#slowMs;
+    const t0 = slowMs > 0 ? performance.now() : 0;
     while (Atomics.compareExchange(ctl, LOCK, 0, 1) !== 0) {
+      if (Atomics.load(ctl, HOST) <= 0) return -5;
       Atomics.wait(ctl, LOCK, 1, 5);
     }
     try {
+      if (Atomics.load(ctl, HOST) <= 0) return -5;
+      const tLock = slowMs > 0 ? performance.now() : 0;
       if (fill) fill(this.#data);
       Atomics.store(ctl, OP, op);
       Atomics.store(ctl, ARG0, arg0 | 0);
@@ -154,13 +182,27 @@ export class GfxstreamProxy {
       Atomics.store(ctl, STATE, REQUEST);
       Atomics.notify(ctl, STATE, 1);
       while (Atomics.load(ctl, STATE) === REQUEST) {
-        Atomics.wait(ctl, STATE, REQUEST, 50);
         if (Atomics.load(ctl, HOST) < 0) return -5;
+        Atomics.wait(ctl, STATE, REQUEST, 50);
       }
+      if (Atomics.load(ctl, HOST) < 0) return -5;
       const res = Atomics.load(ctl, RESULT);
+      const hostUs = slowMs > 0 ? (Atomics.load(ctl, HOST_US) >>> 0) : 0;
       if (take && res > 0) take(this.#data, res);
       Atomics.store(ctl, STATE, IDLE);
       Atomics.notify(ctl, STATE, 1);
+      if (slowMs > 0) {
+        const tDone = performance.now();
+        const totalMs = tDone - t0;
+        if (totalMs >= slowMs) {
+          const lockMs = tLock - t0;
+          const rpcMs = tDone - tLock;
+          console.error(
+            `[gfx-slow] op=${OP_NAMES[op] || op} arg0=${arg0 >>> 0} len=${len >>> 0} res=${res} `
+            + `total=${totalMs.toFixed(1)}ms lock=${lockMs.toFixed(1)}ms rpc=${rpcMs.toFixed(1)}ms host=${(hostUs / 1000).toFixed(1)}ms`,
+          );
+        }
+      }
       return res;
     } finally {
       Atomics.store(ctl, LOCK, 0);
@@ -200,7 +242,16 @@ export class GfxstreamProxy {
   }
 
   waitFence(lo, hi) {
-    this.#call(OP_WAIT_FENCE, lo >>> 0, hi >>> 0, 0, null, null);
+    const res = this.#call(OP_WAIT_FENCE, lo >>> 0, hi >>> 0, 0, null, null);
+    if (res < 0) {
+      if (!this.#fenceErrLogged) {
+        this.#fenceErrLogged = true;
+        console.error(`[gex-gfxstream-bridge] waitFence(${lo >>> 0}, ${hi >>> 0}) failed: ${res}`);
+      }
+    } else if (this.#fenceErrLogged) {
+      this.#fenceErrLogged = false;
+    }
+    return res;
   }
 
   dmaAlloc(size) {

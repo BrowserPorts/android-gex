@@ -42,7 +42,8 @@
 // GEX_WEB_DIR: the directory holding the shim, kernel and seed (default
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
-import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { rm as rmAsync } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -513,97 +514,161 @@ const snapCpFilter = (src) => {
     return false;
   }
 };
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+function resolveSnapPath(raw) {
+  const abs = resolve(raw);
+  try { return realpathSync(abs); } catch { return abs; }
+}
+function sweepStaleSnapDirs(targetDir) {
+  const parent = dirname(targetDir);
+  const base = basename(targetDir);
+  if (!existsSync(parent)) return;
+  let entries;
+  try { entries = readdirSync(parent); } catch { return; }
+  // Recover interrupted swap: target missing while a `.prev.<pid>.<ts>` sibling exists.
+  if (!existsSync(targetDir)) {
+    const prevs = entries
+      .filter((e) => e.startsWith(`${base}.prev.`))
+      .sort()
+      .reverse();
+    for (const p of prevs) {
+      const m = p.match(/\.prev\.(\d+)\.\d+$/);
+      if (m && pidAlive(Number(m[1]))) continue;
+      const prevPath = join(parent, p);
+      if (existsSync(join(prevPath, 'meta.json'))) {
+        try {
+          renameSync(prevPath, targetDir);
+          process.stderr.write(`[gex] snapshot: recovered ${targetDir} from interrupted swap ${p}\n`);
+          break;
+        } catch {}
+      }
+    }
+  }
+  for (const e of entries) {
+    const m = e.match(/\.(staging|prev)\.(\d+)\.\d+$/);
+    if (!m || !e.startsWith(`${base}.`)) continue;
+    if (pidAlive(Number(m[2]))) continue;
+    try { rmSync(join(parent, e), { recursive: true, force: true }); } catch {}
+  }
+}
 async function snapTake() {
   const resume = process.env.GEX_SNAP_RESUME === '1';
+  const targetDir = resolveSnapPath(SNAP_OUT);
+  sweepStaleSnapDirs(targetDir);
+  const stageDir = `${targetDir}.staging.${process.pid}.${Date.now()}`;
   let gfxBytes = 0, pfHandles = 0, bindCount = 0, vportCount = 0;
-  let streamedBytes = 0, byRef = 0, writeMs = 0, dirPrepared = false;
+  let streamedBytes = 0, byRef = 0, writeMs = 0, dirPrepared = false, swapped = false;
   const prepareDir = () => {
     if (dirPrepared) return;
     dirPrepared = true;
-    mkdirSync(SNAP_OUT, { recursive: true });
-    // Remove `meta.json` (the commit marker written last) and stale per-PID
-    // files so a failed/partial snapshot can never restore inconsistently.
-    rmSync(join(SNAP_OUT, 'meta.json'), { force: true });
-    for (const f of readdirSync(SNAP_OUT)) {
-      if (/^(mem|store)-\d+\.(bin|map)$/.test(f)) {
-        rmSync(join(SNAP_OUT, f), { force: true });
+    mkdirSync(dirname(targetDir), { recursive: true });
+    rmSync(stageDir, { recursive: true, force: true });
+    mkdirSync(stageDir, { recursive: true });
+  };
+  let r;
+  try {
+    r = await host.snapshot({
+      timeout: Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000),
+      resume,
+      sources: await snapSourcesMake(),
+      stream: {
+        onKernel(buffer, length, spans, refs, sources, zeroRanges) {
+          prepareDir();
+          const w0 = performance.now();
+          streamedBytes += snapWriteBuffer(join(stageDir, 'kernel'), buffer, length, spans, zeroRanges);
+          writeFileSync(join(stageDir, 'kernel.refs.json'), JSON.stringify({ refs, sources }));
+          byRef = refs.reduce((n, x) => n + x[1], 0);
+          writeMs += performance.now() - w0;
+        },
+        onMemory(pid, buffer, length, spans) {
+          prepareDir();
+          const w0 = performance.now();
+          streamedBytes += snapWriteBuffer(join(stageDir, `mem-${pid}`), buffer, length, spans, null);
+          writeMs += performance.now() - w0;
+        },
+        onStore(pid, sab, used) {
+          prepareDir();
+          const w0 = performance.now();
+          streamedBytes += snapWriteRaw(join(stageDir, `store-${pid}.bin`), sab, used);
+          writeMs += performance.now() - w0;
+        },
+      },
+      onParked: () => {
+        prepareDir();
+        if (glAddon?.gfxstreamSnapshot) {
+          gfxBytes = Number(glAddon.gfxstreamSnapshot(join(stageDir, 'gfxstream.bin')));
+        }
+        if (pageFsHost) {
+          const snapHandles = pageFsHost.snapshotHandles();
+          pfHandles = snapHandles.handles.length;
+          const savedBinds = [];
+          if (process.env.GEX_SNAP_NO_BIND !== '1') {
+            for (let i = 0; i < bindDirs.length; i++) {
+              const [gpath, hdir] = bindDirs[i];
+              const dst = join(stageDir, 'bind', String(i));
+              rmSync(dst, { recursive: true, force: true });
+              mkdirSync(dst, { recursive: true });
+              if (existsSync(hdir)) {
+                cpSync(hdir, dst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
+              }
+              savedBinds.push({ idx: i, gpath });
+              bindCount++;
+            }
+          }
+          writeFileSync(join(stageDir, 'pagefs.json'), JSON.stringify({
+            mounts: pageFsMounts,
+            bindDirs: savedBinds,
+            handles: snapHandles,
+          }));
+        }
+        const vpOut = join(stageDir, 'vports.json');
+        if (vportServer) {
+          const vp = vportServer.snapshot();
+          vportCount = vp.open.length;
+          writeFileSync(vpOut, JSON.stringify(vp));
+        } else {
+          rmSync(vpOut, { force: true });
+        }
+      },
+    });
+    if (!r.refused) {
+      const tMeta = performance.now();
+      prepareDir();
+      writeFileSync(join(stageDir, 'meta.json'), JSON.stringify(r.meta, (k, v) => (typeof v === 'bigint' ? `${v}n` : v)));
+      writeMs += performance.now() - tMeta;
+      const prevDir = `${targetDir}.prev.${process.pid}.${Date.now()}`;
+      let movedPrev = false;
+      if (existsSync(targetDir)) {
+        renameSync(targetDir, prevDir);
+        movedPrev = true;
+      }
+      try {
+        renameSync(stageDir, targetDir);
+        swapped = true;
+      } catch (err) {
+        if (movedPrev) {
+          try { renameSync(prevDir, targetDir); } catch {}
+        }
+        throw err;
+      }
+      if (movedPrev) {
+        rmSync(prevDir, { recursive: true, force: true });
       }
     }
-  };
-  const r = await host.snapshot({
-    timeout: Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000),
-    resume,
-    sources: await snapSourcesMake(),
-    stream: {
-      onKernel(buffer, length, spans, refs, sources, zeroRanges) {
-        prepareDir();
-        const w0 = performance.now();
-        streamedBytes += snapWriteBuffer(join(SNAP_OUT, 'kernel'), buffer, length, spans, zeroRanges);
-        writeFileSync(join(SNAP_OUT, 'kernel.refs.json'), JSON.stringify({ refs, sources }));
-        byRef = refs.reduce((n, x) => n + x[1], 0);
-        writeMs += performance.now() - w0;
-      },
-      onMemory(pid, buffer, length, spans) {
-        prepareDir();
-        const w0 = performance.now();
-        streamedBytes += snapWriteBuffer(join(SNAP_OUT, `mem-${pid}`), buffer, length, spans, null);
-        writeMs += performance.now() - w0;
-      },
-      onStore(pid, sab, used) {
-        prepareDir();
-        const w0 = performance.now();
-        streamedBytes += snapWriteRaw(join(SNAP_OUT, `store-${pid}.bin`), sab, used);
-        writeMs += performance.now() - w0;
-      },
-    },
-    onParked: () => {
-      prepareDir();
-      if (glAddon?.gfxstreamSnapshot) {
-        gfxBytes = Number(glAddon.gfxstreamSnapshot(join(SNAP_OUT, 'gfxstream.bin')));
-      }
-      if (pageFsHost) {
-        const snapHandles = pageFsHost.snapshotHandles();
-        pfHandles = snapHandles.handles.length;
-        const savedBinds = [];
-        if (process.env.GEX_SNAP_NO_BIND !== '1') {
-          for (let i = 0; i < bindDirs.length; i++) {
-            const [gpath, hdir] = bindDirs[i];
-            const dst = join(SNAP_OUT, 'bind', String(i));
-            rmSync(dst, { recursive: true, force: true });
-            mkdirSync(dst, { recursive: true });
-            if (existsSync(hdir)) {
-              cpSync(hdir, dst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
-            }
-            savedBinds.push({ idx: i, gpath });
-            bindCount++;
-          }
-        }
-        writeFileSync(join(SNAP_OUT, 'pagefs.json'), JSON.stringify({
-          mounts: pageFsMounts,
-          bindDirs: savedBinds,
-          handles: snapHandles,
-        }));
-      }
-      const vpOut = join(SNAP_OUT, 'vports.json');
-      if (vportServer) {
-        const vp = vportServer.snapshot();
-        vportCount = vp.open.length;
-        writeFileSync(vpOut, JSON.stringify(vp));
-      } else {
-        rmSync(vpOut, { force: true });
-      }
-    },
-  });
+  } finally {
+    if (!swapped && dirPrepared) {
+      try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    }
+  }
   if (r.refused) {
     process.stderr.write(`[gex] snapshot refused after ${r.stopMs.toFixed(1)} ms${resume ? ' (resuming)' : ''}: ${r.refused}\n`);
     if (!resume) process.exit(3);
     return;
   }
   const scanMs = Math.max(0, r.copyMs - writeMs);
-  const tMeta = performance.now();
-  prepareDir();
-  writeFileSync(join(SNAP_OUT, 'meta.json'), JSON.stringify(r.meta, (k, v) => (typeof v === 'bigint' ? `${v}n` : v)));
-  writeMs += performance.now() - tMeta;
   snapCompleted = true;
   const bytes = streamedBytes + gfxBytes;
   process.stderr.write(`[gex] snapshot: ${r.meta.threads.length} threads of ${r.procCount} processes, `
@@ -1976,7 +2041,9 @@ if (process.platform === 'linux' && trimSecs > 0 && Number.isFinite(trimSecs) &&
 try {
   if (SNAP_IN) {
     const t0 = performance.now();
-    const snap = snapRead(SNAP_IN);
+    const snapInDir = resolveSnapPath(SNAP_IN);
+    sweepStaleSnapDirs(snapInDir);
+    const snap = snapRead(snapInDir);
     // Preflight-validate snapshot metadata, bundle references, per-process images,
     // sidecar JSON files, and GPU state BEFORE clearing or modifying any host bind dirs.
     const restoreSources = snap.kernel.refs?.length ? await snapSourcesMake() : null;
@@ -1998,21 +2065,46 @@ try {
       if (!ts.some((t) => t.main)) throw new Error(`restore: pid ${pid} has no first thread`);
       if (!snap.memories.has(pid)) throw new Error(`restore: pid ${pid} is missing its memory image`);
     }
-    const pfPath = join(SNAP_IN, 'pagefs.json');
+    const pfPath = join(snapInDir, 'pagefs.json');
     const pf = pageFsHost && existsSync(pfPath) ? JSON.parse(readFileSync(pfPath, 'utf8')) : null;
+    const bindPlan = [];
     if (pf && process.env.GEX_SNAP_KEEP_BIND !== '1') {
       const byGuest = new Map(bindDirs);
       for (const b of pf.bindDirs ?? []) {
         if (!byGuest.has(b.gpath)) continue;
-        const src = join(SNAP_IN, 'bind', String(b.idx));
+        const src = join(snapInDir, 'bind', String(b.idx));
         if (!existsSync(src)) {
           throw new Error(`restore: snapshot is missing bind dir ${src} for ${b.gpath}`);
         }
+        const rawDst = byGuest.get(b.gpath);
+        const absDst = resolve(rawDst);
+        let realDst = absDst;
+        let isMountPoint = false;
+        const existed = existsSync(absDst);
+        if (existed) {
+          realDst = realpathSync(absDst);
+          try {
+            const st = statSync(realDst);
+            const pst = statSync(dirname(realDst));
+            if (st.dev !== pst.dev) isMountPoint = true;
+          } catch {}
+        }
+        bindPlan.push({ src, rawDst, realDst, existed, isMountPoint });
+      }
+      // Refuse nested host bind directories so staging/backup siblings cannot
+      // collide or become visible inside another restored bind mount.
+      for (let i = 0; i < bindPlan.length; i++) {
+        for (let j = i + 1; j < bindPlan.length; j++) {
+          const a = bindPlan[i].realDst, b = bindPlan[j].realDst;
+          if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) {
+            throw new Error(`restore: overlapping or nested bind directories are unsupported (${a} vs ${b})`);
+          }
+        }
       }
     }
-    const vpPath = join(SNAP_IN, 'vports.json');
+    const vpPath = join(snapInDir, 'vports.json');
     const vp = existsSync(vpPath) ? JSON.parse(readFileSync(vpPath, 'utf8')) : null;
-    const gfxPath = join(SNAP_IN, 'gfxstream.bin');
+    const gfxPath = join(snapInDir, 'gfxstream.bin');
     const hasGfx = existsSync(gfxPath);
     if (hasGfx) {
       if (glAddon?.gfxstreamRestore) {
@@ -2044,53 +2136,137 @@ try {
       throw new Error(`restore: GEX_GFXSTREAM=1 is set, but snapshot is missing ${gfxPath}`);
     }
     // Restore host-side PageFs bind-dir contents, mount ID mapping, and open file
-    // handles after preflight and GPU replay succeed.
-    if (pf) {
-      // Remap current mount IDs to the saved mount IDs by guest path so
-      // reordered --bind-dir flags match the restored global kernel's MOUNTS
-      // and open PageFile structs.
-      if (Array.isArray(pf.mounts) && pf.mounts.length) {
-        const savedByPath = new Map(pf.mounts.map(([gpath, id]) => [gpath, id]));
-        const curToSaved = new Map();
-        for (const [gpath, curId] of pageFsMounts) {
-          const savedId = savedByPath.get(gpath);
-          if (savedId !== undefined) curToSaved.set(curId, savedId);
-        }
-        pageFsHost.remapMounts(curToSaved);
-      }
-      if (process.env.GEX_SNAP_KEEP_BIND !== '1') {
-        const byGuest = new Map(bindDirs);
-        for (const b of pf.bindDirs ?? []) {
-          const src = join(SNAP_IN, 'bind', String(b.idx));
-          const dst = byGuest.get(b.gpath);
-          if (!dst || !existsSync(src)) continue;
-          // Clear destination contents in place (keeping the directory itself)
-          // and copy snapshotted /gexdata tree back.
-          mkdirSync(dst, { recursive: true });
-          for (const entry of readdirSync(dst)) {
-            rmSync(join(dst, entry), { recursive: true, force: true });
+    // handles after preflight and GPU replay succeed, staging every copy first
+    // and rolling back if restore fails before guest execution begins.
+    const stagedBinds = [];
+    const swappedBinds = [];
+    let restoreRunning = false;
+    const rollbackBinds = () => {
+      for (const s of [...swappedBinds].reverse()) {
+        try {
+          if (s.inPlace) {
+            if (existsSync(s.realDst)) {
+              for (const entry of readdirSync(s.realDst)) rmSync(join(s.realDst, entry), { recursive: true, force: true });
+            } else {
+              mkdirSync(s.realDst, { recursive: true });
+            }
+            if (s.bakDst && existsSync(s.bakDst)) {
+              cpSync(s.bakDst, s.realDst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
+              rmSync(s.bakDst, { recursive: true, force: true });
+            }
+          } else {
+            rmSync(s.realDst, { recursive: true, force: true });
+            if (s.bakDst && existsSync(s.bakDst)) renameSync(s.bakDst, s.realDst);
           }
-          cpSync(src, dst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
+        } catch (err) {
+          process.stderr.write(`[gex] restore: warning: bind rollback failed for ${s.realDst}: ${err?.message ?? err}\n`);
         }
       }
-      const res = await pageFsHost.restoreHandles(pf.handles);
-      process.stderr.write(`[gex] restore: pagefs ${res.restored} open handles restored${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
-    }
-    if (vp) {
-      if (vportServer) {
-        const res = await vportServer.restore(vp);
-        if (res.restored || res.skipped) {
-          process.stderr.write(`[gex] restore: vports ${res.restored} reconnected${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
-        }
-      } else if ((vp?.open?.length ?? 0) > 0) {
-        process.stderr.write(`[gex] restore: warning: snapshot had ${vp.open.length} open virtio port(s), but GEX_EMULATOR_MODEM/BLUETOOTH is not configured\n`);
+      for (const p of stagedBinds) {
+        try { rmSync(p, { recursive: true, force: true }); } catch {}
       }
+    };
+    const cleanupBindBackups = () => {
+      for (const s of swappedBinds) {
+        if (s.bakDst) rmAsync(s.bakDst, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+    try {
+      if (pf) {
+        // Remap current mount IDs to the saved mount IDs by guest path so
+        // reordered --bind-dir flags match the restored global kernel's MOUNTS
+        // and open PageFile structs.
+        if (Array.isArray(pf.mounts) && pf.mounts.length) {
+          const savedByPath = new Map(pf.mounts.map(([gpath, id]) => [gpath, id]));
+          const curToSaved = new Map();
+          for (const [gpath, curId] of pageFsMounts) {
+            const savedId = savedByPath.get(gpath);
+            if (savedId !== undefined) curToSaved.set(curId, savedId);
+          }
+          pageFsHost.remapMounts(curToSaved);
+        }
+        const tag = `${process.pid}.${Date.now()}`;
+        // Phase 1: copy all snapshotted bind dirs into staging dirs before
+        // touching any live destination.
+        for (const item of bindPlan) {
+          const stageDst = `${item.realDst}.snap-new.${tag}`;
+          rmSync(stageDst, { recursive: true, force: true });
+          mkdirSync(dirname(stageDst), { recursive: true });
+          mkdirSync(stageDst, { recursive: true });
+          stagedBinds.push(stageDst);
+          cpSync(item.src, stageDst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
+          item.stageDst = stageDst;
+        }
+        // Phase 2: swap each staged tree into place, keeping a backup until
+        // `onRunning` confirms the restored session started.
+        for (const item of bindPlan) {
+          const bakDst = item.existed ? `${item.realDst}.snap-bak.${tag}` : null;
+          let swappedInPlace = item.isMountPoint;
+          if (!swappedInPlace) {
+            try {
+              if (bakDst) {
+                rmSync(bakDst, { recursive: true, force: true });
+                renameSync(item.realDst, bakDst);
+              }
+              try {
+                renameSync(item.stageDst, item.realDst);
+              } catch (err) {
+                if (bakDst && existsSync(bakDst)) {
+                  try { renameSync(bakDst, item.realDst); } catch {}
+                }
+                throw err;
+              }
+              swappedBinds.push({ realDst: item.realDst, bakDst, inPlace: false });
+              continue;
+            } catch (err) {
+              if (!['EXDEV', 'EBUSY', 'EACCES', 'EPERM'].includes(err?.code)) throw err;
+              swappedInPlace = true;
+            }
+          }
+          // Mount-point or non-renameable destination: copy backup first, then
+          // replace contents in place from the verified staged copy.
+          if (bakDst) {
+            rmSync(bakDst, { recursive: true, force: true });
+            mkdirSync(bakDst, { recursive: true });
+            cpSync(item.realDst, bakDst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
+          }
+          mkdirSync(item.realDst, { recursive: true });
+          for (const entry of readdirSync(item.realDst)) {
+            rmSync(join(item.realDst, entry), { recursive: true, force: true });
+          }
+          cpSync(item.stageDst, item.realDst, { recursive: true, force: true, verbatimSymlinks: true, filter: snapCpFilter });
+          rmSync(item.stageDst, { recursive: true, force: true });
+          swappedBinds.push({ realDst: item.realDst, bakDst, inPlace: true });
+        }
+        const res = await pageFsHost.restoreHandles(pf.handles);
+        process.stderr.write(`[gex] restore: pagefs ${res.restored} open handles restored${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
+      }
+      if (vp) {
+        if (vportServer) {
+          const res = await vportServer.restore(vp);
+          if (res.restored || res.skipped) {
+            process.stderr.write(`[gex] restore: vports ${res.restored} reconnected${res.skipped ? ` (${res.skipped} skipped)` : ''}\n`);
+          }
+        } else if ((vp?.open?.length ?? 0) > 0) {
+          process.stderr.write(`[gex] restore: warning: snapshot had ${vp.open.length} open virtio port(s), but GEX_EMULATOR_MODEM/BLUETOOTH is not configured\n`);
+        }
+      }
+      process.stderr.write(`[gex] restore: read in ${(performance.now() - t0).toFixed(1)} ms\n`);
+      status = await host.restore(snap, {
+        sources: restoreSources,
+        onRunning: (ms) => {
+          restoreRunning = true;
+          cleanupBindBackups();
+          process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`);
+        },
+      });
+    } catch (err) {
+      if (!restoreRunning) {
+        await host.stop();
+        rollbackBinds();
+      }
+      throw err;
     }
-    process.stderr.write(`[gex] restore: read in ${(performance.now() - t0).toFixed(1)} ms\n`);
-    status = await host.restore(snap, {
-      sources: restoreSources,
-      onRunning: (ms) => process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`),
-    });
   } else {
   if (SNAP_OUT) {
     process.on('SIGUSR2', onSnapSignal);

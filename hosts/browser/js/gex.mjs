@@ -4955,12 +4955,18 @@ export class Gex {
     this.#threaded();
     this.#threadTid = thread.tid;
     this.#cloneAt = thread.cloneAt;
-    this.#promise = true;
+    // Restored hibernated threads wake after main's `snapReset` cleared
+    // `PROMISED` (`gex_worker_slots_reset`), so they must not decrement it.
+    this.#promise = !thread.fromSnap;
     this.#ranGuestSinceResume = false;
     this.#hibernateBackoff = thread.backoff ?? 1;
     this.#hibernateSuppressed = !!thread.noHibernateUntilRun;
     await this.attach(shimWasm, guestWasm, { devices: false });
     const e = this.#shim.exports;
+    if (thread.fromSnap) {
+      this.#monoHeldNs = null;
+      e.gex_snap_clock?.();
+    }
     if (thread.prevQueues?.length && thread.prevSlot > 0 && e.gex_wait_clear_queue) {
       for (let i = 0; i < thread.prevQueues.length; i++) {
         e.gex_wait_clear_queue(thread.prevQueues[i] >>> 0, thread.prevSlot >>> 0);
@@ -5254,8 +5260,22 @@ export class Gex {
   }
 
   async #startFork(pid) {
-    this.#hasForked = true;
     const e = this.#shim.exports;
+    this.#dropPreExecModules();
+    this.#hasForked = true;
+    if (this.#threadTid === 0 && this.#evictStash.size) {
+      this.#reapDead();
+      const b = this.#guest?.exports?.blocks;
+      if (b) {
+        for (const [base, st] of this.#evictStash) {
+          if (base + st.fns.length <= b.length) {
+            for (let k = 0; k < st.fns.length; k++) b.set(base + k, st.fns[k]);
+            this.#denseRestored++;
+          }
+        }
+      }
+      this.#evictStash.clear();
+    }
     let wasm32Link = null;
     let forkSlots = 0;
     let forkPages = null;
@@ -9606,6 +9626,7 @@ export class Gex {
         if (deadlineMs < 0) return noteHibSkip(`dlNeg:${waitTag()}`);
         const baseHibMs = this.#baseHibernateThresholdMs();
         if (deadlineMs > 0 && deadlineMs < 2 * baseHibMs) return noteHibSkip(`dlShort:${waitTag()}`);
+        const deadlineAt = deadlineMs > 0 ? Math.round(Date.now() + deadlineMs) : 0;
         const slot = e.gex_wait_slot?.() ?? -1;
         if (slot <= 0) return noteHibSkip('slot');
         const seq = e.gex_wait_seq?.() | 0;
@@ -9623,6 +9644,7 @@ export class Gex {
             seq,
             queues,
             deadlineMs,
+            deadlineAt,
             execGen: this.adoptGen,
             cloneAt: this.#cloneAt,
             procOpts: this.#opts,
@@ -12695,10 +12717,10 @@ export class Gex {
       }
       return;
     }
+    const t0 = performance.now();
     const bytes = this.#registryBytes(i);
     if (!bytes) return;
     const byteLen = bytes.length;
-    const t0 = performance.now();
     const c0 = this.#compileMs, i0 = this.#instantiateMs, g0 = this.#growMs;
     const beforeLen = this.#compiled.length;
     let key, cached;
@@ -12770,6 +12792,7 @@ export class Gex {
 
   /** Milliseconds until the oldest stashed module is eligible for sweep. */
   #nextEvictSweepMs() {
+    if (this.#threadTid === 0 && this.#hasForked) return 0;
     if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
     let oldest = Infinity;
     for (const st of this.#evictStash.values()) {
