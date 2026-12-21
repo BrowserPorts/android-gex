@@ -43,7 +43,7 @@
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
 import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
-import { rm as rmAsync } from 'node:fs/promises';
+import { readFile as readFileAsync, rm as rmAsync } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -1899,8 +1899,13 @@ const onSnapSignal = () => {
 };
 
 let censusTimer = null;
+let censusInFlight = false;
+const censusAbort = new AbortController();
 let lastTrim = null;
-const logMemCensus = () => {
+const logMemCensus = async () => {
+  if (censusInFlight || censusAbort.signal.aborted) return;
+  censusInFlight = true;
+  const signal = censusAbort.signal;
   try {
     const mu = process.memoryUsage();
     const ws = host.workerStats;
@@ -1919,13 +1924,39 @@ const logMemCensus = () => {
       );
       return;
     }
-    const rollup = readFileSync('/proc/self/smaps_rollup', 'utf8');
+    const beforeMem = new Map();
+    for (const [pid, r] of host.memRanges.entries()) beforeMem.set(pid, { ...r });
+    const beforeStore = new Map();
+    for (const [pid, r] of host.storeRanges.entries()) beforeStore.set(pid, { ...r });
+    const tRead0 = performance.now();
+    const [rollup, smaps] = await Promise.all([
+      readFileAsync('/proc/self/smaps_rollup', { encoding: 'utf8', signal }),
+      readFileAsync('/proc/self/smaps', { encoding: 'utf8', signal }),
+    ]);
+    const readMs = performance.now() - tRead0;
+    if (signal.aborted) return;
+    // Keep only ranges whose process & memId remained stable across the async read
+    // so an exited/reused mapping cannot be misattributed.
+    const ranges = [];
+    const stablePids = new Set();
+    for (const [pid, r] of beforeMem.entries()) {
+      const cur = host.memRanges.get(pid);
+      if (cur && cur.memId === r.memId && cur.lo === r.lo && cur.hi === r.hi) {
+        ranges.push({ pid, ...r, rssKb: 0, swapKb: 0, pssKb: 0 });
+        stablePids.add(pid);
+      }
+    }
+    const storeRanges = [];
+    for (const [pid, s] of beforeStore.entries()) {
+      const cur = host.storeRanges.get(pid);
+      if (cur && stablePids.has(pid) && cur.lo === s.lo && cur.hi === s.hi) {
+        storeRanges.push({ pid, ...s });
+      }
+    }
     const rk = (name) => {
       const m = rollup.match(new RegExp(`^${name}:\\s+(\\d+)\\s+kB`, 'm'));
       return m ? Number(m[1]) : 0;
     };
-    const ranges = [...host.memRanges.entries()].map(([pid, r]) => ({ pid, ...r, rssKb: 0, swapKb: 0, pssKb: 0 }));
-    const storeRanges = [...host.storeRanges.entries()].map(([pid, r]) => ({ pid, ...r }));
     let kLo = 0n, kHi = 0n;
     if (kernel?.memory && typeof hostAddon?.memBase === 'function') {
       try {
@@ -1935,7 +1966,6 @@ const logMemCensus = () => {
     }
     const hibDiag = process.env.GEX_HIB_DIAG === '1';
     const anonVmas = hibDiag ? [] : null;
-    const smaps = readFileSync('/proc/self/smaps', 'utf8');
     let curLo = 0n, curHi = 0n, curPerms = '', curName = '', curProc = null, curKind = '';
     let wasmCodeKb = 0, memfdKb = 0, v8AnonKb = 0, fileKb = 0, guestRssKb = 0, guestPssKb = 0, guestSwapKb = 0;
     let kMemKb = 0, modStoreKb = 0;
@@ -1972,34 +2002,58 @@ const logMemCensus = () => {
         }
       }
     };
-    for (const line of smaps.split('\n')) {
-      const hdr = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s+(\S+)\s+\S+\s+\S+\s+\d+\s*(.*)$/);
-      if (hdr) {
-        flushVma();
-        curLo = BigInt('0x' + hdr[1]);
-        curHi = BigInt('0x' + hdr[2]);
-        curPerms = hdr[3];
-        curName = hdr[4].trim();
-        curRss = 0; curPss = 0; curSwap = 0;
-        curProc = null;
-        curKind = '';
-        for (const r of ranges) {
-          if (curLo >= r.lo && curHi <= r.hi) { curProc = r; break; }
-        }
-        if (!curProc && kHi > kLo && curLo >= kLo && curHi <= kHi) {
-          curKind = 'kmem';
-        } else if (!curProc) {
-          for (const s of storeRanges) {
-            if (curLo >= s.lo && curHi <= s.hi) { curKind = 'store'; break; }
+    const VMA_HDR_RE = /^([0-9a-f]+)-([0-9a-f]+)\s+(\S+)\s+\S+\s+\S+\s+\d+\s*(.*)$/;
+    let parseMs = 0;
+    let chunkT0 = performance.now();
+    let linesInChunk = 0;
+    let pos = 0;
+    const slen = smaps.length;
+    while (pos < slen) {
+      let nl = smaps.indexOf('\n', pos);
+      if (nl < 0) nl = slen;
+      const line = smaps.slice(pos, nl);
+      pos = nl + 1;
+      const c0 = line.charCodeAt(0);
+      if ((c0 >= 48 && c0 <= 57) || (c0 >= 97 && c0 <= 102)) {
+        const hdr = VMA_HDR_RE.exec(line);
+        if (hdr) {
+          flushVma();
+          curLo = BigInt('0x' + hdr[1]);
+          curHi = BigInt('0x' + hdr[2]);
+          curPerms = hdr[3];
+          curName = hdr[4].trim();
+          curRss = 0; curPss = 0; curSwap = 0;
+          curProc = null;
+          curKind = '';
+          for (const r of ranges) {
+            if (curLo >= r.lo && curHi <= r.hi) { curProc = r; break; }
+          }
+          if (!curProc && kHi > kLo && curLo >= kLo && curHi <= kHi) {
+            curKind = 'kmem';
+          } else if (!curProc) {
+            for (const s of storeRanges) {
+              if (curLo >= s.lo && curHi <= s.hi) { curKind = 'store'; break; }
+            }
           }
         }
-        continue;
+      } else if (line.startsWith('Rss:')) {
+        curRss = parseInt(line.slice(4), 10) || 0;
+      } else if (line.startsWith('Pss:')) {
+        curPss = parseInt(line.slice(4), 10) || 0;
+      } else if (line.startsWith('Swap:')) {
+        curSwap = parseInt(line.slice(5), 10) || 0;
       }
-      if (line.startsWith('Rss:')) curRss = parseInt(line.slice(4), 10) || 0;
-      else if (line.startsWith('Pss:')) curPss = parseInt(line.slice(4), 10) || 0;
-      else if (line.startsWith('Swap:')) curSwap = parseInt(line.slice(5), 10) || 0;
+      if (++linesInChunk >= 4000) {
+        parseMs += performance.now() - chunkT0;
+        linesInChunk = 0;
+        await new Promise((r) => setImmediate(r));
+        if (signal.aborted) return;
+        chunkT0 = performance.now();
+      }
     }
     flushVma();
+    parseMs += performance.now() - chunkT0;
+    if (signal.aborted) return;
     const kbM = (k) => (k / 1024).toFixed(0);
     ranges.sort((a, b) => (b.rssKb + b.swapKb) - (a.rssKb + a.swapKb));
     const top = ranges.slice(0, 12).map((r) => {
@@ -2012,11 +2066,17 @@ const logMemCensus = () => {
       ? ` glibc=u${bM(mi.uordblks)}/f${bM(mi.fordblks)}/a${bM(mi.arena)}/m${bM(mi.hblkhd)}/k${bM(mi.keepcost)}M`
       : '';
     const trimStr = lastTrim ? ` trim=${lastTrim.r}/${lastTrim.ms}ms` : '';
+    const censusMsStr = ` smaps=${Math.round(readMs)}r/${Math.round(parseMs)}pms`;
+    const wsNow = host.workerStats;
+    const hrNow = wsNow.hibRespawns;
+    const hrNowStr = hrNow ? ` hibR=${hrNow.notify}/${hrNow.timer}/${hrNow.immediate}/${hrNow.cantHib ?? 0}/${hrNow.snap}` : '';
+    const hsNowEntries = wsNow.hibSkips ? Object.entries(wsNow.hibSkips).sort((a, b) => b[1] - a[1]).slice(0, 6) : [];
+    const hsNowStr = hsNowEntries.length ? ` hibSkip=${hsNowEntries.map(([k, v]) => `${k}:${v}`).join(',')}` : '';
     const ms = host.moduleStats;
     const modStr = ` mods=p${ms.page}/c${ms.cgen}/l${ms.late}/pl${ms.plan}/u${ms.units}/pm${ms.procMods}`;
     let diagStr = '';
-    if (hibDiag && ws.hibDiag) {
-      const hd = ws.hibDiag;
+    if (hibDiag && wsNow.hibDiag) {
+      const hd = wsNow.hibDiag;
       const bkStr = Object.entries(hd.hibByBackoff).map(([k, v]) => `b${k}:${v}`).join(',');
       const ikStr = Object.entries(hd.imm.byKind).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k}:${v}`).join(',');
       diagStr += `[hib-diag] main=${hd.mainLive} thr=${hd.threadLive} hibBk={${bkStr}} imm=${hd.imm.count}(avgDt=${hd.imm.avgDt}ms,maxDt=${hd.imm.maxDt}ms,avgD=${hd.imm.avgDelta},byKind=${ikStr})\n`;
@@ -2032,13 +2092,16 @@ const logMemCensus = () => {
       + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S `
       + `kMem=${kbM(kMemKb)}M modStore=${kbM(modStoreKb)}M(n=${storeRanges.length}) wasmCode=${kbM(wasmCodeKb)}M `
       + `v8Anon=${kbM(v8AnonKb)}M(heap=${kbM(v8HeapKb)},256k=${kbM(v8P256Kb)},mid=${kbM(v8MidKb)},big=${kbM(v8BigKb)},sm=${kbM(v8SmallKb)}) `
-      + `file=${kbM(fileKb)}M${miStr}${trimStr}${modStr}${gfxJStr} | `
-      + `workers=${ws.total} hib=${ws.hib ?? 0}${hrStr}${hsStr} spares=${ws.spares} warm=${ws.warm} procs=${ranges.length}\n`
+      + `file=${kbM(fileKb)}M${miStr}${trimStr}${censusMsStr}${modStr}${gfxJStr} | `
+      + `workers=${wsNow.total} hib=${wsNow.hib ?? 0}${hrNowStr}${hsNowStr} spares=${wsNow.spares} warm=${wsNow.warm} procs=${ranges.length}\n`
       + (top ? `[census] top: ${top}\n` : '')
       + diagStr,
     );
   } catch (err) {
+    if (signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') return;
     process.stderr.write(`[census] error: ${err?.message ?? err}\n`);
+  } finally {
+    censusInFlight = false;
   }
 };
 if (censusSecs > 0 && Number.isFinite(censusSecs)) {
@@ -2356,6 +2419,7 @@ try {
 } finally {
   if (trimTimer) clearInterval(trimTimer);
   if (censusTimer) clearInterval(censusTimer);
+  censusAbort.abort();
   if (snapAfterTimer) clearTimeout(snapAfterTimer);
   if (SNAP_OUT && !SNAP_IN) process.off('SIGUSR2', onSnapSignal);
 }
