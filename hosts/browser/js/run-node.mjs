@@ -57,7 +57,8 @@ import { PageFsHost } from '../../../runtime/src/mount.js';
 import { pageHosts } from './page-host.mjs';
 import { envOptions } from './options.mjs';
 import { makeGlChannel, serveGl } from './gl-bridge.mjs';
-import { makeGfxstreamChannel, serveGfxstream } from './gfxstream-bridge.mjs';
+import { makeGfxstreamChannel, serveGfxstream, waitGfxstreamIdle } from './gfxstream-bridge.mjs';
+import { serveGfxstreamWorker } from './gfxstream-host.mjs';
 import { makeVportChannel, serveVports, VPORT_BLUETOOTH, VPORT_MODEM } from './vport-bridge.mjs';
 
 /** GEX_PAGE_HOSTS's `name=DIR_OR_URL,...` as page-host.mjs's `pageHosts`,
@@ -596,8 +597,11 @@ async function snapTake() {
           writeMs += performance.now() - w0;
         },
       },
-      onParked: () => {
+      onParked: async () => {
         prepareDir();
+        if (gfxstreamChannel && glAddon?.gfxstreamSnapshot) {
+          await waitGfxstreamIdle(gfxstreamChannel, Number(process.env.GEX_SNAP_TIMEOUT_MS ?? 10000));
+        }
         if (glAddon?.gfxstreamSnapshot) {
           gfxBytes = Number(glAddon.gfxstreamSnapshot(join(stageDir, 'gfxstream.bin')));
         }
@@ -885,6 +889,9 @@ let glChannel = undefined;
 let glServer = null;
 let gfxstreamChannel = undefined;
 let gfxstreamServer = null;
+let gfxDeadReject = null;
+const gfxDeadPromise = new Promise((_, reject) => { gfxDeadReject = reject; });
+gfxDeadPromise.catch(() => {});
 let hostAddonPath = undefined;
 if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   const addonPath = process.env.GEX_GL_ADDON || defaultAddonPath;
@@ -904,7 +911,22 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
     },
   }, glChannel);
   gfxstreamChannel = makeGfxstreamChannel();
-  gfxstreamServer = serveGfxstream(glAddon, gfxstreamChannel);
+  if (!SINGLE && process.env.GEX_GFXSTREAM_MAIN !== '1') {
+    gfxstreamServer = serveGfxstreamWorker(addonPath, gfxstreamChannel, {
+      onDead(err) {
+        process.stderr.write(`[gex] fatal: gfxstream worker died: ${err?.stack ?? err}\n`);
+        gfxDeadReject(err);
+      },
+    });
+    try {
+      await gfxstreamServer.ready;
+    } catch (err) {
+      process.stderr.write(`gex: gfxstream worker failed to start: ${err?.message ?? err}\n`);
+      process.exit(1);
+    }
+  } else {
+    gfxstreamServer = serveGfxstream(glAddon, gfxstreamChannel);
+  }
   if (SNAP_OUT && glAddon.gfxstreamRecordStart) {
     glAddon.gfxstreamRecordStart();
   }
@@ -2252,14 +2274,17 @@ try {
         }
       }
       process.stderr.write(`[gex] restore: read in ${(performance.now() - t0).toFixed(1)} ms\n`);
-      status = await host.restore(snap, {
-        sources: restoreSources,
-        onRunning: (ms) => {
-          restoreRunning = true;
-          cleanupBindBackups();
-          process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`);
-        },
-      });
+      status = await Promise.race([
+        host.restore(snap, {
+          sources: restoreSources,
+          onRunning: (ms) => {
+            restoreRunning = true;
+            cleanupBindBackups();
+            process.stderr.write(`[gex] restore: ${snap.meta.threads.length} threads running ${ms.toFixed(1)} ms after the read\n`);
+          },
+        }),
+        gfxDeadPromise,
+      ]);
     } catch (err) {
       if (!restoreRunning) {
         await host.stop();
@@ -2277,54 +2302,57 @@ try {
     }, SNAP_AFTER_MS);
     snapAfterTimer.unref?.();
   }
-  status = await host.start({
-    elf,
-    files,
-    args,
-    opts: {
-      strace,
-      lazy,
-      // GEX_STRACE_PID=N: narrate that one process (a forked child too; options.mjs).
-      ...envOptions(process.env, 'opts'),
-      mtimes,
-      xattrs,
-      // The debugging switches, in the run's own options as well as the boot
-      // message: `opts` is what a fork record carries to a child's Worker.
-      traceBlocks: !!process.env.GEX_TRACE_BLOCKS,
-      traceMisses: !!process.env.GEX_TRACE_MISSES,
-      dlChecked: process.env.GEX_DL_CHECKED_CALLS === '1',
-      jitDiag: !!process.env.GEX_JIT_DIAG,
-      checkSp: !!process.env.GEX_CHECK_SP,
-      watchMem: process.env.GEX_WATCH_MEM || undefined,
-      noIntrinsics: !!process.env.GEX_NO_INTRINSICS,
-      intrinsicMask: process.env.GEX_INTRINSIC_MASK ? Number(process.env.GEX_INTRINSIC_MASK) : undefined,
-      // The suite compares this run against QEMU on the same machine, and QEMU
-      // reports the real user.
-      // GEX_UID=0 runs the guest as root (a rootfs's dpkg wants it).
-      uid: process.env.GEX_UID !== undefined ? Number(process.env.GEX_UID) : process.getuid?.(),
-      gid: process.env.GEX_UID !== undefined ? Number(process.env.GEX_UID) : process.getgid?.(),
-      stdin: readStdin(),
-      cwd,
-      env: env.length ? env : undefined,
-      dirs,
-      hard,
-      symlinks,
-      modes,
-      // GEX_PINS names a layout written by `gexc build --closure`. Every
-      // object in it is placed exactly where the build assumed, which is
-      // what makes a module built against those addresses correct -- and it
-      // goes into the *global* placement table too, so every process of the
-      // run agrees rather than only the first.
-      pins: readPins(),
-    },
-  });
+  status = await Promise.race([
+    host.start({
+      elf,
+      files,
+      args,
+      opts: {
+        strace,
+        lazy,
+        // GEX_STRACE_PID=N: narrate that one process (a forked child too; options.mjs).
+        ...envOptions(process.env, 'opts'),
+        mtimes,
+        xattrs,
+        // The debugging switches, in the run's own options as well as the boot
+        // message: `opts` is what a fork record carries to a child's Worker.
+        traceBlocks: !!process.env.GEX_TRACE_BLOCKS,
+        traceMisses: !!process.env.GEX_TRACE_MISSES,
+        dlChecked: process.env.GEX_DL_CHECKED_CALLS === '1',
+        jitDiag: !!process.env.GEX_JIT_DIAG,
+        checkSp: !!process.env.GEX_CHECK_SP,
+        watchMem: process.env.GEX_WATCH_MEM || undefined,
+        noIntrinsics: !!process.env.GEX_NO_INTRINSICS,
+        intrinsicMask: process.env.GEX_INTRINSIC_MASK ? Number(process.env.GEX_INTRINSIC_MASK) : undefined,
+        // The suite compares this run against QEMU on the same machine, and QEMU
+        // reports the real user.
+        // GEX_UID=0 runs the guest as root (a rootfs's dpkg wants it).
+        uid: process.env.GEX_UID !== undefined ? Number(process.env.GEX_UID) : process.getuid?.(),
+        gid: process.env.GEX_UID !== undefined ? Number(process.env.GEX_UID) : process.getgid?.(),
+        stdin: readStdin(),
+        cwd,
+        env: env.length ? env : undefined,
+        dirs,
+        hard,
+        symlinks,
+        modes,
+        // GEX_PINS names a layout written by `gexc build --closure`. Every
+        // object in it is placed exactly where the build assumed, which is
+        // what makes a module built against those addresses correct -- and it
+        // goes into the *global* placement table too, so every process of the
+        // run agrees rather than only the first.
+        pins: readPins(),
+      },
+    }),
+    gfxDeadPromise,
+  ]);
   }
 } catch (e) {
   process.stderr.write(`gex: ${e?.message ?? e}\n`);
   status = 1;
   // `start` stops the Workers only when pid 1 exits; one that threw would
   // otherwise keep node alive until the caller's timeout.
-  host.stop();
+  await host.stop();
 } finally {
   if (trimTimer) clearInterval(trimTimer);
   if (censusTimer) clearInterval(censusTimer);

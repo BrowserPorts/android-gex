@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { snapFill, snapLength, snapTake } from '../../hosts/browser/js/host.mjs';
+import { GfxstreamProxy, makeGfxstreamChannel, waitGfxstreamIdle } from '../../hosts/browser/js/gfxstream-bridge.mjs';
+import { serveGfxstreamWorker } from '../../hosts/browser/js/gfxstream-host.mjs';
 import { PageFsHost } from '../../runtime/src/mount.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -521,6 +523,92 @@ if (process.env.GEX_SNAP_GL_ADDON && existsSync(process.env.GEX_SNAP_GL_ADDON)) 
         gl.gfxstreamClose(glesHandle);
       }
     } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  await test('gex_node_gl gfxstream worker channel + main snapshot/restore roundtrip', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'gex-gfx-worker-snap-'));
+    const mod = { exports: {} };
+    process.dlopen(mod, process.env.GEX_SNAP_GL_ADDON);
+    const gl = mod.exports;
+    const channel = makeGfxstreamChannel();
+    let deadErr = null;
+    const srv = serveGfxstreamWorker(process.env.GEX_SNAP_GL_ADDON, channel, {
+      onDead(err) { deadErr = err; },
+    });
+    try {
+      await srv.ready;
+      const proxy = new GfxstreamProxy(channel);
+      const mem = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+      const u8 = new Uint8Array(mem.buffer);
+      const enc = new TextEncoder();
+      const openPipe = (name) => {
+        const b = enc.encode(name);
+        u8.set(b, 0);
+        return proxy.open(mem, 0, b.length);
+      };
+
+      gl.gfxstreamRecordStart();
+      const off = proxy.dmaAlloc(4096);
+      assert.ok(off >= 0);
+      const payload = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+      u8.set(payload, 64);
+      assert.equal(proxy.dmaWrite(mem, off + 16, 64, payload.length), 1);
+      const changes = proxy.dmaChanges();
+
+      let haveRenderer = false;
+      let procHandle = 0, refHandle = 0, glesHandle = 0;
+      try {
+        assert.equal(gl.gfxstreamInit(640, 480, 320), 'ok');
+        haveRenderer = true;
+        procHandle = openPipe('GLProcessPipe');
+        refHandle = openPipe('refcount');
+        glesHandle = openPipe('opengles');
+        assert.ok(procHandle > 0 && refHandle > 0 && glesHandle > 0, `open failed: ${procHandle},${refHandle},${glesHandle}`);
+        u8[128] = 1;
+        assert.equal(proxy.write(mem, procHandle, 128, 1), 1);
+      } catch (e) {
+        assert.ok(!String(e?.message ?? e).includes('root context could not be made current'), `EGL root context error: ${e?.message ?? e}`);
+        console.log(`NOTE: skipping live EGL renderer check (${e.message})`);
+      }
+
+      await waitGfxstreamIdle(channel, 5000);
+      const snapFile = join(work, 'gfxstream.bin');
+      const written = gl.gfxstreamSnapshot(snapFile);
+      assert.ok(written > 0);
+
+      u8.fill(0, 64, 72);
+      assert.equal(proxy.dmaWrite(mem, off + 16, 64, 8), 1);
+      proxy.dmaFree(off);
+      assert.equal(proxy.dmaRead(mem, off + 16, 256, 8), 0);
+      if (haveRenderer) {
+        proxy.close(procHandle);
+        proxy.close(refHandle);
+        proxy.close(glesHandle);
+        assert.equal(gl.gfxstreamPipeCount(), 0);
+      }
+
+      assert.equal(gl.gfxstreamRestore(snapFile), 0);
+      assert.equal(proxy.dmaRead(mem, off + 16, 256, 8), 1);
+      assert.deepEqual([...u8.subarray(256, 264)], [...payload]);
+      assert.equal(proxy.dmaChanges(), changes);
+      if (haveRenderer) {
+        assert.equal(gl.gfxstreamPipeCount(), 3);
+        assert.equal(proxy.read(mem, procHandle, 320, 8), 8);
+        const procId = new DataView(mem.buffer, 320, 8).getBigUint64(0, true);
+        assert.ok(procId >= 1n);
+        u8[384] = 1;
+        assert.equal(proxy.write(mem, procHandle, 384, 1), 1);
+        assert.equal(proxy.read(mem, procHandle, 392, 8), 8);
+        proxy.close(procHandle);
+        proxy.close(refHandle);
+        proxy.close(glesHandle);
+        assert.equal(gl.gfxstreamPipeCount(), 0);
+      }
+      assert.equal(deadErr, null);
+    } finally {
+      srv.stop();
       rmSync(work, { recursive: true, force: true });
     }
   });
