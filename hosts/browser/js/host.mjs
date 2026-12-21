@@ -30,6 +30,7 @@ import { UsdClock } from './usd-clock.mjs';
 import { HELPER_STACK_COUNT, wasmMemory } from './lazy-fetch.mjs';
 import { logNamed, logOn, logQuiet, logRoutine } from './log.mjs';
 import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
+import { recoverGfxLock } from './gfxstream-bridge.mjs';
 // The host's clock object, looked up once in this realm: `performance` is a
 // Blink attribute of the global scope, and reading it costs more than `now()`.
 const perf = globalThis.performance;
@@ -162,6 +163,7 @@ const STACK_KEY = Symbol('gex.stackKey');
 const READY = Symbol('gex.ready');
 /// A process Worker's listeners (`#spawn`), taken off when it is given back.
 const LISTENING = Symbol('gex.listening');
+const GFX_OWNER = Symbol('gex.gfxOwner');
 /// Whether a live Worker holds any `u:` unit-cache entries (`#sharedFor` or
 /// `compiledModule`), so `#flushEvict` sends `u:` evictions only to Workers
 /// that may pin them (including sibling threads that offered `u:` or
@@ -567,6 +569,7 @@ export class ProcessHost {
   #pending = new Map();
   #first = null;
   #forked = 0;
+  #nextGfxOwner = 0;
   // Per-process compiled-module cache: `procPid -> Map<registry index,
   // WebAssembly.Module>`. A process's threads share one guest memory and so one
   // registry, so a module a sibling compiled is reusable by the rest. Relayed
@@ -1916,6 +1919,18 @@ export class ProcessHost {
     if (this.#saveGate) this.#saveGate.fill(0);
   }
 
+  #newWorker() {
+    const w = this.#makeWorker();
+    const ch = this.#extra?.gfxstreamChannel;
+    if (ch) {
+      const id = (this.#nextGfxOwner % 0x7fffffff) + 1;
+      this.#nextGfxOwner = id;
+      w[GFX_OWNER] = id;
+      w.on?.('exit', () => recoverGfxLock(ch, id));
+    }
+    return w;
+  }
+
   /**
    * One process in one Worker. `msg` is `run` (load a program) or `adopt` (a
    * forked child, from its parent's fork record).
@@ -1926,7 +1941,7 @@ export class ProcessHost {
     return new Promise((resolve, reject) => {
       // A pooled Worker holds the page flavour's runtime and modules: one of
       // the other flavour starts in a Worker of its own.
-      const w = this.#foreign(pid) ? this.#makeWorker() : this.#takeWorker(msg.kind === 'adopt' && !!msg.child?.exec);
+      const w = this.#foreign(pid) ? this.#newWorker() : this.#takeWorker(msg.kind === 'adopt' && !!msg.child?.exec);
       this.#workers.set(pid, w);
       workerRan(w, pid);
       if (pid === 1) this.#first = w;
@@ -1992,7 +2007,7 @@ export class ProcessHost {
     if (i < 0 && exec && this.#warm.length) i = 0;
     const w = i < 0 ? null : this.#warm.splice(i, 1)[0];
     if (w) this.#warmUsed++;
-    const got = w ?? this.#makeWorker();
+    const got = w ?? this.#newWorker();
     this.#topUp();
     this.#preattachOne();
     return got;
@@ -2008,7 +2023,7 @@ export class ProcessHost {
   #topUp() {
     if (this.#warm.length >= this.#warmWanted) return;
     try {
-      const w = this.#makeWorker();
+      const w = this.#newWorker();
       this.#pool(w, false);
       this.#warmMade++;
     } catch {
@@ -2224,7 +2239,7 @@ export class ProcessHost {
     // script load and shim instantiation before the thread could start,
     // and a starting Wine process makes its threads one after another
     // (61 of them before one program's first window, 13.5 s in all).
-    const w2 = this.#foreign(pid) ? this.#makeWorker() : this.#takeWorker();
+    const w2 = this.#foreign(pid) ? this.#newWorker() : this.#takeWorker();
     this.#workers.set(key, w2);
     workerRan(w2, key);
     // Keyed by the thread, so its end stops the right Worker and frees the
@@ -2573,6 +2588,7 @@ export class ProcessHost {
           const tPost = logNamed('unitstall') ? performance.now() : -1;
           w.postMessage({
             ...extra,
+            gfxOwnerId: w[GFX_OWNER],
             // How many to wait for. The Worker installs them before it runs
             // the guest, so it has to know when it has them all.
             closureCount: (closure ?? []).length,

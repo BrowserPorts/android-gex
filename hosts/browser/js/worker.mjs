@@ -1240,7 +1240,7 @@ async function handle(msg) {
   if (msg.bootconfig) gex.useBootconfig(msg.bootconfig);
   if (msg.gfxstreamChannel) {
     const { GfxstreamProxy } = await bridge('gfxstream');
-    gex.useGfxstream(new GfxstreamProxy(msg.gfxstreamChannel));
+    gex.useGfxstream(new GfxstreamProxy(msg.gfxstreamChannel, msg.gfxOwnerId));
   }
   if (msg.vportChannel && msg.vportMask) {
     const { VportProxy } = await bridge('vports');

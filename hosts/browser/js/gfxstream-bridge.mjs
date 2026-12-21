@@ -149,6 +149,26 @@ export async function waitGfxstreamIdle(channel, timeoutMs = 5000) {
   }
 }
 
+export function recoverGfxLock(channel, id) {
+  if (!channel || !id) return;
+  const owner = id | 0;
+  if (owner <= 0) return;
+  const ctl = new Int32Array(channel.control);
+  const step = () => {
+    if (Atomics.load(ctl, HOST) <= 0 || Atomics.load(ctl, LOCK) !== owner) return;
+    if (Atomics.load(ctl, STATE) === REQUEST) {
+      const t = setTimeout(step, 5);
+      t.unref?.();
+      return;
+    }
+    Atomics.compareExchange(ctl, STATE, REPLY, IDLE);
+    if (Atomics.compareExchange(ctl, LOCK, owner, 0) === owner) {
+      Atomics.notify(ctl, LOCK, 1);
+    }
+  };
+  step();
+}
+
 export function serveGfxstream(glAddon, channel) {
   const ctl = new Int32Array(channel.control);
   const handleOne = createGfxstreamDispatcher(glAddon, channel);
@@ -196,22 +216,27 @@ export class GfxstreamProxy {
   #ctl;
   #data;
   #slowMs;
+  #ownerId;
   #fenceErrLogged = false;
 
-  constructor(channel) {
+  constructor(channel, ownerId = 1) {
     this.#ctl = new Int32Array(channel.control);
     this.#data = new Uint8Array(channel.data);
     this.#slowMs = gfxSlowMs();
+    const id = ownerId | 0;
+    this.#ownerId = id > 0 ? id : 1;
   }
 
   #call(op, arg0, arg1, len, fill, take) {
     const ctl = this.#ctl;
     if (Atomics.load(ctl, HOST) <= 0) return -5;
+    const me = this.#ownerId;
     const slowMs = this.#slowMs;
     const t0 = slowMs > 0 ? performance.now() : 0;
-    while (Atomics.compareExchange(ctl, LOCK, 0, 1) !== 0) {
+    let held;
+    while ((held = Atomics.compareExchange(ctl, LOCK, 0, me)) !== 0) {
       if (Atomics.load(ctl, HOST) <= 0) return -5;
-      Atomics.wait(ctl, LOCK, 1, 5);
+      Atomics.wait(ctl, LOCK, held, 5);
     }
     try {
       if (Atomics.load(ctl, HOST) <= 0) return -5;
@@ -246,8 +271,9 @@ export class GfxstreamProxy {
       }
       return res;
     } finally {
-      Atomics.store(ctl, LOCK, 0);
-      Atomics.notify(ctl, LOCK, 1);
+      if (Atomics.compareExchange(ctl, LOCK, me, 0) === me) {
+        Atomics.notify(ctl, LOCK, 1);
+      }
     }
   }
 
