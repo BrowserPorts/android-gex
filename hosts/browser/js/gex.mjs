@@ -20,7 +20,7 @@ import { single, sched } from "./single.mjs";
 import { logNamed, logOn, logRoutine } from "./log.mjs";
 import { frameOf } from './dgram-frames.mjs';
 import { noteFetch, fetchWaited, setFetchSay } from './fetch-note.mjs';
-import { coldStoreGet, coldStorePut, locateDense } from './cold-store.mjs';
+import { coldStoreDenseSection, coldStoreGet, coldStorePut, locateDense } from './cold-store.mjs';
 
 /** The longest an exec waits for the other memory flavour's runtime. */
 const OTHER_WAIT_MS = 300_000;
@@ -63,6 +63,53 @@ function shouldRelayModule(key, bytes) {
   const min = k.startsWith('u:') ? UNIT_RELAY_MIN_BYTES : RELAY_MIN_BYTES;
   return bytes >= min || /^(wasm|cgen|cold|late|plan):/.test(k);
 }
+/** Pack a `Map<denseBase, { base, span, sharedOff, need }>` into a compact
+ *  sorted `SharedArrayBuffer` (`[count, 0, base0, span0, off0, need0, ...]`)
+ *  for zero-copy fork inheritance across a child process and all its threads. */
+function packDenseRefs(refMap) {
+  if (!refMap || !refMap.size || typeof SharedArrayBuffer !== 'function') return null;
+  const arr = [...refMap.values()];
+  arr.sort((a, b) => a.base - b.base);
+  const sab = new SharedArrayBuffer(8 + arr.length * 16);
+  const u32 = new Uint32Array(sab);
+  u32[0] = arr.length >>> 0;
+  u32[1] = 0;
+  for (let i = 0; i < arr.length; i++) {
+    const r = arr[i];
+    const o = 2 + i * 4;
+    u32[o] = r.base >>> 0;
+    u32[o + 1] = r.span >>> 0;
+    u32[o + 2] = r.sharedOff >>> 0;
+    u32[o + 3] = r.need >>> 0;
+  }
+  return sab;
+}
+
+/** O(log N) binary search over a packed sorted `denseRefs` `Uint32Array` view. */
+function findPackedDenseRef(u32, d) {
+  if (!u32 || u32.length < 2) return null;
+  const count = u32[0] >>> 0;
+  if (!count) return null;
+  let lo = 0;
+  let hi = count - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const o = 2 + mid * 4;
+    const base = u32[o] >>> 0;
+    if (d < base) {
+      hi = mid - 1;
+    } else {
+      const span = u32[o + 1] >>> 0;
+      if (d >= base + span) {
+        lo = mid + 1;
+      } else {
+        return { base, span, sharedOff: u32[o + 2] >>> 0, need: u32[o + 3] >>> 0 };
+      }
+    }
+  }
+  return null;
+}
+
 /** Magic prefix (`"ZGX1"` LE) for deflateRaw-compressed module-store records;
  *  cannot collide with WebAssembly's `\0asm` header (`0x6d736100`). */
 const STORE_ZMAGIC = 0x3158475a;
@@ -1708,8 +1755,21 @@ export class Gex {
   #lazyInherited = [];
   /** Sorted `[denseBase, denseEnd, lazy]` index over `#lazyInherited` for O(log N) dense catch-up. */
   #lazyDenseIndex = null;
-  /** `execGen` for which `#lazyInherited` was sent to the host for thread Workers. */
+  /** Compact sorted SAB of inherited pure-dense `sharedColdStore` refs pending adoption (`#maybeAdopt`). */
+  #pendingDenseRefs = null;
+  /** Adopted compact sorted SAB of inherited pure-dense `sharedColdStore` refs (shared zero-copy across threads). */
+  #inheritedDenseRefs = null;
+  /** Cached `Uint32Array` view over `#inheritedDenseRefs` for O(log N) binary search in `#denseCatchUp`. */
+  #inheritedDenseRefsView = null;
+  /** Pure-dense modules installed in this Worker backed by `sharedColdStore` (`denseBase -> { base, span, sharedOff, need }`).
+   *  Survives cold eviction sweeps and `#promoteBackfilled`; cleared on `#reapDead` and `#dropPreExecModules`. */
+  #denseRefs = new Map();
+  /** Dense bases reaped by `#reapDead` so grandchild forks skip retired inherited refs. */
+  #deadDenseBases = new Set();
+  /** `execGen` for which `#lazyInherited` / `#inheritedDenseRefs` was sent to the host for thread Workers. */
   #lazySentGen = -1;
+  /** `sharedOff` read from the last `ZGX2` `#registryBytes` call (0 if not `ZGX2`). */
+  #lastRegSharedOff = 0;
   /** Inherited dense modules instantiated on demand via `#denseCatchUp`. */
   #denseInheritHits = 0;
   // Fill requests answered, and requests nobody could answer.
@@ -1833,7 +1893,7 @@ export class Gex {
    */
   #afterTrap() {
     const f = this.#shim.exports.gex_after_trap;
-    if (!f || this.#inherited.length || this.#vfork.length) return 0n;
+    if (!f || this.#inherited.length || this.#pendingDenseRefs || this.#vfork.length) return 0n;
     return f(this.#installed, this.#wasmdllHave, this.#cgenMode & 3 ? 1 : 0);
   }
   #afterTrapAt = 0;
@@ -3281,8 +3341,46 @@ export class Gex {
     const denseSpan = ds && ds.byteLength >= 8
       ? Math.ceil((new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(4, true) >>> 0) / 256)
       : 0;
-    this.#lazyInherited.push({ mod: m.mod, need: truly, inst: null, denseBase, denseSpan });
+    this.#lazyInherited.push({ mod: m.mod, need: truly, inst: null, denseBase, denseSpan, pureDense: !!m.pureDense });
     this.#lazyDenseIndex = null;
+    this.#lazySentGen = -1;
+  }
+
+  /** Adopt a compact sorted SAB of inherited pure-dense `sharedColdStore` refs
+   *  newest-first via `gex_dense_adopt` without inflating any module bytes. */
+  #adoptDenseRefs(sab) {
+    if (!sab || !this.#sharedColdStore) return;
+    const e = this.#shim.exports;
+    const u32 = new Uint32Array(sab);
+    const count = u32.length >= 2 ? (u32[0] >>> 0) : 0;
+    if (!count) return;
+    if (this.#dense && e.gex_dense_adopt) {
+      let scratchPtr = 0;
+      let scratchCap = 0;
+      try {
+        // Iterate highest-base to lowest-base (newest-first) so `gex_dense_adopt`'s
+        // only-if-empty writes match `dense::publish`'s newest-wins semantics.
+        for (let i = count - 1; i >= 0; i--) {
+          const o = 2 + i * 4;
+          const base = u32[o] >>> 0;
+          const sharedOff = u32[o + 2] >>> 0;
+          const ds = coldStoreDenseSection(this.#sharedColdStore, sharedOff, base);
+          if (!ds || !ds.byteLength) continue;
+          if (ds.byteLength > scratchCap) {
+            if (scratchPtr) e.gex_free?.(scratchPtr, scratchCap);
+            scratchCap = Math.max(ds.byteLength, scratchCap * 2, 256);
+            scratchPtr = e.gex_alloc(scratchCap) >>> 0;
+          }
+          this.#bytes().set(ds, scratchPtr);
+          e.gex_dense_adopt(scratchPtr, ds.byteLength);
+        }
+      } finally {
+        if (scratchPtr) e.gex_free?.(scratchPtr, scratchCap);
+      }
+      this.#growBlocks();
+    }
+    this.#inheritedDenseRefs = sab;
+    this.#inheritedDenseRefsView = u32;
     this.#lazySentGen = -1;
   }
 
@@ -4695,6 +4793,7 @@ export class Gex {
     // Kept, not dropped: a child that stays wants them after all, and by then
     // its parent's Worker may be gone. See `#maybeAdopt`.
     this.#inherited = child.modules ?? [];
+    this.#pendingDenseRefs = child.denseRefs ?? null;
     // Eager (adoptAfterTraps <= 0): install all inherited modules before the
     // child runs. Kept for comparison against the deferred path, which starts
     // with empty tables and meets the parent's code through the miss path.
@@ -4703,8 +4802,14 @@ export class Gex {
       const mine = this.#inherited;
       this.#inherited = [];
       for (let i = mine.length - 1; i >= 0; i--) await this.#adoptModule(mine[i]);
+      if (this.#pendingDenseRefs) {
+        const refs = this.#pendingDenseRefs;
+        this.#pendingDenseRefs = null;
+        this.#adoptDenseRefs(refs);
+      }
     } else {
-      step(`${this.#inherited.length} modules reachable, ${need} slots`);
+      const refCnt = this.#pendingDenseRefs ? (new Uint32Array(this.#pendingDenseRefs, 0, 1)[0] >>> 0) : 0;
+      step(`${this.#inherited.length} modules + ${refCnt} denseRefs reachable, ${need} slots`);
     }
     // Last of all: everything above writes to this memory, and any of it can
     // land on the parent's bytes, which the guest would meet later elsewhere.
@@ -4789,8 +4894,13 @@ export class Gex {
       // Which program it belongs to: a spare caught up with another one is not used.
       execGen: e.gex_exec_gen?.() ?? 0,
     };
-    if (this.#lazyInherited.length && this.#lazySentGen !== thread.execGen) {
-      thread.lazyInherited = this.#lazyInherited.map((l) => [l.mod, l.need, l.denseBase, l.denseSpan]);
+    if ((this.#lazyInherited.length || this.#inheritedDenseRefs) && this.#lazySentGen !== thread.execGen) {
+      if (this.#lazyInherited.length) {
+        thread.lazyInherited = this.#lazyInherited.map((l) => [l.mod, l.need, l.denseBase, l.denseSpan, l.pureDense ? 1 : 0]);
+      }
+      if (this.#inheritedDenseRefs) {
+        thread.inheritedDenseRefs = this.#inheritedDenseRefs;
+      }
     }
     if (globalThis.GEX_ATTACH_TRACE) console.error(`[spawn] #drainThread posting tid ${tid} (t=${Date.now()})`);
     e.gex_thread_taken();
@@ -4830,7 +4940,7 @@ export class Gex {
     // few modules it had when it was served (a Wine process has one then).
     this.#offerSpare(0, true);
     await this.#env.spawnThread(thread);
-    if (thread.lazyInherited?.length) this.#lazySentGen = thread.execGen;
+    if (thread.lazyInherited?.length || thread.inheritedDenseRefs) this.#lazySentGen = thread.execGen;
   }
 
   /**
@@ -4911,16 +5021,24 @@ export class Gex {
     // Gone before its Worker came up: the process exec'd (the other threads go
     // with the old program) or ended. Nothing to run, and nothing wrong.
     if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true };
-    if (thread.lazyInherited?.length && !this.#lazyInherited.length && (thread.execGen ?? this.adoptGen) === this.adoptGen) {
-      this.#lazyInherited = thread.lazyInherited.map(([mod, need, denseBase, denseSpan]) => ({
-        mod,
-        need,
-        inst: null,
-        denseBase,
-        denseSpan,
-      }));
-      this.#lazyDenseIndex = null;
-      this.#lazySentGen = this.adoptGen;
+    if ((thread.execGen ?? this.adoptGen) === this.adoptGen) {
+      if (thread.lazyInherited?.length && !this.#lazyInherited.length) {
+        this.#lazyInherited = thread.lazyInherited.map(([mod, need, denseBase, denseSpan, pureDense]) => ({
+          mod,
+          need,
+          inst: null,
+          denseBase,
+          denseSpan,
+          pureDense: !!pureDense,
+        }));
+        this.#lazyDenseIndex = null;
+        this.#lazySentGen = this.adoptGen;
+      }
+      if (thread.inheritedDenseRefs && !this.#inheritedDenseRefs) {
+        this.#inheritedDenseRefs = thread.inheritedDenseRefs;
+        this.#inheritedDenseRefsView = new Uint32Array(thread.inheritedDenseRefs);
+        this.#lazySentGen = this.adoptGen;
+      }
     }
     if (thread.procOpts) this.#opts = { ...thread.procOpts };
     if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
@@ -4982,16 +5100,24 @@ export class Gex {
     this.adoptGen = e.gex_exec_gen?.() ?? gen;
     this.#execGen = this.#committedExecGen();
     if (!entry) return { entry: 0n, ctx: Number(thread.ctx), gone: true, blocked: false };
-    if (thread.lazyInherited?.length && !this.#lazyInherited.length && (thread.execGen ?? this.adoptGen) === this.adoptGen) {
-      this.#lazyInherited = thread.lazyInherited.map(([mod, need, denseBase, denseSpan]) => ({
-        mod,
-        need,
-        inst: null,
-        denseBase,
-        denseSpan,
-      }));
-      this.#lazyDenseIndex = null;
-      this.#lazySentGen = this.adoptGen;
+    if ((thread.execGen ?? this.adoptGen) === this.adoptGen) {
+      if (thread.lazyInherited?.length && !this.#lazyInherited.length) {
+        this.#lazyInherited = thread.lazyInherited.map(([mod, need, denseBase, denseSpan, pureDense]) => ({
+          mod,
+          need,
+          inst: null,
+          denseBase,
+          denseSpan,
+          pureDense: !!pureDense,
+        }));
+        this.#lazyDenseIndex = null;
+        this.#lazySentGen = this.adoptGen;
+      }
+      if (thread.inheritedDenseRefs && !this.#inheritedDenseRefs) {
+        this.#inheritedDenseRefs = thread.inheritedDenseRefs;
+        this.#inheritedDenseRefsView = new Uint32Array(thread.inheritedDenseRefs);
+        this.#lazySentGen = this.adoptGen;
+      }
     }
     if (thread.procOpts) this.#opts = { ...thread.procOpts };
     if (this.#dense && !this.#opts.dense) this.#opts.dense = 1;
@@ -5288,6 +5414,7 @@ export class Gex {
     let forkPages = null;
     let forkShared = null;
     let forkModules = null;
+    let forkDenseRefs = null;
     const child = {
       pid,
       pc: e.gex_fork_pc(),
@@ -5341,11 +5468,51 @@ export class Gex {
           forkSlots = e.gex_jit_slots_total?.() ?? 0;
           forkPages = this.#pageMap();
           forkShared = this.#sharedMap();
-          forkModules = [
-            ...this.#inherited,
-            ...this.#lazyInherited.filter((l) => !l.inst).map((l) => ({ mod: l.mod, need: l.need, denseBase: l.denseBase })),
-            ...this.#compiled.map((c) => ({ mod: c.mod, need: c.need, denseBase: c.denseBase })),
-          ];
+          const useDenseRefs = !!this.#sharedColdStore
+            && denseArg(this.#opts, this.#dense) === 1
+            && adoptAfterTraps() > 0
+            && !(SP_CODE && single.on)
+            && globalThis.process?.env?.GEX_FORK_PURE_DENSE !== '1';
+          if (useDenseRefs) {
+            const refMap = new Map();
+            const addPacked = (sab) => {
+              if (!sab) return;
+              const u32 = new Uint32Array(sab);
+              const count = u32.length >= 2 ? (u32[0] >>> 0) : 0;
+              for (let i = 0; i < count; i++) {
+                const o = 2 + i * 4;
+                const base = u32[o] >>> 0;
+                if (this.#deadDenseBases.has(base)) continue;
+                refMap.set(base, {
+                  base,
+                  span: u32[o + 1] >>> 0,
+                  sharedOff: u32[o + 2] >>> 0,
+                  need: u32[o + 3] >>> 0,
+                });
+              }
+            };
+            addPacked(this.#pendingDenseRefs);
+            addPacked(this.#inheritedDenseRefs);
+            for (const [base, ref] of this.#denseRefs) {
+              if (!this.#deadDenseBases.has(base)) refMap.set(base, ref);
+            }
+            forkDenseRefs = packDenseRefs(refMap);
+            forkModules = [
+              ...this.#inherited.filter((m) => !(m.pureDense && m.denseBase > 0 && refMap.has(m.denseBase))),
+              ...this.#lazyInherited
+                .filter((l) => !l.inst && !(l.pureDense && l.denseBase > 0 && refMap.has(l.denseBase)))
+                .map((l) => ({ mod: l.mod, need: l.need, denseBase: l.denseBase, pureDense: !!l.pureDense })),
+              ...this.#compiled
+                .filter((c) => !(c.pureDense && c.denseBase > 0 && refMap.has(c.denseBase)))
+                .map((c) => ({ mod: c.mod, need: c.need, denseBase: c.denseBase, pureDense: !!c.pureDense })),
+            ];
+          } else {
+            forkModules = [
+              ...this.#inherited,
+              ...this.#lazyInherited.filter((l) => !l.inst).map((l) => ({ mod: l.mod, need: l.need, denseBase: l.denseBase, pureDense: !!l.pureDense })),
+              ...this.#compiled.map((c) => ({ mod: c.mod, need: c.need, denseBase: c.denseBase, pureDense: !!c.pureDense })),
+            ];
+          }
         } catch (err) {
           const orphan = cowMemory ?? this.#forkCowMemory;
           const orphanId = cowMemory ? cowMemoryId : this.#forkCowMemoryId;
@@ -5398,6 +5565,7 @@ export class Gex {
       // `#compiled`. Carrying all of them keeps a grandchild from inheriting a
       // directory whose modules it lacks. `WebAssembly.Module` clones for free.
       modules: forkModules,
+      denseRefs: forkDenseRefs,
       opts: this.#opts,
       // The descriptors the child inherits, described rather than cloned: an
       // open file is an `Arc` in the parent's heap the child never sees.
@@ -10534,6 +10702,11 @@ export class Gex {
     this.#inherited = [];
     this.#lazyInherited = [];
     this.#lazyDenseIndex = null;
+    this.#pendingDenseRefs = null;
+    this.#inheritedDenseRefs = null;
+    this.#inheritedDenseRefsView = null;
+    this.#denseRefs.clear();
+    this.#deadDenseBases.clear();
     this.#lazySentGen = -1;
     this.#compiled = [];
     this.#evictStash.clear();
@@ -10554,13 +10727,18 @@ export class Gex {
 
   async #maybeAdopt() {
     this.#dropPreExecModules();
-    if (!this.#inherited.length) return;
+    if (!this.#inherited.length && !this.#pendingDenseRefs) return;
     if (++this.#traps < adoptAfterTraps()) return;
     const mine = this.#inherited;
     this.#inherited = [];
     // Adopt newest-first so `gex_dense_adopt`'s only-if-empty slot writes
     // match `dense::publish`'s newest-wins semantics.
     for (let i = mine.length - 1; i >= 0; i--) await this.#adoptModule(mine[i]);
+    if (this.#pendingDenseRefs) {
+      const refs = this.#pendingDenseRefs;
+      this.#pendingDenseRefs = null;
+      this.#adoptDenseRefs(refs);
+    }
   }
 
   /** This Worker's call-outs in progress, innermost last: the return each
@@ -11600,6 +11778,7 @@ export class Gex {
     // Re-read the row fresh: `dense_die` can clear a row without changing the
     // registry epoch, so a memoised row could point at retired heap bytes.
     this.#rowMemo = null;
+    this.#lastRegSharedOff = 0;
     const r = this.#registryRow(i);
     const { ptr, len, ext } = r;
     if (!len || (!ext && !ptr)) return null;
@@ -11624,6 +11803,7 @@ export class Gex {
           detachBytes(out);
           throw new Error(`gex: ZGX2 registry module ${i} restored ${out.byteLength} bytes, expected ${len}`);
         }
+        this.#lastRegSharedOff = sharedOff;
       } else if (off + 8 <= sab.byteLength && magic === STORE_ZMAGIC) {
         const clen = new DataView(sab, off + 4, 4).getUint32(0, true);
         if (off + 8 + clen > sab.byteLength) {
@@ -11854,6 +12034,27 @@ export class Gex {
     return null;
   }
 
+  /** Record a pure-dense module's `sharedColdStore` offset in `#denseRefs` so
+   *  fork children inherit compact SAB references instead of pinned Modules. */
+  #recordDenseRef(bytes, beforeLen, existingPut, expectedDenseBase) {
+    if (!this.#sharedColdStore) return;
+    if (denseArg(this.#opts, this.#dense) !== 1) return;
+    if (SP_CODE && single.on) return;
+    if (globalThis.process?.env?.GEX_FORK_PURE_DENSE === '1') return;
+    const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+    if (!rec || !rec.pureDense || !(rec.denseBase > 0) || !(rec.denseSpan > 0)) return;
+    if (expectedDenseBase !== undefined && rec.denseBase !== expectedDenseBase) return;
+    const put = existingPut || coldStorePut(this.#sharedColdStore, bytes);
+    if (put && put.denseLen > 0) {
+      this.#denseRefs.set(rec.denseBase, {
+        base: rec.denseBase,
+        span: rec.denseSpan,
+        sharedOff: put.off >>> 0,
+        need: rec.need >>> 0,
+      });
+    }
+  }
+
   /** `#installTranslation` without yielding, for the nested loops. */
   #installTranslationSync() {
     const e = this.#shim.exports;
@@ -11877,9 +12078,10 @@ export class Gex {
       if (baseAt >= 0) expectedDenseBase = new DataView(bytes.buffer, bytes.byteOffset + baseAt, 4).getUint32(0, true);
       this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'nt-callback', this.#unitGet(ukey), true);
       this.#unitShare(ukey);
-      this.#noteExternal(bytes, key);
+      const extPut = this.#noteExternal(bytes, key);
       regIdx = e.gex_jit_installed();
-      if (regIdx === -2) this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase);
+      const coldPut = regIdx === -2 ? this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase) : null;
+      this.#recordDenseRef(bytes, beforeLen, extPut || coldPut, expectedDenseBase);
     } finally {
       detachBytes(bytes);
     }
@@ -12047,9 +12249,10 @@ export class Gex {
       if (baseAt >= 0) expectedDenseBase = new DataView(bytes.buffer, bytes.byteOffset + baseAt, 4).getUint32(0, true);
       await this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'jit2878', this.#unitGet(ukey));
       this.#unitShare(ukey);
-      this.#noteExternal(bytes, key);
+      const extPut = this.#noteExternal(bytes, key);
       regIdx = e.gex_jit_installed();
-      if (regIdx === -2) this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase);
+      const coldPut = regIdx === -2 ? this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase) : null;
+      this.#recordDenseRef(bytes, beforeLen, extPut || coldPut, expectedDenseBase);
     } finally {
       detachBytes(bytes);
     }
@@ -12902,6 +13105,28 @@ export class Gex {
         this.#denseFillMs += performance.now() - t0;
         return;
       }
+      const inhRef = findPackedDenseRef(this.#inheritedDenseRefsView, d);
+      if (inhRef && this.#sharedColdStore) {
+        const t0 = performance.now();
+        const rawBytes = coldStoreGet(this.#sharedColdStore, inhRef.sharedOff, inhRef.base);
+        const beforeLen = this.#compiled.length;
+        try {
+          this.#installModule(rawBytes, inhRef.need, 64, null, 'dense-ref', undefined, true, inhRef.base);
+        } finally {
+          detachBytes(rawBytes);
+        }
+        const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+        if (rec && rec.pureDense && rec.denseBase === inhRef.base && rec.denseSpan > 0) {
+          rec.inhRef = true;
+          rec.evictable = true;
+        }
+        this.#denseInheritHits++;
+        this.#denseCatchUps++;
+        const ms = performance.now() - t0;
+        this.#denseFillMs += ms;
+        if (ms > this.#denseFillWorst) this.#denseFillWorst = ms;
+        return;
+      }
       const cold = this.#findColdBytes(d);
       if (cold) {
         const t0 = performance.now();
@@ -12946,11 +13171,35 @@ export class Gex {
     const byteLen = bytes.length;
     const c0 = this.#compileMs, i0 = this.#instantiateMs, g0 = this.#growMs;
     const beforeLen = this.#compiled.length;
+    const regSharedOff = this.#lastRegSharedOff;
     let key, cached;
     try {
       key = this.#registryKey(i, bytes);
       cached = key ? this.#sharedModules.get(key) : undefined;
       this.#installModule(bytes, 0, 64, null, `dense-${i}`, cached, true);
+      if (this.#sharedColdStore && globalThis.process?.env?.GEX_FORK_PURE_DENSE !== '1') {
+        const recTmp = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+        if (recTmp && recTmp.pureDense && recTmp.denseBase > 0 && recTmp.denseSpan > 0 && !this.#denseRefs.has(recTmp.denseBase)) {
+          if (regSharedOff) {
+            this.#denseRefs.set(recTmp.denseBase, {
+              base: recTmp.denseBase,
+              span: recTmp.denseSpan,
+              sharedOff: regSharedOff >>> 0,
+              need: recTmp.need >>> 0,
+            });
+          } else {
+            const put = coldStorePut(this.#sharedColdStore, bytes);
+            if (put && put.denseLen > 0) {
+              this.#denseRefs.set(recTmp.denseBase, {
+                base: recTmp.denseBase,
+                span: recTmp.denseSpan,
+                sharedOff: put.off >>> 0,
+                need: recTmp.need >>> 0,
+              });
+            }
+          }
+        }
+      }
     } finally {
       detachBytes(bytes);
     }
@@ -13223,6 +13472,8 @@ export class Gex {
           if (watched) continue;
           if (c.coldLocal) {
             if (!this.#coldBytes.has(base)) continue;
+          } else if (c.inhRef) {
+            if (!this.#inheritedDenseRefs || !this.#sharedColdStore) continue;
           } else if (c.lazyRef) {
             if (!c.lazyRef.inst || !c.lazyRef.mod) continue;
           } else {
@@ -13403,7 +13654,9 @@ export class Gex {
       const base = e.gex_dense_dead_at(this.#deadSeen, 0) >>> 0;
       const count = e.gex_dense_dead_at(this.#deadSeen, 1) >>> 0;
       dead.add(base);
+      this.#deadDenseBases.add(base);
       this.#evictStash.delete(base);
+      this.#denseRefs.delete(base);
       if (this.#coldBytes.delete(base)) this.#coldDenseIndex = null;
       if (b) for (let i = base, end = Math.min(base + count, b.length); i < end; i++) b.set(i, stub);
     }

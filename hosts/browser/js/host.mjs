@@ -1183,6 +1183,7 @@ export class ProcessHost {
       : (cause === 'timer' && sleptMs >= 30_000 ? 1 : (rec.backoff ?? 1));
     const lazyEntry = this.#procLazy.get(rec.proc);
     const lazyInherited = lazyEntry && lazyEntry.gen === rec.execGen ? lazyEntry.list : undefined;
+    const inheritedDenseRefs = lazyEntry && lazyEntry.gen === rec.execGen ? lazyEntry.denseRefs : undefined;
     this.#threadWorker(rec.pid, key, {
       kind: 'thread',
       hibernateResume: true,
@@ -1203,6 +1204,7 @@ export class ProcessHost {
       procOpts: rec.procOpts,
       cloneAt: rec.cloneAt,
       lazyInherited,
+      inheritedDenseRefs,
       fromSnap: rec.fromSnap || undefined,
     });
   }
@@ -1305,18 +1307,29 @@ export class ProcessHost {
       byWorker.push({ k, ...s });
     }
     byWorker.sort((a, b) => (b.compiled + b.lazyInh) - (a.compiled + a.lazyInh));
-    let procLazyProcs = 0, procLazyEntries = 0;
+    let procLazyProcs = 0, procLazyEntries = 0, procRefProcs = 0, procRefEntries = 0;
     const uniqLazyMods = new Set();
     for (const rec of this.#procLazy.values()) {
-      procLazyProcs++;
-      procLazyEntries += rec.list?.length ?? 0;
-      for (const item of rec.list ?? []) if (item?.[0]) uniqLazyMods.add(item[0]);
+      if (rec.list?.length) {
+        procLazyProcs++;
+        procLazyEntries += rec.list.length;
+        for (const item of rec.list) if (item?.[0]) uniqLazyMods.add(item[0]);
+      }
+      if (rec.denseRefs) {
+        const cnt = new Uint32Array(rec.denseRefs, 0, 1)[0] >>> 0;
+        if (cnt > 0) {
+          procRefProcs++;
+          procRefEntries += cnt;
+        }
+      }
     }
     return {
       ...agg,
       procLazyProcs,
       procLazyEntries,
       procLazyUniq: uniqLazyMods.size,
+      procRefProcs,
+      procRefEntries,
       top: byWorker.slice(0, 8),
     };
   }
@@ -3219,14 +3232,19 @@ export class ProcessHost {
         const before = this.#threadsOf.get(proc);
         if (before !== undefined) this.#threadsOf.set(proc, before + 1);
         const execGen = m.thread.execGen ?? 0;
-        if (m.thread.lazyInherited?.length) {
-          this.#procLazy.set(proc, { gen: execGen, list: m.thread.lazyInherited });
+        if (m.thread.lazyInherited?.length || m.thread.inheritedDenseRefs) {
+          this.#procLazy.set(proc, {
+            gen: execGen,
+            list: m.thread.lazyInherited?.length ? m.thread.lazyInherited : undefined,
+            denseRefs: m.thread.inheritedDenseRefs ?? undefined,
+          });
         } else {
           const prevLazy = this.#procLazy.get(proc);
           if (prevLazy && prevLazy.gen !== execGen) this.#procLazy.delete(proc);
         }
         const lazyRec = this.#procLazy.get(proc);
         const lazyInherited = lazyRec && lazyRec.gen === execGen ? lazyRec.list : undefined;
+        const inheritedDenseRefs = lazyRec && lazyRec.gen === execGen ? lazyRec.denseRefs : undefined;
         const spare = this.#takeSpare(proc, m.thread.execGen);
         if (spare) {
           // The thread goes to the Worker already caught up with its
@@ -3248,9 +3266,9 @@ export class ProcessHost {
           spare.ref.key = key;
           if (logNamed('spare')) console.warn(`[spare] ${key}: on ${spare.key}, ${spare.parked || spare.waiting ? 'ready' : held ? 'still starting' : 'catching up'}`);
           const { tid, ctx, pc, procOpts, cloneAt } = m.thread;
-          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt, execGen, lazyInherited: spare.parked ? undefined : lazyInherited } });
+          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt, execGen, lazyInherited: spare.parked ? undefined : lazyInherited, inheritedDenseRefs: spare.parked ? undefined : inheritedDenseRefs } });
         } else {
-          this.#threadWorker(pid, key, { kind: 'thread', ...m.thread, lazyInherited, park: !this.#foreign(proc) && !!this.#extra?.shared && !(SP_CODE && single.on) });
+          this.#threadWorker(pid, key, { kind: 'thread', ...m.thread, lazyInherited, inheritedDenseRefs, park: !this.#foreign(proc) && !!this.#extra?.shared && !(SP_CODE && single.on) });
         }
         // The next spares, for a process that starts more than one thread.
         if (before !== undefined) this.#topUpSpares(proc, before);

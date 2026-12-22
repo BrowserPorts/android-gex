@@ -2106,7 +2106,7 @@ const logMemCensus = async () => {
       diagStr += `[mem-audit] rep=${ma.reported}(m=${ma.mainRep}/fk=${ma.forkedMain},t=${ma.thrRep}) `
         + `comp=${ma.compiled}(ev=${ma.evictable},pNE=${ma.pureNonEvict},nP=${ma.nonPure}) `
         + `stash=${ma.stashed} evict=${ma.evicted} rest=${ma.restored} `
-        + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) `
+        + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) refLazy=${ma.procRefProcs ?? 0}/${ma.procRefEntries ?? 0} `
         + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
         + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills})${csStr} `
         + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits}\n`;
