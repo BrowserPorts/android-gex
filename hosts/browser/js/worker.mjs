@@ -1473,7 +1473,11 @@ async function handle(msg) {
             ? gex.snapThread(msg.shim, msg.guest, msg)
             : gex.adoptThread(msg.shim, msg.guest, msg)
       ));
-      if (isSnap) {
+      // Drop start-message references to module arrays and transferred memories
+    // now that `gex` holds them, so `droppedModules` evictions can actually free
+    // rotated NativeModules while `handle(msg)` awaits `gex.run(...)`.
+    if (!(SP_CODE && single.on)) msg.lazyInherited = null;
+    if (isSnap) {
         // The process's other threads came back in Workers of their own
         // (`ProcessHost.restore`), not through this one's `spawnThread`:
         // its memory is theirs too, so its exit does not zero it under them.
@@ -1695,6 +1699,11 @@ async function handle(msg) {
     if (asThread && globalThis.process?.env?.GEX_MEM_CENSUS_SECS) {
       gex.onHibSkip = (reason) => {
         try { port.post({ kind: 'hib-skip', reason }); } catch {}
+      };
+    }
+    if (globalThis.process?.env?.GEX_MEM_AUDIT === '1') {
+      gex.onMemAudit = (stats) => {
+        try { port.post({ kind: 'mem-audit', stats }); } catch {}
       };
     }
     globalThis.GEX_REPORT_ABANDONED = !asThread;

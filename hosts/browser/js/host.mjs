@@ -1080,6 +1080,8 @@ export class ProcessHost {
   #hibRespawns = { notify: 0, timer: 0, immediate: 0, cantHib: 0, snap: 0 };
   /** Skip-reason tallies for idle threads that did not hibernate (diagnostics). */
   #hibSkips = new Map();
+  /** Per-Worker module retention telemetry when `GEX_MEM_AUDIT=1`. */
+  #workerAudit = new Map();
 
   #reuseStack(key) {
     if (!this.#stacks) return undefined;
@@ -1223,6 +1225,67 @@ export class ProcessHost {
       units: this.#unitModules.size,
       procCaches: this.#moduleCache.size,
       procMods,
+    };
+  }
+
+  /** Aggregated module retention & eviction telemetry across live Workers (`GEX_MEM_AUDIT=1`). */
+  get memAuditSummary() {
+    const agg = {
+      reported: 0, mainRep: 0, thrRep: 0, forkedMain: 0,
+      compiled: 0, evictable: 0, pureNonEvict: 0, nonPure: 0,
+      stashed: 0, evicted: 0, restored: 0,
+      lazyInh: 0, lazyInst: 0, shared: 0,
+      regCnt: 0, regHeapM: 0, regExtM: 0, blocks: 0,
+      compiles: 0, unitHits: 0, withStore: 0,
+    };
+    const seenProcs = new Set();
+    const byWorker = [];
+    for (const [k, s] of this.#workerAudit) {
+      if (!this.#workers.has(k) && !this.#workers.has(Number(k))) continue;
+      agg.reported++;
+      if (s.tid === 0) {
+        agg.mainRep++;
+        if (s.forked) agg.forkedMain++;
+      } else {
+        agg.thrRep++;
+      }
+      agg.compiled += s.compiled;
+      agg.evictable += s.evictable;
+      agg.pureNonEvict += s.pureNonEvict;
+      agg.nonPure += s.nonPure;
+      agg.stashed += s.stashed;
+      agg.evicted += s.evicted;
+      agg.restored += s.restored;
+      agg.lazyInh += s.lazyInh;
+      agg.lazyInst += s.lazyInst;
+      agg.shared += s.shared;
+      agg.blocks += s.blocks;
+      agg.compiles += s.compiles;
+      agg.unitHits += s.unitHits;
+      const proc = String(k).split(':')[0];
+      if (!seenProcs.has(proc)) {
+        seenProcs.add(proc);
+        agg.regCnt += s.regCnt;
+        agg.regHeapM += s.regHeapM;
+        agg.regExtM += s.regExtM;
+        if (s.hasStore) agg.withStore++;
+      }
+      byWorker.push({ k, ...s });
+    }
+    byWorker.sort((a, b) => (b.compiled + b.lazyInh) - (a.compiled + a.lazyInh));
+    let procLazyProcs = 0, procLazyEntries = 0;
+    const uniqLazyMods = new Set();
+    for (const rec of this.#procLazy.values()) {
+      procLazyProcs++;
+      procLazyEntries += rec.list?.length ?? 0;
+      for (const item of rec.list ?? []) if (item?.[0]) uniqLazyMods.add(item[0]);
+    }
+    return {
+      ...agg,
+      procLazyProcs,
+      procLazyEntries,
+      procLazyUniq: uniqLazyMods.size,
+      top: byWorker.slice(0, 8),
     };
   }
 
@@ -2349,6 +2412,7 @@ export class ProcessHost {
     w[THREADS_RUN] = ran;
     const spareKey = `${proc}:spare${++this.#spareSeq}`;
     this.#workers.delete(key);
+    this.#workerAudit.delete(String(key));
     this.#workers.set(spareKey, w);
     workerRan(w, spareKey);
     const slice = this.#stackOf.get(key);
@@ -2405,6 +2469,7 @@ export class ProcessHost {
 
   #releaseNow(key, w, reuse = false, procExiting = false) {
     this.#workers.delete(key);
+    this.#workerAudit.delete(String(key));
     this.#snapWait?.parked.delete(String(key));
     // A spare that ended without a thread (let go, or its start failed).
     const at = this.#spares.findIndex((x) => x.w === w);
@@ -2987,7 +3052,14 @@ export class ProcessHost {
         }
         break;
       }
+      case 'mem-audit': {
+        if (m.stats && typeof m.stats === 'object') {
+          this.#workerAudit.set(String(pid), m.stats);
+        }
+        break;
+      }
       case 'hibernate': {
+        this.#workerAudit.delete(String(pid));
         const hib = m.hib;
         const proc = String(pid).split(':')[0];
         const slice = this.#stackOf.get(pid);

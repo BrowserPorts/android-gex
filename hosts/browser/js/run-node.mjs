@@ -2086,6 +2086,19 @@ const logMemCensus = async () => {
         diagStr += `[hib-diag] topAnon: ${topVma}\n`;
       }
     }
+    if (process.env.GEX_MEM_AUDIT === '1') {
+      const ma = host.memAuditSummary;
+      diagStr += `[mem-audit] rep=${ma.reported}(m=${ma.mainRep}/fk=${ma.forkedMain},t=${ma.thrRep}) `
+        + `comp=${ma.compiled}(ev=${ma.evictable},pNE=${ma.pureNonEvict},nP=${ma.nonPure}) `
+        + `stash=${ma.stashed} evict=${ma.evicted} rest=${ma.restored} `
+        + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) `
+        + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
+        + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits}\n`;
+      if (ma.top.length) {
+        const topW = ma.top.map((w) => `${w.k}(f${w.forked}:c${w.compiled}[e${w.evictable}/p${w.pureNonEvict}/n${w.nonPure}],st${w.stashed}/ev${w.evicted},lz${w.lazyInh},sh${w.shared},r${w.regCnt}/${w.regHeapM}h+${w.regExtM}x)`).join(' ');
+        diagStr += `[mem-audit] topW: ${topW}\n`;
+      }
+    }
     process.stderr.write(
       `[census] rss=${kbM(rk('Rss'))}M pss=${kbM(rk('Pss'))}M privDirty=${kbM(rk('Private_Dirty'))}M `
       + `sharedClean=${kbM(rk('Shared_Clean'))}M swap=${kbM(rk('Swap'))}M swapPss=${kbM(rk('SwapPss'))}M | `

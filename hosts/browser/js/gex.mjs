@@ -9686,19 +9686,55 @@ export class Gex {
         } else {
           const gb = gaveBackMs || (e.gex_idle_gave_back?.() | 0);
           gaveBackMs = 0;
+          let didSweep = 0;
           if (gb > 0) {
             idleSince = Math.min(idleSince, performance.now() - gb);
             synthGaveBack = true;
             this.#reapDead();
-            this.#evictColdDense(true);
+            didSweep = this.#evictColdDense(true);
             this.#maybeParkGc(true);
           } else if (this.#idleGivebackMs > 0 && !synthGaveBack && performance.now() - idleSince >= this.#idleGivebackMs) {
             synthGaveBack = true;
             this.#reapDead();
-            this.#evictColdDense(true);
+            didSweep = this.#evictColdDense(true);
             this.#maybeParkGc(true);
-          } else if (this.#evictStash.size) {
-            this.#evictColdDense(false);
+          } else if (this.#evictStash.size || this.#sweepGcOwed) {
+            didSweep = this.#evictColdDense(false);
+          }
+          if (this.onMemAudit) {
+            const nowA = performance.now();
+            if (didSweep > 0 || nowA - this.#lastAuditAt >= 20000) {
+              this.#lastAuditAt = nowA;
+              let evictable = 0, pureNonEvict = 0, nonPure = 0, lazyInst = 0;
+              for (const c of this.#compiled) {
+                if (c.evictable) evictable++;
+                else if (c.pureDense) pureNonEvict++;
+                else nonPure++;
+              }
+              for (const l of this.#lazyInherited) if (l.inst) lazyInst++;
+              this.onMemAudit({
+                tid: this.#threadTid,
+                forked: this.#hasForked ? 1 : 0,
+                compiled: this.#compiled.length,
+                evictable,
+                pureNonEvict,
+                nonPure,
+                stashed: this.#evictStash.size,
+                evicted: this.#denseEvicted,
+                restored: this.#denseRestored,
+                lazyInh: this.#lazyInherited.length,
+                lazyInst,
+                shared: this.#sharedModules.size,
+                regCnt: e.gex_module_count ? (e.gex_module_count() >>> 0) : 0,
+                regHeapM: e.gex_registry_mib ? (e.gex_registry_mib(0) >>> 0) : 0,
+                regExtM: e.gex_registry_mib ? (e.gex_registry_mib(1) >>> 0) : 0,
+                blocks: this.#guest?.exports?.blocks?.length ?? 0,
+                compiles: this.#compiles,
+                unitHits: this.#unitHits,
+                denseMode: denseArg(this.#opts, this.#dense),
+                hasStore: this.#moduleStore ? 1 : 0,
+              });
+            }
           }
           const hibPermSkip = this.#hibernateSuppressed || this.#usedGpu || (this.#net && !this.#netShared);
           const hibCheckMs = (this.#threadTid !== 0 && !hibPermSkip) ? this.#hibernateThresholdMs() : 0;
@@ -9710,7 +9746,7 @@ export class Gex {
           }
           const hib = (!hibPermSkip || !hibSkipReported) ? tryHibernate() : null;
           if (hib) return hib;
-          let capMs = this.#evictStash.size ? this.#nextEvictSweepMs() : 0;
+          let capMs = (this.#evictStash.size || this.#sweepGcOwed) ? this.#nextEvictSweepMs() : 0;
           if (this.#threadTid !== 0 && !this.#hibernateSuppressed && !this.#usedGpu && !(this.#net && !this.#netShared)) {
             const hibMs = this.#hibernateThresholdMs();
             if (hibMs > 0) {
@@ -10470,6 +10506,18 @@ export class Gex {
     const gen = this.#committedExecGen();
     if (gen === this.#execGen) return;
     this.#execGen = gen;
+    if (!this.#vfork.length) {
+      const b = this.#guest?.exports?.blocks;
+      const stub = b?.get(0);
+      if (b && stub) {
+        for (const c of this.#compiled) {
+          if (c.denseBase !== undefined && c.denseSpan > 0) {
+            const end = Math.min(c.denseBase + c.denseSpan, b.length);
+            for (let i = c.denseBase; i < end; i++) b.set(i, stub);
+          }
+        }
+      }
+    }
     this.#inherited = [];
     this.#lazyInherited = [];
     this.#lazyDenseIndex = null;
@@ -10478,6 +10526,7 @@ export class Gex {
     this.#evictStash.clear();
     this.#hasForked = false;
     this.#lastWant = 0;
+    this.#sweepGcOwed = false;
     for (const k of this.#sharedModules.keys()) {
       if (!/^(?:u|wasm|cgen|cgenfile|cold|late|plan):/.test(k)) this.#sharedModules.delete(k);
     }
@@ -11585,6 +11634,9 @@ export class Gex {
   #hibernateSuppressed = false;
   /** Optional diagnostic callback invoked when an idle thread skips hibernation. */
   onHibSkip = null;
+  /** Optional diagnostic callback invoked periodically when `GEX_MEM_AUDIT=1`. */
+  onMemAudit = null;
+  #lastAuditAt = 0;
   /** Optional diagnostic callback invoked when a process creates a moduleStore. */
   onModuleStore = null;
 
@@ -12079,12 +12131,16 @@ export class Gex {
     const denseBase = typeof dense === 'number'
       ? dense
       : (ds && ds.byteLength >= 4 ? new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(0, true) : undefined);
+    const denseSpan = ds && ds.byteLength >= 8
+      ? Math.ceil((new DataView(ds.buffer, ds.byteOffset, ds.byteLength).getUint32(4, true) >>> 0) / 256)
+      : 0;
     this.#dropPreExecModules();
     if (this.#committedExecGen() !== preExecGen) return null;
     const compiledRec = {
       mod,
       need,
       denseBase,
+      denseSpan,
       pureDense: false,
     };
     this.#compiled.push(compiledRec);
@@ -12781,6 +12837,8 @@ export class Gex {
   #evictStash = new Map();
   #denseEvicted = 0;
   #denseRestored = 0;
+  #sweepGcOwed = false;
+  #lastSweepGcAt = 0;
 
   /** Pass 2 sweep delay for `#evictColdDense` (ms, configurable via GEX_COLD_EVICT_MS). */
   #coldEvictMs() {
@@ -12790,17 +12848,56 @@ export class Gex {
     return ms > 0 && Number.isFinite(ms) ? ms : 60000;
   }
 
-  /** Milliseconds until the oldest stashed module is eligible for sweep. */
+  /** Milliseconds until the next eviction sweep or owed post-sweep GC. */
   #nextEvictSweepMs() {
-    if (this.#threadTid === 0 && this.#hasForked) return 0;
     if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
-    let oldest = Infinity;
-    for (const st of this.#evictStash.values()) {
-      if (st.markedAt < oldest) oldest = st.markedAt;
+    const now = performance.now();
+    let best = Infinity;
+    if (!(this.#threadTid === 0 && this.#hasForked)) {
+      let oldest = Infinity;
+      for (const st of this.#evictStash.values()) {
+        if (st.markedAt < oldest) oldest = st.markedAt;
+      }
+      if (Number.isFinite(oldest)) {
+        const rem = this.#coldEvictMs() - (now - oldest);
+        best = Math.min(best, rem <= 0 ? 1000 : Math.ceil(rem));
+      }
     }
-    if (!Number.isFinite(oldest)) return 0;
-    const rem = this.#coldEvictMs() - (performance.now() - oldest);
-    return rem <= 0 ? 1000 : Math.ceil(rem);
+    if (this.#sweepGcOwed) {
+      const remGc = 5000 - (now - this.#lastSweepGcAt);
+      best = Math.min(best, remGc <= 0 ? 50 : Math.ceil(remGc));
+    }
+    return Number.isFinite(best) ? best : 0;
+  }
+
+  /** Execute Pass 2 sweep in its own stack frame so `sweptMods` is out of
+   *  scope before `globalThis.gc()` runs. */
+  #sweepColdDense(now, sweepMs) {
+    const sweptBases = new Set();
+    const sweptKeys = new Set();
+    for (const [base, st] of this.#evictStash) {
+      if (now - st.markedAt < sweepMs) continue;
+      this.#evictStash.delete(base);
+      sweptBases.add(base);
+      if (st.key) sweptKeys.add(st.key);
+    }
+    if (!sweptBases.size) return 0;
+    let swept = 0;
+    const sweptMods = new Set();
+    this.#compiled = this.#compiled.filter((c) => {
+      if (!c.evictable || c.denseBase === undefined || !sweptBases.has(c.denseBase)) return true;
+      swept++;
+      if (c.mod) sweptMods.add(c.mod);
+      return false;
+    });
+    for (const k of sweptKeys) this.#sharedModules.delete(k);
+    if (sweptMods.size) {
+      for (const [k, m] of this.#sharedModules) {
+        if (sweptMods.has(m)) this.#sharedModules.delete(k);
+      }
+    }
+    this.#denseEvicted += swept;
+    return swept;
   }
 
   /** Two-pass second-chance eviction of cold pure-dense registry modules on
@@ -12810,7 +12907,6 @@ export class Gex {
    *  stashed modules untouched for >= `#coldEvictMs()` so V8 frees their
    *  instances, NativeModules, and trusted tables. */
   #evictColdDense(mark = true) {
-    if (this.#threadTid === 0 && this.#hasForked) return 0;
     if (denseArg(this.#opts, this.#dense) !== 1) return 0;
     if (SP_CODE && single.on) return 0;
     if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return 0;
@@ -12819,65 +12915,46 @@ export class Gex {
     if (!b) return 0;
     const stub = b.get(0);
     const now = performance.now();
-    const sweepMs = this.#coldEvictMs();
-    // Pass 2: sweep modules stashed >= sweepMs ago without a re-miss.
-    const sweptBases = new Set();
-    const sweptKeys = new Set();
-    for (const [base, st] of this.#evictStash) {
-      if (now - st.markedAt < sweepMs) continue;
-      this.#evictStash.delete(base);
-      sweptBases.add(base);
-      if (st.key) sweptKeys.add(st.key);
-    }
     let swept = 0;
-    if (sweptBases.size) {
-      const sweptMods = new Set();
-      this.#compiled = this.#compiled.filter((c) => {
-        if (!c.evictable || c.denseBase === undefined || !sweptBases.has(c.denseBase)) return true;
-        swept++;
-        if (c.mod) sweptMods.add(c.mod);
-        return false;
-      });
-      for (const k of sweptKeys) this.#sharedModules.delete(k);
-      if (sweptMods.size) {
-        for (const [k, m] of this.#sharedModules) {
-          if (sweptMods.has(m)) this.#sharedModules.delete(k);
-        }
-      }
-      this.#denseEvicted += swept;
-    }
-    if (mark) {
-      // Pass 1: mark cold evictable dense modules not yet stashed (only on idle give-back).
-      const lw = this.#lastWant;
-      const curEpoch = this.#registryEpoch;
-      for (const c of this.#compiled) {
-        if (!c.evictable || c.denseBase === undefined || !c.denseSpan) continue;
-        const base = c.denseBase, span = c.denseSpan;
-        if (this.#evictStash.has(base)) continue;
-        if (lw >= base && lw < base + span) continue;
-        if (c.regEpoch !== curEpoch) continue;
-        if (base + span > b.length) continue;
-        let watched = false;
-        if (this.#entryWatch.size) {
-          for (let k = 0; k < span; k++) {
-            if (this.#entryWatch.has(base + k)) { watched = true; break; }
+    if (!(this.#threadTid === 0 && this.#hasForked)) {
+      const sweepMs = this.#coldEvictMs();
+      swept = this.#sweepColdDense(now, sweepMs);
+      if (swept > 0) this.#sweepGcOwed = true;
+      if (mark) {
+        // Pass 1: mark cold evictable dense modules not yet stashed (only on idle give-back).
+        const lw = this.#lastWant;
+        const curEpoch = this.#registryEpoch;
+        for (const c of this.#compiled) {
+          if (!c.evictable || c.denseBase === undefined || !c.denseSpan) continue;
+          const base = c.denseBase, span = c.denseSpan;
+          if (this.#evictStash.has(base)) continue;
+          if (lw >= base && lw < base + span) continue;
+          if (c.regEpoch !== curEpoch) continue;
+          if (base + span > b.length) continue;
+          let watched = false;
+          if (this.#entryWatch.size) {
+            for (let k = 0; k < span; k++) {
+              if (this.#entryWatch.has(base + k)) { watched = true; break; }
+            }
           }
+          if (watched) continue;
+          this.#rowMemo = null;
+          const r = this.#registryRow(c.reg);
+          if (!r.len || (!r.ext && !r.ptr) || (r.ext && !this.#moduleStore)) continue;
+          const fns = new Array(span);
+          for (let k = 0; k < span; k++) {
+            fns[k] = b.get(base + k);
+            b.set(base + k, stub);
+          }
+          this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now });
         }
-        if (watched) continue;
-        this.#rowMemo = null;
-        const r = this.#registryRow(c.reg);
-        if (!r.len || (!r.ext && !r.ptr) || (r.ext && !this.#moduleStore)) continue;
-        const fns = new Array(span);
-        for (let k = 0; k < span; k++) {
-          fns[k] = b.get(base + k);
-          b.set(base + k, stub);
-        }
-        this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now });
       }
     }
-    if (swept > 0 && now - this.#lastParkGcAt >= 30000
+    if (this.#sweepGcOwed && now - this.#lastSweepGcAt >= 5000
         && globalThis.process?.env?.GEX_WORKER_GC !== '0'
         && typeof globalThis.gc === 'function') {
+      this.#sweepGcOwed = false;
+      this.#lastSweepGcAt = now;
       this.#lastParkGcAt = now;
       this.#lastParkGcInstalls = this.#installs;
       globalThis.gc();
