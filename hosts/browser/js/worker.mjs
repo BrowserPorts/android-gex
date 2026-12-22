@@ -1157,6 +1157,7 @@ async function handle(msg) {
       ownsMemory: !msg.memory && !msg.recycledMemory,
       memoryId: cowMemId,
       moduleStore: msg.moduleStore ?? null,
+      sharedColdStore: msg.sharedColdStore ?? null,
       shared: !!msg.shared,
       modules: new Map(pooled),
       fiber: rawPort.fiber ?? null,
@@ -1185,6 +1186,7 @@ async function handle(msg) {
   workerGex = gex;
   gex.setSnapMain(msg.kind !== 'thread' || !!msg.snapMain);
   if (msg.snapScanTable) gex.setSnapScanTable(msg.snapScanTable);
+  if (msg.sharedColdStore) gex.setSharedColdStore(msg.sharedColdStore);
   gex.setDoorWord(msg.doorWord);
   if (msg.door) gex.setDoor(msg.door);
   if (msg.cgen?.mode) gex.useCgen(msg.cgen.mode);

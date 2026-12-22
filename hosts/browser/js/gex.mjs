@@ -1893,7 +1893,7 @@ export class Gex {
     });
   }
 
-  constructor(env = new Env(), { shared = false, memory = null, ownsMemory = undefined, memoryId = undefined, kernel = null, moduleStore = null, modules = null, fiber = null, mem64 = !!globalThis.GEX_MEM64 } = {}) {
+  constructor(env = new Env(), { shared = false, memory = null, ownsMemory = undefined, memoryId = undefined, kernel = null, moduleStore = null, sharedColdStore = null, modules = null, fiber = null, mem64 = !!globalThis.GEX_MEM64 } = {}) {
     this.#wide = mem64;
     this.#fiber = fiber;
     this.#env = env;
@@ -1902,6 +1902,7 @@ export class Gex {
     if (modules) this.#sharedModules = modules;
     // A thread joins its process's module store (`#moduleStore`) too.
     this.#moduleStore = moduleStore;
+    this.#sharedColdStore = sharedColdStore;
     // `memory` adopts a process's existing address space rather than making a
     // new one -- which is what a *thread* is: a second Worker on the same
     // memory, seeing the same guest and kernel. A new memory is a new process.
@@ -7784,6 +7785,9 @@ export class Gex {
   /** Shared Phase-2 scanner election table from `ProcessHost` (`[count, pid, tid, ...]`). */
   #snapScanTable = null;
   setSnapScanTable(buf) { this.#snapScanTable = buf ? new Int32Array(buf) : null; }
+  /** Cross-process lock-free deduplicated compressed Wasm byte store SAB. */
+  #sharedColdStore = null;
+  setSharedColdStore(sab) { this.#sharedColdStore = sab ?? null; }
   /** Single cached `Atomics.waitAsync` promise on `k_snap_word` so live runs
    *  never leak waiters into V8's `FutexEmulation` list. */
   #snapWaiter = null;

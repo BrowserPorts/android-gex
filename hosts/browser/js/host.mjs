@@ -31,10 +31,33 @@ import { HELPER_STACK_COUNT, wasmMemory } from './lazy-fetch.mjs';
 import { logNamed, logOn, logQuiet, logRoutine } from './log.mjs';
 import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
 import { recoverGfxLock } from './gfxstream-bridge.mjs';
+import {
+  COLD_STORE_DEFAULT_MAX_MB,
+  coldStoreStats,
+  coldStoreSupported,
+  coldStoreUsedBytes,
+  makeColdStore,
+  restoreColdStore,
+} from './cold-store.mjs';
 // The host's clock object, looked up once in this realm: `performance` is a
 // Blink attribute of the global scope, and reading it costs more than `now()`.
 const perf = globalThis.performance;
 
+
+function sharedColdStoreMaxBytes() {
+  const raw = globalThis.GEX_SHARED_COLD_STORE_MB ?? globalThis.process?.env?.GEX_SHARED_COLD_STORE_MB;
+  if (raw !== undefined && raw !== '') {
+    const mb = Number(raw);
+    if (Number.isFinite(mb) && mb >= 16) return Math.floor(mb) * 1024 * 1024;
+  }
+  return COLD_STORE_DEFAULT_MAX_MB * 1024 * 1024;
+}
+
+function sharedColdStoreEnabled() {
+  if (SP_CODE && single.on) return false;
+  if (globalThis.process?.env?.GEX_SHARED_COLD_STORE === '0') return false;
+  return coldStoreSupported();
+}
 
 /** A line gex says by default (log.mjs): to stderr under Node, else the
  *  console's info level. */
@@ -551,6 +574,8 @@ export class ProcessHost {
   #memRanges = new Map();
   /** Live process `moduleStore` host VA spans (`pid -> { lo, hi }`) for census attribution. */
   #storeRanges = new Map();
+  /** Cross-process lock-free deduplicated compressed Wasm byte store SAB (`cold-store.mjs`). */
+  #sharedColdStore = null;
   /** Diagnostics for `immediate` hibernation wakes (`GEX_HIB_DIAG`). */
   #hibImm = { count: 0, sumDt: 0, maxDt: 0, sumDelta: 0, byKind: new Map() };
   /** Undelivered fork COW memories (`pid -> { mem, id }`) released if spawn fails before `postMessage`. */
@@ -938,6 +963,9 @@ export class ProcessHost {
     if (typeof other === 'function' && typeof SharedArrayBuffer === 'function') this.#otherGate = new Int32Array(new SharedArrayBuffer(4));
     this.#unitModule = unitModule;
     this.#makeWorker = makeWorker;
+    if (sharedColdStoreEnabled()) {
+      this.#sharedColdStore = makeColdStore({ maxBytes: sharedColdStoreMaxBytes() });
+    }
     this.#shim = shim;
     this.#guest = guest;
     this.#kernel = kernel;
@@ -1297,6 +1325,12 @@ export class ProcessHost {
   get memRanges() { return this.#memRanges; }
   /** Registered process `moduleStore` VA ranges for Linux `smaps` census. */
   get storeRanges() { return this.#storeRanges; }
+  /** Cross-process deduplicated compressed cold store SAB, or null. */
+  get sharedColdStore() { return this.#sharedColdStore; }
+  /** Counters for `sharedColdStore` (hits, misses, savedBytes, full, usedBytes). */
+  get sharedColdStoreStats() {
+    return this.#sharedColdStore ? coldStoreStats(this.#sharedColdStore) : null;
+  }
 
   /**
    * Where the global kernel's per-Worker stacks are (`Gex#kernelStacks`'s
@@ -1578,7 +1612,8 @@ export class ProcessHost {
             maxPages[pid] = m.maxPages;
             procMem64[pid] = m.mem64 ?? this.#mem64(pid);
             if (m.moduleStore) {
-              const used = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
+              const rawUsed = Number(Atomics.load(new BigInt64Array(m.moduleStore, 0, 1), 0));
+              const used = Math.max(0, Math.min(rawUsed, m.moduleStore.byteLength));
               if (stream) {
                 await stream.onStore(pid, m.moduleStore, used);
               } else {
@@ -1627,10 +1662,23 @@ export class ProcessHost {
             wokenCause: r.wokenCause ?? null,
           });
         }
+        let savedSharedCold = false;
+        if (this.#sharedColdStore) {
+          const coldUsed = coldStoreUsedBytes(this.#sharedColdStore);
+          if (coldUsed > 0) {
+            if (stream) {
+              await stream.onStore(0, this.#sharedColdStore, coldUsed);
+            } else {
+              stores.set(0, new Uint8Array(this.#sharedColdStore, 0, coldUsed).slice());
+            }
+            savedSharedCold = true;
+          }
+        }
         const meta = {
           version: 2,
           mem64: !!this.#extra?.mem64,
           procMem64,
+          sharedColdStore: savedSharedCold ? 1 : undefined,
           stacks: { ...st },
           threads,
           maxPages,
@@ -1750,6 +1798,13 @@ export class ProcessHost {
       }
     }
     const hibCount = hibSlots.size;
+    if (meta.sharedColdStore) {
+      const csb = stores.get(0);
+      if (!csb) {
+        throw new Error('restore: snapshot requires sharedColdStore (store-0.bin) which is missing');
+      }
+      this.#sharedColdStore = restoreColdStore(csb, { maxBytes: sharedColdStoreMaxBytes() });
+    }
     inform(`[gex] restore: ${meta.threads.length} threads (${meta.threads.length - hibCount} live, ${hibCount} hibernated) of ${memories.size} processes`);
     const byPid = new Map();
     for (const t of meta.threads) {
@@ -2686,6 +2741,7 @@ export class ProcessHost {
             door: this.#door ?? undefined,
             doorWord: this.#doorWord ?? undefined,
             snapScanTable: this.#snapScanTable?.buffer,
+            sharedColdStore: this.#sharedColdStore ?? undefined,
             memories: MEMORIES || undefined,
             // A fork child's memory: an exited process's, zeroed, if one fits.
             recycledMemory: msg.kind === 'adopt' && msg.child && !msg.child.exec && !msg.child.cowMemory && !this.#foreign(pid)

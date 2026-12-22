@@ -1964,11 +1964,18 @@ const logMemCensus = async () => {
         if (b > 0n) { kLo = b; kHi = b + (4n << 30n); }
       } catch {}
     }
+    let coldLo = 0n, coldHi = 0n;
+    if (host.sharedColdStore && typeof hostAddon?.memBase === 'function') {
+      try {
+        const b = hostAddon.memBase(new Uint8Array(host.sharedColdStore, 0, 4096));
+        if (b > 0n) { coldLo = b; coldHi = b + BigInt(host.sharedColdStore.maxByteLength); }
+      } catch {}
+    }
     const hibDiag = process.env.GEX_HIB_DIAG === '1';
     const anonVmas = hibDiag ? [] : null;
     let curLo = 0n, curHi = 0n, curPerms = '', curName = '', curProc = null, curKind = '';
     let wasmCodeKb = 0, memfdKb = 0, v8AnonKb = 0, fileKb = 0, guestRssKb = 0, guestPssKb = 0, guestSwapKb = 0;
-    let kMemKb = 0, modStoreKb = 0;
+    let kMemKb = 0, modStoreKb = 0, coldSabKb = 0;
     let v8HeapKb = 0, v8P256Kb = 0, v8MidKb = 0, v8BigKb = 0, v8SmallKb = 0;
     let curRss = 0, curPss = 0, curSwap = 0;
     const flushVma = () => {
@@ -1983,6 +1990,8 @@ const logMemCensus = async () => {
         guestSwapKb += curSwap;
       } else if (curKind === 'kmem') {
         kMemKb += curRss;
+      } else if (curKind === 'coldSab') {
+        coldSabKb += curRss;
       } else if (curKind === 'store') {
         modStoreKb += curRss;
       } else if (curPerms.includes('x') && (!curName || curName.startsWith('['))) {
@@ -2030,6 +2039,8 @@ const logMemCensus = async () => {
           }
           if (!curProc && kHi > kLo && curLo >= kLo && curHi <= kHi) {
             curKind = 'kmem';
+          } else if (!curProc && coldHi > coldLo && curLo >= coldLo && curHi <= coldHi) {
+            curKind = 'coldSab';
           } else if (!curProc) {
             for (const s of storeRanges) {
               if (curLo >= s.lo && curHi <= s.hi) { curKind = 'store'; break; }
@@ -2088,12 +2099,16 @@ const logMemCensus = async () => {
     }
     if (process.env.GEX_MEM_AUDIT === '1') {
       const ma = host.memAuditSummary;
+      const cs = host.sharedColdStoreStats;
+      const csStr = cs
+        ? ` coldSab=${(cs.usedBytes / 1048576).toFixed(1)}/${(cs.capBytes / 1048576).toFixed(0)}M(h=${cs.hits}/m=${cs.misses}/sav=${(cs.savedBytes / 1048576).toFixed(1)}M/f=${cs.full})`
+        : '';
       diagStr += `[mem-audit] rep=${ma.reported}(m=${ma.mainRep}/fk=${ma.forkedMain},t=${ma.thrRep}) `
         + `comp=${ma.compiled}(ev=${ma.evictable},pNE=${ma.pureNonEvict},nP=${ma.nonPure}) `
         + `stash=${ma.stashed} evict=${ma.evicted} rest=${ma.restored} `
         + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) `
         + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
-        + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills}) `
+        + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills})${csStr} `
         + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits}\n`;
       if (ma.top.length) {
         const topW = ma.top.map((w) => `${w.k}(f${w.forked}:c${w.compiled}[e${w.evictable}/p${w.pureNonEvict}/n${w.nonPure}],st${w.stashed}/ev${w.evicted},lz${w.lazyInh},sh${w.shared},r${w.regCnt}/${w.regHeapM}h+${w.regExtM}x)`).join(' ');
@@ -2104,7 +2119,7 @@ const logMemCensus = async () => {
       `[census] rss=${kbM(rk('Rss'))}M pss=${kbM(rk('Pss'))}M privDirty=${kbM(rk('Private_Dirty'))}M `
       + `sharedClean=${kbM(rk('Shared_Clean'))}M swap=${kbM(rk('Swap'))}M swapPss=${kbM(rk('SwapPss'))}M | `
       + `guest=${kbM(guestRssKb)}M(pss=${kbM(guestPssKb)}M,cowPss=${kbM(memfdKb)}M)+${kbM(guestSwapKb)}S `
-      + `kMem=${kbM(kMemKb)}M modStore=${kbM(modStoreKb)}M(n=${storeRanges.length}) wasmCode=${kbM(wasmCodeKb)}M `
+      + `kMem=${kbM(kMemKb)}M modStore=${kbM(modStoreKb)}M(n=${storeRanges.length})${coldHi > coldLo ? ` coldSab=${kbM(coldSabKb)}M` : ''} wasmCode=${kbM(wasmCodeKb)}M `
       + `v8Anon=${kbM(v8AnonKb)}M(heap=${kbM(v8HeapKb)},256k=${kbM(v8P256Kb)},mid=${kbM(v8MidKb)},big=${kbM(v8BigKb)},sm=${kbM(v8SmallKb)}) `
       + `file=${kbM(fileKb)}M${miStr}${trimStr}${censusMsStr}${modStr}${gfxJStr} | `
       + `workers=${wsNow.total} hib=${wsNow.hib ?? 0}${hrNowStr}${hsNowStr} spares=${wsNow.spares} warm=${wsNow.warm} procs=${ranges.length}\n`
