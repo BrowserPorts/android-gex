@@ -4702,7 +4702,7 @@ export class Gex {
       step(`installing ${this.#inherited.length} modules`);
       const mine = this.#inherited;
       this.#inherited = [];
-      for (const m of mine) await this.#adoptModule(m);
+      for (let i = mine.length - 1; i >= 0; i--) await this.#adoptModule(mine[i]);
     } else {
       step(`${this.#inherited.length} modules reachable, ${need} slots`);
     }
@@ -10558,7 +10558,9 @@ export class Gex {
     if (++this.#traps < adoptAfterTraps()) return;
     const mine = this.#inherited;
     this.#inherited = [];
-    for (const m of mine) await this.#adoptModule(m);
+    // Adopt newest-first so `gex_dense_adopt`'s only-if-empty slot writes
+    // match `dense::publish`'s newest-wins semantics.
+    for (let i = mine.length - 1; i >= 0; i--) await this.#adoptModule(mine[i]);
   }
 
   /** This Worker's call-outs in progress, innermost last: the return each
