@@ -2093,6 +2093,7 @@ const logMemCensus = async () => {
         + `stash=${ma.stashed} evict=${ma.evicted} rest=${ma.restored} `
         + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) `
         + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
+        + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills}) `
         + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits}\n`;
       if (ma.top.length) {
         const topW = ma.top.map((w) => `${w.k}(f${w.forked}:c${w.compiled}[e${w.evictable}/p${w.pureNonEvict}/n${w.nonPure}],st${w.stashed}/ev${w.evicted},lz${w.lazyInh},sh${w.shared},r${w.regCnt}/${w.regHeapM}h+${w.regExtM}x)`).join(' ');

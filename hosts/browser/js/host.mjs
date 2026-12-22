@@ -1237,6 +1237,7 @@ export class ProcessHost {
       lazyInh: 0, lazyInst: 0, shared: 0,
       regCnt: 0, regHeapM: 0, regExtM: 0, blocks: 0,
       compiles: 0, unitHits: 0, withStore: 0,
+      coldCnt: 0, coldKiB: 0, coldRefills: 0,
     };
     const seenProcs = new Set();
     const byWorker = [];
@@ -1262,6 +1263,9 @@ export class ProcessHost {
       agg.blocks += s.blocks;
       agg.compiles += s.compiles;
       agg.unitHits += s.unitHits;
+      agg.coldCnt += s.coldCnt ?? 0;
+      agg.coldKiB += s.coldKiB ?? 0;
+      agg.coldRefills += s.coldRefills ?? 0;
       const proc = String(k).split(':')[0];
       if (!seenProcs.has(proc)) {
         seenProcs.add(proc);

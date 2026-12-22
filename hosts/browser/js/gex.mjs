@@ -5336,8 +5336,8 @@ export class Gex {
           forkShared = this.#sharedMap();
           forkModules = [
             ...this.#inherited,
-            ...this.#lazyInherited.filter((l) => !l.inst),
-            ...this.#compiled,
+            ...this.#lazyInherited.filter((l) => !l.inst).map((l) => ({ mod: l.mod, need: l.need, denseBase: l.denseBase })),
+            ...this.#compiled.map((c) => ({ mod: c.mod, need: c.need, denseBase: c.denseBase })),
           ];
         } catch (err) {
           const orphan = cowMemory ?? this.#forkCowMemory;
@@ -9733,6 +9733,9 @@ export class Gex {
                 unitHits: this.#unitHits,
                 denseMode: denseArg(this.#opts, this.#dense),
                 hasStore: this.#moduleStore ? 1 : 0,
+                coldCnt: this.#coldBytes.size,
+                coldKiB: Math.round(this.#coldBytesTotal() / 1024),
+                coldRefills: this.#denseColdRefills,
               });
             }
           }
@@ -10524,6 +10527,10 @@ export class Gex {
     this.#lazySentGen = -1;
     this.#compiled = [];
     this.#evictStash.clear();
+    this.#coldBytes.clear();
+    this.#coldDenseIndex = null;
+    this.#lastPromoteRegCnt = -1;
+    this.#lastPromoteEpoch = null;
     this.#hasForked = false;
     this.#lastWant = 0;
     this.#sweepGcOwed = false;
@@ -11738,8 +11745,39 @@ export class Gex {
     if (!(span > 0)) return;
     rec.denseSpan = span;
     rec.reg = regIdx;
-    rec.regEpoch = this.#registryEpoch;
+    rec.regEpoch = e.gex_registry_epoch ? (e.gex_registry_epoch() | 0) : this.#registryEpoch;
     rec.key = key;
+    rec.evictable = true;
+  }
+
+  /** Record `rec.key` and (for pure-dense `regIdx === -2` modules with no
+   *  registry row yet) stash a level-1 deflated copy in `#coldBytes` so
+   *  single-threaded and pre-thread startup modules can also be cold-evicted. */
+  #stashColdBytes(bytes, beforeLen, key, expectedDenseBase) {
+    const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+    if (!rec) return;
+    if (key && !rec.key) rec.key = key;
+    if (!rec.pureDense || rec.denseBase === undefined || !(rec.denseSpan > 0)) return;
+    if (expectedDenseBase !== undefined && rec.denseBase !== expectedDenseBase) return;
+    if (denseArg(this.#opts, this.#dense) !== 1) return;
+    if (SP_CODE && single.on) return;
+    if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return;
+    const zlib = nodeZlib();
+    if (!zlib) return;
+    const comp = zlib.deflateRawSync(bytes, { level: 1 });
+    // Copy out of Node's shared Buffer pool into an exact-size Uint8Array.
+    const zbytes = new Uint8Array(comp.byteLength);
+    zbytes.set(comp);
+    this.#coldBytes.set(rec.denseBase, {
+      base: rec.denseBase,
+      span: rec.denseSpan,
+      zbytes,
+      rawLen: bytes.length,
+      key,
+      need: rec.need,
+    });
+    this.#coldDenseIndex = null;
+    rec.coldLocal = true;
     rec.evictable = true;
   }
 
@@ -11759,7 +11797,7 @@ export class Gex {
       e.gex_jit_pending_release?.();
     }
     const beforeLen = this.#compiled.length;
-    let key, ukey, expectedDenseBase;
+    let key, ukey, expectedDenseBase, regIdx;
     try {
       [key, ukey] = this.#pendingKeys(bytes);
       const baseAt = denseBaseAt(bytes);
@@ -11767,10 +11805,11 @@ export class Gex {
       this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'nt-callback', this.#unitGet(ukey), true);
       this.#unitShare(ukey);
       this.#noteExternal(bytes, key);
+      regIdx = e.gex_jit_installed();
+      if (regIdx === -2) this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase);
     } finally {
       detachBytes(bytes);
     }
-    const regIdx = e.gex_jit_installed();
     if (typeof regIdx === 'number') {
       if (regIdx >= 0) {
         if (this.#installed === regIdx) this.#installed = regIdx + 1;
@@ -11928,7 +11967,7 @@ export class Gex {
     // A module another process compiled (a served unit) comes from the
     // page's unit cache: instantiated, not compiled again.
     const beforeLen = this.#compiled.length;
-    let key, ukey, expectedDenseBase;
+    let key, ukey, expectedDenseBase, regIdx;
     try {
       [key, ukey] = this.#pendingKeys(bytes);
       const baseAt = denseBaseAt(bytes);
@@ -11936,10 +11975,11 @@ export class Gex {
       await this.#installModule(bytes, e.gex_jit_slots() >>> 0, 64, null, 'jit2878', this.#unitGet(ukey));
       this.#unitShare(ukey);
       this.#noteExternal(bytes, key);
+      regIdx = e.gex_jit_installed();
+      if (regIdx === -2) this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase);
     } finally {
       detachBytes(bytes);
     }
-    const regIdx = e.gex_jit_installed();
     if (check && e.gex_miss_pc && e.gex_dispatch_slot && (e.gex_jit_pending_len() >>> 0) === 0) {
       try {
         const raw = e.gex_miss_pc();
@@ -12770,6 +12810,37 @@ export class Gex {
         });
         this.#denseInheritHits++;
         this.#denseFillMs += performance.now() - t0;
+        return;
+      }
+      const cold = this.#findColdBytes(d);
+      if (cold) {
+        const zlib = nodeZlib();
+        if (!zlib) return;
+        const t0 = performance.now();
+        const inflated = zlib.inflateRawSync(cold.zbytes, { maxOutputLength: cold.rawLen });
+        if (inflated.byteLength !== cold.rawLen) {
+          throw new Error(`gex: cold module at base ${cold.base} inflated to ${inflated.byteLength} bytes, expected ${cold.rawLen}`);
+        }
+        const rawBytes = new Uint8Array(cold.rawLen);
+        rawBytes.set(inflated);
+        const beforeLen = this.#compiled.length;
+        const cached = cold.key ? this.#sharedModules.get(cold.key) : undefined;
+        try {
+          this.#installModule(rawBytes, cold.need, 64, null, 'dense-cold', cached, true, cold.base);
+        } finally {
+          detachBytes(rawBytes);
+        }
+        const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+        if (rec && rec.pureDense && rec.denseBase === cold.base && rec.denseSpan > 0) {
+          rec.coldLocal = true;
+          rec.key = cold.key;
+          rec.evictable = true;
+        }
+        this.#denseColdRefills++;
+        this.#denseCatchUps++;
+        const ms = performance.now() - t0;
+        this.#denseFillMs += ms;
+        if (ms > this.#denseFillWorst) this.#denseFillWorst = ms;
       }
       return;
     }
@@ -12793,7 +12864,7 @@ export class Gex {
     if (rec && rec.pureDense && rec.denseBase !== undefined && span > 0) {
       rec.denseSpan = span;
       rec.reg = i;
-      rec.regEpoch = this.#registryEpoch;
+      rec.regEpoch = e.gex_registry_epoch ? (e.gex_registry_epoch() | 0) : this.#registryEpoch;
       rec.key = key;
       rec.evictable = true;
     }
@@ -12835,10 +12906,94 @@ export class Gex {
   #lastWant = 0;
   /** Second-chance cold dense eviction stash: `denseBase -> { span, fns, key, markedAt }`. */
   #evictStash = new Map();
+  /** Compressed local byte store for pure-dense `regIdx === -2` / rowless modules:
+   *  `denseBase -> { base, span, zbytes, rawLen, key, need }`. */
+  #coldBytes = new Map();
+  /** Sorted binary-search index over `#coldBytes` for O(log N) refill lookup. */
+  #coldDenseIndex = null;
+  #denseColdRefills = 0;
+  #lastPromoteRegCnt = -1;
+  #lastPromoteEpoch = null;
   #denseEvicted = 0;
   #denseRestored = 0;
   #sweepGcOwed = false;
   #lastSweepGcAt = 0;
+
+  #coldBytesTotal() {
+    let total = 0;
+    for (const entry of this.#coldBytes.values()) total += entry.zbytes.byteLength;
+    return total;
+  }
+
+  #findColdBytes(d) {
+    if (!this.#coldBytes.size) return null;
+    if (!this.#coldDenseIndex) {
+      const idx = [];
+      for (const entry of this.#coldBytes.values()) {
+        if (entry.base > 0 && entry.span > 0) {
+          idx.push({ base: entry.base, end: entry.base + entry.span, entry });
+        }
+      }
+      idx.sort((a, b) => a.base - b.base);
+      this.#coldDenseIndex = idx;
+    }
+    const idx = this.#coldDenseIndex;
+    let lo = 0, hi = idx.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cur = idx[mid];
+      if (d < cur.base) hi = mid - 1;
+      else if (d >= cur.end) lo = mid + 1;
+      else return cur.entry;
+    }
+    return null;
+  }
+
+  /** Promote pre-thread modules that `backfill_registry` placed into `j.registry`
+   *  and purge now-redundant `#coldBytes` entries whose owner row exists.
+   *  Rescans only when `gex_module_count()` or `gex_registry_epoch()` changes. */
+  #promoteBackfilled(e, curEpoch, bLen) {
+    if (!e.gex_dense_owner || !e.gex_registry_dense_n || !e.gex_module_count) return;
+    const regCnt = e.gex_module_count() >>> 0;
+    if (regCnt === 0 || (regCnt === this.#lastPromoteRegCnt && curEpoch === this.#lastPromoteEpoch)) return;
+    this.#lastPromoteRegCnt = regCnt;
+    this.#lastPromoteEpoch = curEpoch;
+    const matchReg = (base, span, key) => {
+      if (!(span > 0)) return -1;
+      const reg = e.gex_dense_owner(base);
+      if (reg < 0) return -1;
+      const regSpan = e.gex_registry_dense_n(reg) >>> 0;
+      if (regSpan !== span) return -1;
+      if (e.gex_dense_owner(base + span - 1) !== reg) return -1;
+      this.#rowMemo = null;
+      const r = this.#registryRow(reg);
+      if (!r.len || (!r.ext && !r.ptr) || (r.ext && !this.#moduleStore)) return -1;
+      if (key && key !== `${r.len}:${r.keyHi}:${r.keyLo}`) return -1;
+      return reg;
+    };
+    for (const c of this.#compiled) {
+      if (!c.pureDense || c.denseBase === undefined || !(c.denseSpan > 0) || c.lazyRef) continue;
+      if (c.evictable && !c.coldLocal) continue;
+      if (c.denseBase + c.denseSpan > bLen) continue;
+      const reg = matchReg(c.denseBase, c.denseSpan, c.key);
+      if (reg >= 0) {
+        c.reg = reg;
+        c.regEpoch = curEpoch;
+        c.coldLocal = false;
+        c.evictable = true;
+      }
+    }
+    if (this.#coldBytes.size) {
+      let purged = false;
+      for (const [base, entry] of [...this.#coldBytes]) {
+        if (matchReg(base, entry.span, entry.key) >= 0) {
+          this.#coldBytes.delete(base);
+          purged = true;
+        }
+      }
+      if (purged) this.#coldDenseIndex = null;
+    }
+  }
 
   /** Pass 2 sweep delay for `#evictColdDense` (ms, configurable via GEX_COLD_EVICT_MS). */
   #coldEvictMs() {
@@ -12917,19 +13072,24 @@ export class Gex {
     const now = performance.now();
     let swept = 0;
     if (!(this.#threadTid === 0 && this.#hasForked)) {
+      this.#dropPreExecModules();
+      const e = this.#shim.exports;
+      const curEpoch = e.gex_registry_epoch ? (e.gex_registry_epoch() | 0) : this.#registryEpoch;
+      if (this.#registryEpoch !== null && curEpoch !== this.#registryEpoch) {
+        this.#programStore(false);
+      }
       const sweepMs = this.#coldEvictMs();
       swept = this.#sweepColdDense(now, sweepMs);
       if (swept > 0) this.#sweepGcOwed = true;
       if (mark) {
+        this.#promoteBackfilled(e, curEpoch, b.length);
         // Pass 1: mark cold evictable dense modules not yet stashed (only on idle give-back).
         const lw = this.#lastWant;
-        const curEpoch = this.#registryEpoch;
         for (const c of this.#compiled) {
           if (!c.evictable || c.denseBase === undefined || !c.denseSpan) continue;
           const base = c.denseBase, span = c.denseSpan;
           if (this.#evictStash.has(base)) continue;
           if (lw >= base && lw < base + span) continue;
-          if (c.regEpoch !== curEpoch) continue;
           if (base + span > b.length) continue;
           let watched = false;
           if (this.#entryWatch.size) {
@@ -12938,9 +13098,16 @@ export class Gex {
             }
           }
           if (watched) continue;
-          this.#rowMemo = null;
-          const r = this.#registryRow(c.reg);
-          if (!r.len || (!r.ext && !r.ptr) || (r.ext && !this.#moduleStore)) continue;
+          if (c.coldLocal) {
+            if (!this.#coldBytes.has(base)) continue;
+          } else if (c.lazyRef) {
+            if (!c.lazyRef.inst || !c.lazyRef.mod) continue;
+          } else {
+            if (c.reg === undefined || c.regEpoch !== curEpoch) continue;
+            this.#rowMemo = null;
+            const r = this.#registryRow(c.reg);
+            if (!r.len || (!r.ext && !r.ptr) || (r.ext && !this.#moduleStore)) continue;
+          }
           const fns = new Array(span);
           for (let k = 0; k < span; k++) {
             fns[k] = b.get(base + k);
@@ -13114,6 +13281,7 @@ export class Gex {
       const count = e.gex_dense_dead_at(this.#deadSeen, 1) >>> 0;
       dead.add(base);
       this.#evictStash.delete(base);
+      if (this.#coldBytes.delete(base)) this.#coldDenseIndex = null;
       if (b) for (let i = base, end = Math.min(base + count, b.length); i < end; i++) b.set(i, stub);
     }
     const mods = new Set();
