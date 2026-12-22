@@ -20,6 +20,7 @@ import { single, sched } from "./single.mjs";
 import { logNamed, logOn, logRoutine } from "./log.mjs";
 import { frameOf } from './dgram-frames.mjs';
 import { noteFetch, fetchWaited, setFetchSay } from './fetch-note.mjs';
+import { coldStoreGet, coldStorePut, locateDense } from './cold-store.mjs';
 
 /** The longest an exec waits for the other memory flavour's runtime. */
 const OTHER_WAIT_MS = 300_000;
@@ -65,6 +66,9 @@ function shouldRelayModule(key, bytes) {
 /** Magic prefix (`"ZGX1"` LE) for deflateRaw-compressed module-store records;
  *  cannot collide with WebAssembly's `\0asm` header (`0x6d736100`). */
 const STORE_ZMAGIC = 0x3158475a;
+/** Magic prefix (`"ZGX2"` LE) for 16-byte indirect records pointing into the
+ *  cross-process deduplicated `sharedColdStore` SAB (`[magic, off, denseBase, 0]`). */
+const STORE_Z2MAGIC = 0x3258475a;
 let _nodeZlib;
 function nodeZlib() {
   if (_nodeZlib === undefined) _nodeZlib = globalThis.process?.getBuiltinModule?.('zlib') ?? null;
@@ -11602,7 +11606,23 @@ export class Gex {
       const sab = this.#moduleStore;
       if (!sab) throw new Error(`gex: registry module ${i} is in the module store, and this Worker has none`);
       const off = ext - 1;
-      if (off + 8 <= sab.byteLength && new DataView(sab, off, 4).getUint32(0, true) === STORE_ZMAGIC) {
+      const magic = off + 4 <= sab.byteLength ? new DataView(sab, off, 4).getUint32(0, true) : 0;
+      if (magic === STORE_Z2MAGIC) {
+        if (off + 16 > sab.byteLength) {
+          throw new Error(`gex: truncated ZGX2 registry module ${i} (${off}+16 > ${sab.byteLength})`);
+        }
+        if (!this.#sharedColdStore) {
+          throw new Error(`gex: registry module ${i} references sharedColdStore (ZGX2), and this Worker has none`);
+        }
+        const rdv = new DataView(sab, off, 16);
+        const sharedOff = rdv.getUint32(4, true);
+        const denseBase = rdv.getUint32(8, true);
+        out = coldStoreGet(this.#sharedColdStore, sharedOff, denseBase);
+        if (out.byteLength !== len) {
+          detachBytes(out);
+          throw new Error(`gex: ZGX2 registry module ${i} restored ${out.byteLength} bytes, expected ${len}`);
+        }
+      } else if (off + 8 <= sab.byteLength && magic === STORE_ZMAGIC) {
         const clen = new DataView(sab, off + 4, 4).getUint32(0, true);
         if (off + 8 + clen > sab.byteLength) {
           throw new Error(`gex: truncated compressed registry module ${i} (${off}+8+${clen} > ${sab.byteLength})`);
@@ -11706,24 +11726,46 @@ export class Gex {
    *  place instead of the bytes. */
   #noteExternal(bytes, key) {
     const e = this.#shim.exports;
-    if (!key || !e.gex_jit_note_external || !e.gex_jit_keeps?.() || !this.#programStore(false)) return;
+    if (!key || !e.gex_jit_note_external || !e.gex_jit_keeps?.() || !this.#programStore(false)) return null;
     let stored = bytes;
+    let sharedPut = null;
     if (bytes.length >= 256 && globalThis.process?.env?.GEX_STORE_COMPRESS !== '0') {
-      const zlib = nodeZlib();
-      if (zlib) {
-        const comp = zlib.deflateRawSync(bytes, { level: 1 });
-        if (comp.byteLength + 8 < bytes.length) {
-          const rec = new Uint8Array(comp.byteLength + 8);
-          const dv = new DataView(rec.buffer);
-          dv.setUint32(0, STORE_ZMAGIC, true);
-          dv.setUint32(4, comp.byteLength, true);
-          rec.set(comp, 8);
-          stored = rec;
+      if (this.#sharedColdStore) {
+        const loc = locateDense(bytes);
+        if (loc) {
+          const denseBase = loc.baseAt >= 0
+            ? new DataView(bytes.buffer, bytes.byteOffset + loc.baseAt, 4).getUint32(0, true)
+            : 0;
+          const put = coldStorePut(this.#sharedColdStore, bytes, loc);
+          if (put) {
+            const rec = new Uint8Array(16);
+            const dv = new DataView(rec.buffer);
+            dv.setUint32(0, STORE_Z2MAGIC, true);
+            dv.setUint32(4, put.off >>> 0, true);
+            dv.setUint32(8, denseBase >>> 0, true);
+            dv.setUint32(12, 0, true);
+            stored = rec;
+            sharedPut = put;
+          }
+        }
+      }
+      if (!sharedPut) {
+        const zlib = nodeZlib();
+        if (zlib) {
+          const comp = zlib.deflateRawSync(bytes, { level: 1 });
+          if (comp.byteLength + 8 < bytes.length) {
+            const rec = new Uint8Array(comp.byteLength + 8);
+            const dv = new DataView(rec.buffer);
+            dv.setUint32(0, STORE_ZMAGIC, true);
+            dv.setUint32(4, comp.byteLength, true);
+            rec.set(comp, 8);
+            stored = rec;
+          }
         }
       }
     }
     const off = storeAppend(this.#moduleStore, stored);
-    if (off < 0) return;
+    if (off < 0) return sharedPut;
     // Its size now and then (every 64 MiB; every MiB under
     // GEX_REGISTRY_TRACE), beside what the registry still holds in the heap.
     const trace = globalThis.GEX_REGISTRY_TRACE || globalThis.process?.env?.GEX_REGISTRY_TRACE;
@@ -11739,6 +11781,7 @@ export class Gex {
     }
     const [, a, b] = key.split(':');
     e.gex_jit_note_external(BigInt(off), bytes.length, Number(a) | 0, Number(b) | 0);
+    return sharedPut;
   }
 
   /** Mark a newly installed pure-dense registry module as cold-evictable once
@@ -11763,15 +11806,33 @@ export class Gex {
    *  single-threaded and pre-thread startup modules can also be cold-evicted. */
   #stashColdBytes(bytes, beforeLen, key, expectedDenseBase) {
     const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
-    if (!rec) return;
+    if (!rec) return null;
     if (key && !rec.key) rec.key = key;
-    if (!rec.pureDense || rec.denseBase === undefined || !(rec.denseSpan > 0)) return;
-    if (expectedDenseBase !== undefined && rec.denseBase !== expectedDenseBase) return;
-    if (denseArg(this.#opts, this.#dense) !== 1) return;
-    if (SP_CODE && single.on) return;
-    if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return;
+    if (!rec.pureDense || rec.denseBase === undefined || !(rec.denseSpan > 0)) return null;
+    if (expectedDenseBase !== undefined && rec.denseBase !== expectedDenseBase) return null;
+    if (denseArg(this.#opts, this.#dense) !== 1) return null;
+    if (SP_CODE && single.on) return null;
+    if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return null;
+    if (this.#sharedColdStore) {
+      const put = coldStorePut(this.#sharedColdStore, bytes);
+      if (put) {
+        this.#coldBytes.set(rec.denseBase, {
+          base: rec.denseBase,
+          span: rec.denseSpan,
+          sharedOff: put.off,
+          zbytes: null,
+          rawLen: bytes.length,
+          key,
+          need: rec.need,
+        });
+        this.#coldDenseIndex = null;
+        rec.coldLocal = true;
+        rec.evictable = true;
+        return put;
+      }
+    }
     const zlib = nodeZlib();
-    if (!zlib) return;
+    if (!zlib) return null;
     const comp = zlib.deflateRawSync(bytes, { level: 1 });
     // Copy out of Node's shared Buffer pool into an exact-size Uint8Array.
     const zbytes = new Uint8Array(comp.byteLength);
@@ -11779,6 +11840,7 @@ export class Gex {
     this.#coldBytes.set(rec.denseBase, {
       base: rec.denseBase,
       span: rec.denseSpan,
+      sharedOff: 0,
       zbytes,
       rawLen: bytes.length,
       key,
@@ -11787,6 +11849,7 @@ export class Gex {
     this.#coldDenseIndex = null;
     rec.coldLocal = true;
     rec.evictable = true;
+    return null;
   }
 
   /** `#installTranslation` without yielding, for the nested loops. */
@@ -12839,15 +12902,21 @@ export class Gex {
       }
       const cold = this.#findColdBytes(d);
       if (cold) {
-        const zlib = nodeZlib();
-        if (!zlib) return;
         const t0 = performance.now();
-        const inflated = zlib.inflateRawSync(cold.zbytes, { maxOutputLength: cold.rawLen });
-        if (inflated.byteLength !== cold.rawLen) {
-          throw new Error(`gex: cold module at base ${cold.base} inflated to ${inflated.byteLength} bytes, expected ${cold.rawLen}`);
+        let rawBytes;
+        if (cold.sharedOff) {
+          if (!this.#sharedColdStore) return;
+          rawBytes = coldStoreGet(this.#sharedColdStore, cold.sharedOff, cold.base);
+        } else {
+          const zlib = nodeZlib();
+          if (!zlib || !cold.zbytes) return;
+          const inflated = zlib.inflateRawSync(cold.zbytes, { maxOutputLength: cold.rawLen });
+          if (inflated.byteLength !== cold.rawLen) {
+            throw new Error(`gex: cold module at base ${cold.base} inflated to ${inflated.byteLength} bytes, expected ${cold.rawLen}`);
+          }
+          rawBytes = new Uint8Array(cold.rawLen);
+          rawBytes.set(inflated);
         }
-        const rawBytes = new Uint8Array(cold.rawLen);
-        rawBytes.set(inflated);
         const beforeLen = this.#compiled.length;
         const cached = cold.key ? this.#sharedModules.get(cold.key) : undefined;
         try {
@@ -12962,7 +13031,9 @@ export class Gex {
 
   #coldBytesTotal() {
     let total = 0;
-    for (const entry of this.#coldBytes.values()) total += entry.zbytes.byteLength;
+    for (const entry of this.#coldBytes.values()) {
+      if (entry.zbytes) total += entry.zbytes.byteLength;
+    }
     return total;
   }
 
