@@ -20,7 +20,7 @@ import { single, sched } from "./single.mjs";
 import { logNamed, logOn, logRoutine } from "./log.mjs";
 import { frameOf } from './dgram-frames.mjs';
 import { noteFetch, fetchWaited, setFetchSay } from './fetch-note.mjs';
-import { coldStoreDenseSection, coldStoreGet, coldStorePut, locateDense } from './cold-store.mjs';
+import { coldStoreDenseSection, coldStoreGet, coldStoreIsFull, coldStorePut, locateDense } from './cold-store.mjs';
 
 /** The longest an exec waits for the other memory flavour's runtime. */
 const OTHER_WAIT_MS = 300_000;
@@ -5447,33 +5447,36 @@ export class Gex {
       placeWindow: e.gex_place_window?.() ?? 1,
       image: (() => {
         const t0 = performance.now();
-        // The process's other threads out of guest code while the memory is
-        // copied, so the child's is one moment's (`gex_fork_hold`). Not in
-        // the single-thread build: its threads are fibers on this thread, so
-        // none runs during the copy, and its memory has no wait to hold one
-        // with (one parked at a safepoint is not "out", and was waited for).
-        if (!(SP_CODE && single.on)) e.gex_fork_hold?.();
-        let img;
-        let cowMemory = null;
-        let cowMemoryId = 0n;
-        try {
-          this.#dropPreExecModules();
-          e.gex_fork_copy_holds?.(pid);
-          wasm32Link = this.#wasmprogLink();
-          img = this.#processImage();
-          cowMemory = this.#forkCowMemory;
-          cowMemoryId = this.#forkCowMemoryId;
-          this.#forkCowMemory = null;
-          this.#forkCowMemoryId = 0n;
-          forkSlots = e.gex_jit_slots_total?.() ?? 0;
-          forkPages = this.#pageMap();
-          forkShared = this.#sharedMap();
           const useDenseRefs = !!this.#sharedColdStore
             && denseArg(this.#opts, this.#dense) === 1
             && adoptAfterTraps() > 0
             && !(SP_CODE && single.on)
             && globalThis.process?.env?.GEX_FORK_PURE_DENSE !== '1';
-          if (useDenseRefs) {
+          if (useDenseRefs && !coldStoreIsFull(this.#sharedColdStore)) {
+            this.#promoteDenseRefsForFork();
+          }
+          // The process's other threads out of guest code while the memory is
+          // copied, so the child's is one moment's (`gex_fork_hold`). Not in
+          // the single-thread build: its threads are fibers on this thread, so
+          // none runs during the copy, and its memory has no wait to hold one
+          // with (one parked at a safepoint is not "out", and was waited for).
+          if (!(SP_CODE && single.on)) e.gex_fork_hold?.();
+          let img;
+          let cowMemory = null;
+          let cowMemoryId = 0n;
+          try {
+            this.#dropPreExecModules();
+            e.gex_fork_copy_holds?.(pid);
+            wasm32Link = this.#wasmprogLink();
+            img = this.#processImage();
+            cowMemory = this.#forkCowMemory;
+            cowMemoryId = this.#forkCowMemoryId;
+            this.#forkCowMemory = null;
+            this.#forkCowMemoryId = 0n;
+            forkSlots = e.gex_jit_slots_total?.() ?? 0;
+            forkPages = this.#pageMap();
+            forkShared = this.#sharedMap();
+            if (useDenseRefs) {
             const refMap = new Map();
             const addPacked = (sab) => {
               if (!sab) return;
@@ -11918,7 +11921,7 @@ export class Gex {
           const denseBase = loc.baseAt >= 0
             ? new DataView(bytes.buffer, bytes.byteOffset + loc.baseAt, 4).getUint32(0, true)
             : 0;
-          const put = coldStorePut(this.#sharedColdStore, bytes, loc);
+          const put = coldStorePut(this.#sharedColdStore, bytes, loc, { forceAdmit: false });
           if (put) {
             const rec = new Uint8Array(16);
             const dv = new DataView(rec.buffer);
@@ -11996,7 +11999,9 @@ export class Gex {
     if (SP_CODE && single.on) return null;
     if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return null;
     if (this.#sharedColdStore) {
-      const put = coldStorePut(this.#sharedColdStore, bytes);
+      // Single-threaded / pre-thread modules use 2nd-sighting bloom admission
+      // so one-off daemon modules do not crowd out zygote / shared libraries.
+      const put = coldStorePut(this.#sharedColdStore, bytes, undefined, { forceAdmit: false });
       if (put) {
         this.#coldBytes.set(rec.denseBase, {
           base: rec.denseBase,
@@ -12036,22 +12041,105 @@ export class Gex {
 
   /** Record a pure-dense module's `sharedColdStore` offset in `#denseRefs` so
    *  fork children inherit compact SAB references instead of pinned Modules. */
-  #recordDenseRef(bytes, beforeLen, existingPut, expectedDenseBase) {
-    if (!this.#sharedColdStore) return;
+  #recordDenseRef(beforeLen, existingPut, expectedDenseBase) {
+    if (!this.#sharedColdStore || !existingPut || !(existingPut.denseLen > 0)) return;
     if (denseArg(this.#opts, this.#dense) !== 1) return;
     if (SP_CODE && single.on) return;
     if (globalThis.process?.env?.GEX_FORK_PURE_DENSE === '1') return;
     const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
     if (!rec || !rec.pureDense || !(rec.denseBase > 0) || !(rec.denseSpan > 0)) return;
     if (expectedDenseBase !== undefined && rec.denseBase !== expectedDenseBase) return;
-    const put = existingPut || coldStorePut(this.#sharedColdStore, bytes);
-    if (put && put.denseLen > 0) {
-      this.#denseRefs.set(rec.denseBase, {
-        base: rec.denseBase,
-        span: rec.denseSpan,
-        sharedOff: put.off >>> 0,
-        need: rec.need >>> 0,
-      });
+    this.#denseRefs.set(rec.denseBase, {
+      base: rec.denseBase >>> 0,
+      span: rec.denseSpan >>> 0,
+      sharedOff: existingPut.off >>> 0,
+      need: rec.need >>> 0,
+    });
+  }
+
+  /** Promote remaining pure-dense modules of a forking process (e.g. zygote64's
+   *  first-sighting `boot.oat` / framework modules) into `sharedColdStore` with
+   *  `forceAdmit: true` before `gex_fork_hold`, so all forked children inherit
+   *  compact `denseRefs` instead of pinned `WebAssembly.Module` objects. */
+  #promoteDenseRefsForFork() {
+    const sab = this.#sharedColdStore;
+    if (!sab || coldStoreIsFull(sab)) return;
+    const zlib = nodeZlib();
+    let coldChanged = false;
+    if (this.#coldBytes.size && zlib) {
+      for (const [base, entry] of this.#coldBytes) {
+        if (this.#deadDenseBases.has(base) || this.#denseRefs.has(base)) continue;
+        if (entry.sharedOff > 0) {
+          this.#denseRefs.set(base, {
+            base: base >>> 0,
+            span: entry.span >>> 0,
+            sharedOff: entry.sharedOff >>> 0,
+            need: (entry.need || (base + entry.span)) >>> 0,
+          });
+          continue;
+        }
+        if (!entry.zbytes) continue;
+        if (coldStoreIsFull(sab)) break;
+        try {
+          const raw = zlib.inflateRawSync(entry.zbytes);
+          const put = coldStorePut(sab, raw, undefined, { forceAdmit: true });
+          if (put && put.denseLen > 0) {
+            this.#denseRefs.set(base, {
+              base: base >>> 0,
+              span: entry.span >>> 0,
+              sharedOff: put.off >>> 0,
+              need: (entry.need || (base + entry.span)) >>> 0,
+            });
+            this.#coldBytes.set(base, {
+              base: base >>> 0,
+              span: entry.span >>> 0,
+              sharedOff: put.off >>> 0,
+              zbytes: null,
+              rawLen: entry.rawLen,
+              key: entry.key,
+              need: entry.need,
+            });
+            coldChanged = true;
+          }
+        } catch {}
+      }
+      if (coldChanged) this.#coldDenseIndex = null;
+    }
+    if (coldStoreIsFull(sab)) return;
+    const e = this.#shim?.exports;
+    if (!e) return;
+    const curEpoch = e.gex_registry_epoch ? (e.gex_registry_epoch() | 0) : this.#registryEpoch;
+    for (const c of this.#compiled) {
+      if (!c.pureDense || !(c.denseBase > 0) || !(c.denseSpan > 0) || c.lazyRef) continue;
+      if (this.#deadDenseBases.has(c.denseBase) || this.#denseRefs.has(c.denseBase)) continue;
+      if (coldStoreIsFull(sab)) break;
+      const reg = (c.reg >= 0 && c.regEpoch === curEpoch)
+        ? c.reg
+        : (e.gex_dense_owner ? e.gex_dense_owner(c.denseBase) : -1);
+      if (reg < 0) continue;
+      if (e.gex_registry_dense_n && (e.gex_registry_dense_n(reg) >>> 0) !== c.denseSpan) continue;
+      try {
+        const raw = this.#registryBytes(reg);
+        if (!raw || !raw.byteLength) continue;
+        if (this.#lastRegSharedOff > 0) {
+          this.#denseRefs.set(c.denseBase, {
+            base: c.denseBase >>> 0,
+            span: c.denseSpan >>> 0,
+            sharedOff: this.#lastRegSharedOff >>> 0,
+            need: c.need >>> 0,
+          });
+        } else {
+          const put = coldStorePut(sab, raw, undefined, { forceAdmit: true });
+          if (put && put.denseLen > 0) {
+            this.#denseRefs.set(c.denseBase, {
+              base: c.denseBase >>> 0,
+              span: c.denseSpan >>> 0,
+              sharedOff: put.off >>> 0,
+              need: c.need >>> 0,
+            });
+          }
+        }
+      } catch {}
     }
   }
 
@@ -12081,7 +12169,7 @@ export class Gex {
       const extPut = this.#noteExternal(bytes, key);
       regIdx = e.gex_jit_installed();
       const coldPut = regIdx === -2 ? this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase) : null;
-      this.#recordDenseRef(bytes, beforeLen, extPut || coldPut, expectedDenseBase);
+      this.#recordDenseRef(beforeLen, extPut || coldPut, expectedDenseBase);
     } finally {
       detachBytes(bytes);
     }
@@ -12252,7 +12340,7 @@ export class Gex {
       const extPut = this.#noteExternal(bytes, key);
       regIdx = e.gex_jit_installed();
       const coldPut = regIdx === -2 ? this.#stashColdBytes(bytes, beforeLen, key, expectedDenseBase) : null;
-      this.#recordDenseRef(bytes, beforeLen, extPut || coldPut, expectedDenseBase);
+      this.#recordDenseRef(beforeLen, extPut || coldPut, expectedDenseBase);
     } finally {
       detachBytes(bytes);
     }
@@ -13179,25 +13267,13 @@ export class Gex {
       this.#installModule(bytes, 0, 64, null, `dense-${i}`, cached, true);
       if (this.#sharedColdStore && globalThis.process?.env?.GEX_FORK_PURE_DENSE !== '1') {
         const recTmp = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
-        if (recTmp && recTmp.pureDense && recTmp.denseBase > 0 && recTmp.denseSpan > 0 && !this.#denseRefs.has(recTmp.denseBase)) {
-          if (regSharedOff) {
-            this.#denseRefs.set(recTmp.denseBase, {
-              base: recTmp.denseBase,
-              span: recTmp.denseSpan,
-              sharedOff: regSharedOff >>> 0,
-              need: recTmp.need >>> 0,
-            });
-          } else {
-            const put = coldStorePut(this.#sharedColdStore, bytes);
-            if (put && put.denseLen > 0) {
-              this.#denseRefs.set(recTmp.denseBase, {
-                base: recTmp.denseBase,
-                span: recTmp.denseSpan,
-                sharedOff: put.off >>> 0,
-                need: recTmp.need >>> 0,
-              });
-            }
-          }
+        if (recTmp && recTmp.pureDense && recTmp.denseBase > 0 && recTmp.denseSpan > 0 && !this.#denseRefs.has(recTmp.denseBase) && regSharedOff) {
+          this.#denseRefs.set(recTmp.denseBase, {
+            base: recTmp.denseBase,
+            span: recTmp.denseSpan,
+            sharedOff: regSharedOff >>> 0,
+            need: recTmp.need >>> 0,
+          });
         }
       }
     } finally {

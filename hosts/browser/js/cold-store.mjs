@@ -24,10 +24,12 @@
  */
 
 export const COLD_STORE_MAGIC = 0x53435847; // "GXCS" LE
-export const COLD_STORE_VERSION = 1;
+export const COLD_STORE_VERSION = 2;
 export const COLD_STORE_HEADER_BYTES = 64;
-export const COLD_STORE_DEFAULT_SLOTS = 131072; // 128K slots * 4B = 512 KiB
-export const COLD_STORE_DEFAULT_MAX_MB = 384;
+export const COLD_STORE_BLOOM_BYTES = 65536; // 64 KiB = 524,288 bits (2nd-sighting filter)
+export const COLD_STORE_BLOOM_MASK = (COLD_STORE_BLOOM_BYTES * 8) - 1;
+export const COLD_STORE_DEFAULT_SLOTS = 262144; // 256K slots * 4B = 1 MiB
+export const COLD_STORE_DEFAULT_MAX_MB = 512;
 export const COLD_STORE_MAX_PROBE = 64;
 
 // Header field byte offsets (64 bytes total, 8-byte aligned):
@@ -40,7 +42,9 @@ export const COLD_STORE_MAX_PROBE = 64;
 // 28..31 : Uint32  fullCount (atomic cap/grow/probe refusals)
 // 32..39 : BigInt64 savedBytes (atomic compressed payload bytes avoided on hits)
 // 40..43 : Uint32  capBytes (effective max byte cap, <= 0xfffffff8)
-// 44..63 : reserved (zero)
+// 44..47 : Uint32  seenOnce (atomic first-sighting filter skips)
+// 48..51 : Uint32  bloomBytes (size of bloom filter region at offset 64)
+// 52..63 : reserved (zero)
 const HDR_MAGIC = 0;
 const HDR_VERSION = 4;
 const HDR_CURSOR = 8;
@@ -50,6 +54,8 @@ const HDR_MISSES = 24;
 const HDR_FULL = 28;
 const HDR_SAVED = 32;
 const HDR_CAP = 40;
+const HDR_SEEN_ONCE = 44;
+const HDR_BLOOM_BYTES = 48;
 
 // Record layout at 8-byte aligned `off` (64-byte header + denseSec + payload):
 //  0..31 : Uint8[32] SHA-256 digest of canonical zero-base Wasm bytes
@@ -229,9 +235,17 @@ function writeU32LE(buf, at, val) {
   buf[at + 3] = (v >>> 24) & 0xff;
 }
 
-/** Minimum valid data start offset for a cold store with `tableSlots` slots. */
-export function coldStoreDataStart(tableSlots) {
-  return COLD_STORE_HEADER_BYTES + tableSlots * 4;
+/** Minimum valid data start offset for a cold store with `tableSlots` slots and `bloomBytes` filter. */
+export function coldStoreDataStart(tableSlots, bloomBytes = COLD_STORE_BLOOM_BYTES) {
+  return COLD_STORE_HEADER_BYTES + bloomBytes + tableSlots * 4;
+}
+
+/** Fast lock-free check for whether `sab` has reached its byte cap. */
+export function coldStoreIsFull(sab) {
+  if (!sab) return true;
+  const cap = Math.min(new DataView(sab, 0, COLD_STORE_HEADER_BYTES).getUint32(HDR_CAP, true), sab.maxByteLength, MAX_U32_CAP);
+  const cur = Number(Atomics.load(new BigInt64Array(sab, HDR_CURSOR, 1), 0));
+  return cur + REC_HEADER_BYTES >= cap;
 }
 
 /**
@@ -242,12 +256,16 @@ export function makeColdStore({
   maxBytes = COLD_STORE_DEFAULT_MAX_MB * 1024 * 1024,
   initialBytes = 4 * 1024 * 1024,
   tableSlots = COLD_STORE_DEFAULT_SLOTS,
+  bloomBytes = COLD_STORE_BLOOM_BYTES,
 } = {}) {
   if (!coldStoreSupported()) return null;
   if (!Number.isInteger(tableSlots) || tableSlots < 16 || (tableSlots & (tableSlots - 1)) !== 0) {
     throw new Error(`cold-store: tableSlots must be a power of 2 >= 16, got ${tableSlots}`);
   }
-  const dataStart = coldStoreDataStart(tableSlots);
+  if (!Number.isInteger(bloomBytes) || bloomBytes < 0 || (bloomBytes & 7) !== 0 || (bloomBytes > 0 && (bloomBytes & (bloomBytes - 1)) !== 0)) {
+    throw new Error(`cold-store: bloomBytes must be 0 or a power of 2 >= 8, got ${bloomBytes}`);
+  }
+  const dataStart = coldStoreDataStart(tableSlots, bloomBytes);
   const cap = Math.min(MAX_U32_CAP, Math.max(dataStart + 65536, (Number(maxBytes) | 0) > 0 ? Math.floor(Number(maxBytes)) : COLD_STORE_DEFAULT_MAX_MB * 1024 * 1024)) & ~7;
   const init = Math.min(cap, Math.max(dataStart + 65536, (Number(initialBytes) || 0) & ~7));
   let sab;
@@ -266,6 +284,8 @@ export function makeColdStore({
   dv.setUint32(HDR_FULL, 0, true);
   Atomics.store(new BigInt64Array(sab, HDR_SAVED, 1), 0, 0n);
   dv.setUint32(HDR_CAP, cap, true);
+  dv.setUint32(HDR_SEEN_ONCE, 0, true);
+  dv.setUint32(HDR_BLOOM_BYTES, bloomBytes, true);
   return sab;
 }
 
@@ -277,18 +297,22 @@ export function validateColdStore(sab) {
   const dv = new DataView(sab);
   const magic = dv.getUint32(HDR_MAGIC, true);
   const ver = dv.getUint32(HDR_VERSION, true);
-  if (magic !== COLD_STORE_MAGIC || ver !== COLD_STORE_VERSION) {
+  if (magic !== COLD_STORE_MAGIC || (ver !== 1 && ver !== COLD_STORE_VERSION)) {
     throw new Error(`cold-store: bad header (magic=0x${magic.toString(16)}, ver=${ver})`);
   }
   const slots = dv.getUint32(HDR_SLOTS, true);
   if (slots < 16 || (slots & (slots - 1)) !== 0) {
     throw new Error(`cold-store: invalid tableSlots ${slots}`);
   }
-  const dataStart = coldStoreDataStart(slots);
+  const bloomBytes = ver >= 2 ? dv.getUint32(HDR_BLOOM_BYTES, true) : 0;
+  if (bloomBytes > 0 && ((bloomBytes & 7) !== 0 || (bloomBytes & (bloomBytes - 1)) !== 0)) {
+    throw new Error(`cold-store: invalid bloomBytes ${bloomBytes}`);
+  }
+  const dataStart = coldStoreDataStart(slots, bloomBytes);
   if (sab.byteLength < dataStart) {
     throw new Error(`cold-store: truncated table (${sab.byteLength} < ${dataStart})`);
   }
-  return { slots, dataStart };
+  return { slots, bloomBytes, dataStart };
 }
 
 /**
@@ -353,7 +377,7 @@ function recordMatches(sab, off, digest, rawLen, baseAt, offsetImm, denseLen) {
  * Returns `{ off, clen, rawLen, baseAt, offsetImm, denseLen, hit }` or `null`
  * if `sab` is unavailable, malformed, full, or the probe limit is reached.
  */
-export function coldStorePut(sab, bytes, loc = undefined) {
+export function coldStorePut(sab, bytes, loc = undefined, { forceAdmit = true } = {}) {
   if (!sab || !(bytes instanceof Uint8Array) || !bytes.byteLength) return null;
   const zlib = getZlib();
   const crypto = getCrypto();
@@ -365,13 +389,17 @@ export function coldStorePut(sab, bytes, loc = undefined) {
   const rawLen = bytes.byteLength >>> 0;
 
   const dvHdr = new DataView(sab, 0, COLD_STORE_HEADER_BYTES);
+  const ver = dvHdr.getUint32(HDR_VERSION, true);
+  const bloomBytes = ver >= 2 ? dvHdr.getUint32(HDR_BLOOM_BYTES, true) : 0;
+  const tableOff = COLD_STORE_HEADER_BYTES + bloomBytes;
   const tableSlots = dvHdr.getUint32(HDR_SLOTS, true);
   const mask = (tableSlots - 1) >>> 0;
   const capBytes = Math.min(dvHdr.getUint32(HDR_CAP, true), sab.maxByteLength, MAX_U32_CAP);
-  const table = new Uint32Array(sab, COLD_STORE_HEADER_BYTES, tableSlots);
+  const table = new Uint32Array(sab, tableOff, tableSlots);
   const hitsArr = new Uint32Array(sab, HDR_HITS, 1);
   const missesArr = new Uint32Array(sab, HDR_MISSES, 1);
   const fullArr = new Uint32Array(sab, HDR_FULL, 1);
+  const seenOnceArr = ver >= 2 ? new Uint32Array(sab, HDR_SEEN_ONCE, 1) : null;
   const savedArr = new BigInt64Array(sab, HDR_SAVED, 1);
   const cursorArr = new BigInt64Array(sab, HDR_CURSOR, 1);
 
@@ -405,6 +433,31 @@ export function coldStorePut(sab, bytes, loc = undefined) {
         Atomics.add(hitsArr, 0, 1);
         Atomics.add(savedArr, 0, BigInt(clen));
         return { off: cur, clen, rawLen, baseAt, offsetImm, denseLen, hit: true };
+      }
+    }
+
+    // Fast-fail BEFORE deflating when the store is already at cap!
+    const curCursor = Number(Atomics.load(cursorArr, 0));
+    if (curCursor + REC_HEADER_BYTES + denseLen >= capBytes) {
+      Atomics.add(fullArr, 0, 1);
+      return null;
+    }
+
+    // Second-sighting bloom admission filter: when `!forceAdmit`, require a
+    // prior sighting before spending space and deflate CPU so single-use daemon
+    // modules do not crowd out shared libraries or fork-promoted zygote modules.
+    if (bloomBytes > 0 && !forceAdmit) {
+      const bloom = new Uint32Array(sab, COLD_STORE_HEADER_BYTES, bloomBytes >>> 2);
+      const bMask = ((bloomBytes * 8) - 1) >>> 0;
+      const b0 = readU32LE(digest, 4) & bMask;
+      const b1 = readU32LE(digest, 8) & bMask;
+      const m0 = 1 << (b0 & 31);
+      const m1 = 1 << (b1 & 31);
+      const prev0 = Atomics.or(bloom, b0 >>> 5, m0);
+      const prev1 = Atomics.or(bloom, b1 >>> 5, m1);
+      if ((prev0 & m0) === 0 || (prev1 & m1) === 0) {
+        if (seenOnceArr) Atomics.add(seenOnceArr, 0, 1);
+        return null;
       }
     }
 
@@ -587,18 +640,21 @@ export function coldStoreDenseSection(sab, off, denseBase) {
 export function coldStoreStats(sab, { scanSingleUse = false } = {}) {
   if (!sab) return null;
   const dv = new DataView(sab, 0, COLD_STORE_HEADER_BYTES);
+  const ver = dv.getUint32(HDR_VERSION, true);
+  const bloomBytes = ver >= 2 ? dv.getUint32(HDR_BLOOM_BYTES, true) : 0;
   const slots = dv.getUint32(HDR_SLOTS, true);
   const usedBytes = coldStoreUsedBytes(sab);
   const hits = Atomics.load(new Uint32Array(sab, HDR_HITS, 1), 0) >>> 0;
   const misses = Atomics.load(new Uint32Array(sab, HDR_MISSES, 1), 0) >>> 0;
   const full = Atomics.load(new Uint32Array(sab, HDR_FULL, 1), 0) >>> 0;
+  const seenOnce = ver >= 2 ? (Atomics.load(new Uint32Array(sab, HDR_SEEN_ONCE, 1), 0) >>> 0) : 0;
   const savedBytes = Number(Atomics.load(new BigInt64Array(sab, HDR_SAVED, 1), 0));
   const capBytes = dv.getUint32(HDR_CAP, true);
   let singleUseEntries = 0;
   let singleUseBytes = 0;
   let publishedBytes = 0;
   if (scanSingleUse) {
-    const table = new Uint32Array(sab, COLD_STORE_HEADER_BYTES, slots);
+    const table = new Uint32Array(sab, COLD_STORE_HEADER_BYTES + bloomBytes, slots);
     for (let i = 0; i < slots; i++) {
       const off = Atomics.load(table, i) >>> 0;
       if (!off || off + REC_HEADER_BYTES > sab.byteLength) continue;
@@ -622,6 +678,7 @@ export function coldStoreStats(sab, { scanSingleUse = false } = {}) {
     hits,
     misses,
     full,
+    seenOnce,
     savedBytes,
     singleUseEntries,
     singleUseBytes,

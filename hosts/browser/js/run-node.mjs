@@ -2101,7 +2101,7 @@ const logMemCensus = async () => {
       const ma = host.memAuditSummary;
       const cs = host.sharedColdStoreStats;
       const csStr = cs
-        ? ` coldSab=${(cs.usedBytes / 1048576).toFixed(1)}/${(cs.capBytes / 1048576).toFixed(0)}M(h=${cs.hits}/m=${cs.misses}/sav=${(cs.savedBytes / 1048576).toFixed(1)}M/f=${cs.full})`
+        ? ` coldSab=${(cs.usedBytes / 1048576).toFixed(1)}/${(cs.capBytes / 1048576).toFixed(0)}M(h=${cs.hits}/m=${cs.misses}/s1=${cs.seenOnce ?? 0}/sav=${(cs.savedBytes / 1048576).toFixed(1)}M/f=${cs.full})`
         : '';
       diagStr += `[mem-audit] rep=${ma.reported}(m=${ma.mainRep}/fk=${ma.forkedMain},t=${ma.thrRep}) `
         + `comp=${ma.compiled}(ev=${ma.evictable},pNE=${ma.pureNonEvict},nP=${ma.nonPure}) `

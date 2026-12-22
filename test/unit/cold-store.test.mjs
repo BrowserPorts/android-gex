@@ -161,6 +161,27 @@ test('same length with different digest never collides, and non-dense modules ro
   assert.equal(coldStoreDenseSection(sab, pp.off, 1), null);
 });
 
+test('second-sighting bloom admission skips single-use modules and admits on 2nd sighting', () => {
+  const sab = makeColdStore({ maxBytes: 4 * 1024 * 1024, initialBytes: 1024 * 1024, tableSlots: 1024 });
+  const w1 = makeSyntheticDenseWasm({ base: 10, salt: 99, padBytes: 1024 });
+  const w2 = makeSyntheticDenseWasm({ base: 20, salt: 99, padBytes: 1024 });
+  const w3 = makeSyntheticDenseWasm({ base: 30, salt: 99, padBytes: 1024 });
+  // 1st sighting with forceAdmit:false is skipped (0 bytes consumed in SAB).
+  const r1 = coldStorePut(sab, w1, undefined, { forceAdmit: false });
+  assert.equal(r1, null);
+  // 2nd sighting (even at a different denseBase) is admitted!
+  const r2 = coldStorePut(sab, w2, undefined, { forceAdmit: false });
+  assert.ok(r2 && r2.hit === false);
+  // 3rd sighting hits the published record directly!
+  const r3 = coldStorePut(sab, w3, undefined, { forceAdmit: false });
+  assert.ok(r3 && r3.hit === true && r3.off === r2.off);
+  assert.deepEqual(coldStoreGet(sab, r3.off, 30), w3);
+  const st = coldStoreStats(sab);
+  assert.equal(st.seenOnce, 1);
+  assert.equal(st.misses, 1);
+  assert.equal(st.hits, 1);
+});
+
 test('cap exhaustion, probe limit, and snapshot save/restore clamp cleanly', () => {
   // Small cap (512 KiB) & small table (64 slots) to exercise full + clamp + restore
   const sab = makeColdStore({ maxBytes: 512 * 1024, initialBytes: 128 * 1024, tableSlots: 64 });
