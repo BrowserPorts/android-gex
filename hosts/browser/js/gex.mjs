@@ -5263,6 +5263,8 @@ export class Gex {
     const e = this.#shim.exports;
     this.#dropPreExecModules();
     this.#hasForked = true;
+    this.#lastForkAt = performance.now();
+    this.#markOwed = false;
     if (this.#threadTid === 0 && this.#evictStash.size) {
       this.#reapDead();
       const b = this.#guest?.exports?.blocks;
@@ -9698,8 +9700,8 @@ export class Gex {
             this.#reapDead();
             didSweep = this.#evictColdDense(true);
             this.#maybeParkGc(true);
-          } else if (this.#evictStash.size || this.#sweepGcOwed) {
-            didSweep = this.#evictColdDense(false);
+          } else if (this.#evictStash.size || this.#sweepGcOwed || this.#markOwed) {
+            didSweep = this.#evictColdDense(this.#markOwed);
           }
           if (this.onMemAudit) {
             const nowA = performance.now();
@@ -9749,7 +9751,7 @@ export class Gex {
           }
           const hib = (!hibPermSkip || !hibSkipReported) ? tryHibernate() : null;
           if (hib) return hib;
-          let capMs = (this.#evictStash.size || this.#sweepGcOwed) ? this.#nextEvictSweepMs() : 0;
+          let capMs = (this.#evictStash.size || this.#sweepGcOwed || this.#markOwed) ? this.#nextEvictSweepMs() : 0;
           if (this.#threadTid !== 0 && !this.#hibernateSuppressed && !this.#usedGpu && !(this.#net && !this.#netShared)) {
             const hibMs = this.#hibernateThresholdMs();
             if (hibMs > 0) {
@@ -10532,6 +10534,8 @@ export class Gex {
     this.#lastPromoteRegCnt = -1;
     this.#lastPromoteEpoch = null;
     this.#hasForked = false;
+    this.#lastForkAt = 0;
+    this.#markOwed = false;
     this.#lastWant = 0;
     this.#sweepGcOwed = false;
     for (const k of this.#sharedModules.keys()) {
@@ -12713,7 +12717,18 @@ export class Gex {
       const lazy = this.#lazyInherited[heir];
       if (lazy && !lazy.inst) {
         lazy.inst = true;
-        await this.#installModule(lazy.mod, lazy.need, 64, null, 'inherit', null, false, lazy.denseBase);
+        const beforeLen = this.#compiled.length;
+        try {
+          await this.#installModule(lazy.mod, lazy.need, 64, null, 'inherit', null, false, lazy.denseBase);
+        } catch (err) {
+          lazy.inst = false;
+          throw err;
+        }
+        const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+        if (rec && rec.pureDense && rec.denseBase !== undefined && rec.denseSpan > 0) {
+          rec.lazyRef = lazy;
+          rec.evictable = true;
+        }
         return true;
       }
     }
@@ -12803,7 +12818,13 @@ export class Gex {
       if (lazy && !lazy.inst) {
         const t0 = performance.now();
         lazy.inst = true;
+        const beforeLen = this.#compiled.length;
         const p = this.#installModule(lazy.mod, lazy.need, 64, null, 'dense-inherit', null, true, lazy.denseBase);
+        const rec = this.#compiled.length === beforeLen + 1 ? this.#compiled[this.#compiled.length - 1] : null;
+        if (rec && rec.pureDense && rec.denseBase !== undefined && rec.denseSpan > 0) {
+          rec.lazyRef = lazy;
+          rec.evictable = true;
+        }
         p?.catch?.((err) => {
           lazy.inst = false;
           console.error(`[gex] dense-inherit install failed at base ${lazy.denseBase}: ${err?.message ?? err}`);
@@ -12918,6 +12939,22 @@ export class Gex {
   #denseRestored = 0;
   #sweepGcOwed = false;
   #lastSweepGcAt = 0;
+  #lastForkAt = 0;
+  #markOwed = false;
+
+  #forkQuietMs() {
+    const raw = globalThis.GEX_FORK_QUIET_MS ?? globalThis.process?.env?.GEX_FORK_QUIET_MS;
+    if (raw === undefined || raw === '') return 600000;
+    const ms = Number(raw);
+    return Number.isFinite(ms) && ms >= 0 ? ms : 600000;
+  }
+
+  #forkQuietRemainingMs(now = performance.now()) {
+    if (this.#threadTid !== 0 || !this.#lastForkAt) return 0;
+    const q = this.#forkQuietMs();
+    if (q <= 0) return 0;
+    return Math.max(0, q - (now - this.#lastForkAt));
+  }
 
   #coldBytesTotal() {
     let total = 0;
@@ -13003,12 +13040,13 @@ export class Gex {
     return ms > 0 && Number.isFinite(ms) ? ms : 60000;
   }
 
-  /** Milliseconds until the next eviction sweep or owed post-sweep GC. */
+  /** Milliseconds until the next eviction sweep, fork-quiet mark, or owed post-sweep GC. */
   #nextEvictSweepMs() {
     if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
     const now = performance.now();
     let best = Infinity;
-    if (!(this.#threadTid === 0 && this.#hasForked)) {
+    const qRem = this.#forkQuietRemainingMs(now);
+    if (qRem <= 0) {
       let oldest = Infinity;
       for (const st of this.#evictStash.values()) {
         if (st.markedAt < oldest) oldest = st.markedAt;
@@ -13017,6 +13055,9 @@ export class Gex {
         const rem = this.#coldEvictMs() - (now - oldest);
         best = Math.min(best, rem <= 0 ? 1000 : Math.ceil(rem));
       }
+    }
+    if (this.#markOwed) {
+      best = Math.min(best, qRem <= 0 ? 100 : Math.ceil(qRem));
     }
     if (this.#sweepGcOwed) {
       const remGc = 5000 - (now - this.#lastSweepGcAt);
@@ -13042,7 +13083,8 @@ export class Gex {
     this.#compiled = this.#compiled.filter((c) => {
       if (!c.evictable || c.denseBase === undefined || !sweptBases.has(c.denseBase)) return true;
       swept++;
-      if (c.mod) sweptMods.add(c.mod);
+      if (c.lazyRef) c.lazyRef.inst = false;
+      if (c.mod && !c.lazyRef) sweptMods.add(c.mod);
       return false;
     });
     for (const k of sweptKeys) this.#sharedModules.delete(k);
@@ -13055,8 +13097,8 @@ export class Gex {
     return swept;
   }
 
-  /** Two-pass second-chance eviction of cold pure-dense registry modules on
-   *  idle Workers (thread Workers, and non-forking main threads). Pass 1
+  /** Two-pass second-chance eviction of cold pure-dense modules on idle Workers
+   *  (thread Workers, and main threads outside active fork quiet time). Pass 1
    *  stashes `blocks` entries and resets them to the miss stub (a re-miss
    *  restores in microseconds with no compile/instantiate); Pass 2 drops
    *  stashed modules untouched for >= `#coldEvictMs()` so V8 frees their
@@ -13071,7 +13113,11 @@ export class Gex {
     const stub = b.get(0);
     const now = performance.now();
     let swept = 0;
-    if (!(this.#threadTid === 0 && this.#hasForked)) {
+    const quietRem = this.#forkQuietRemainingMs(now);
+    if (quietRem > 0) {
+      if (mark) this.#markOwed = true;
+    } else {
+      if (mark) this.#markOwed = false;
       this.#dropPreExecModules();
       const e = this.#shim.exports;
       const curEpoch = e.gex_registry_epoch ? (e.gex_registry_epoch() | 0) : this.#registryEpoch;
