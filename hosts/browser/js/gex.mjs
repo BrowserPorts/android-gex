@@ -9919,6 +9919,7 @@ export class Gex {
                 coldCnt: this.#coldBytes.size,
                 coldKiB: Math.round(this.#coldBytesTotal() / 1024),
                 coldRefills: this.#denseColdRefills,
+                fillMs: Math.round(this.#denseFillMs),
               });
             }
           }

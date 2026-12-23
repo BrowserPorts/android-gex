@@ -1267,7 +1267,7 @@ export class ProcessHost {
       lazyInh: 0, lazyInst: 0, shared: 0,
       regCnt: 0, regHeapM: 0, regExtM: 0, blocks: 0,
       compiles: 0, unitHits: 0, withStore: 0,
-      coldCnt: 0, coldKiB: 0, coldRefills: 0,
+      coldCnt: 0, coldKiB: 0, coldRefills: 0, fillMs: 0,
     };
     const seenProcs = new Set();
     const byWorker = [];
@@ -1296,6 +1296,7 @@ export class ProcessHost {
       agg.coldCnt += s.coldCnt ?? 0;
       agg.coldKiB += s.coldKiB ?? 0;
       agg.coldRefills += s.coldRefills ?? 0;
+      agg.fillMs += s.fillMs ?? 0;
       const proc = String(k).split(':')[0];
       if (!seenProcs.has(proc)) {
         seenProcs.add(proc);
@@ -1323,6 +1324,10 @@ export class ProcessHost {
         }
       }
     }
+    const topEv = byWorker
+      .filter((w) => (w.evicted ?? 0) > 0)
+      .sort((a, b) => (b.evicted - a.evicted) || ((b.fillMs ?? 0) - (a.fillMs ?? 0)))
+      .slice(0, 8);
     return {
       ...agg,
       procLazyProcs,
@@ -1331,6 +1336,7 @@ export class ProcessHost {
       procRefProcs,
       procRefEntries,
       top: byWorker.slice(0, 8),
+      topEv,
     };
   }
 

@@ -2109,10 +2109,14 @@ const logMemCensus = async () => {
         + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) refLazy=${ma.procRefProcs ?? 0}/${ma.procRefEntries ?? 0} `
         + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
         + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills})${csStr} `
-        + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits}\n`;
+        + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits} fillMs=${ma.fillMs ?? 0}\n`;
       if (ma.top.length) {
         const topW = ma.top.map((w) => `${w.k}(f${w.forked}:c${w.compiled}[e${w.evictable}/p${w.pureNonEvict}/n${w.nonPure}],st${w.stashed}/ev${w.evicted},lz${w.lazyInh},sh${w.shared},r${w.regCnt}/${w.regHeapM}h+${w.regExtM}x)`).join(' ');
         diagStr += `[mem-audit] topW: ${topW}\n`;
+      }
+      if (ma.topEv?.length) {
+        const topEv = ma.topEv.map((w) => `${w.k}(ev${w.evicted}/rst${w.restored}/fm${w.fillMs ?? 0}ms/c${w.compiled}/st${w.stashed})`).join(' ');
+        diagStr += `[mem-audit] topEv: ${topEv}\n`;
       }
     }
     process.stderr.write(
