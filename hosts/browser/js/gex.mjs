@@ -9881,8 +9881,8 @@ export class Gex {
             this.#reapDead();
             didSweep = this.#evictColdDense(true);
             this.#maybeParkGc(true);
-          } else if (this.#evictStash.size || this.#sweepGcOwed || this.#markOwed) {
-            didSweep = this.#evictColdDense(this.#markOwed);
+          } else if (this.#evictStash.size || this.#sweepGcOwed || (this.#markOwed && synthGaveBack)) {
+            didSweep = this.#evictColdDense(this.#markOwed && synthGaveBack);
           }
           if (this.onMemAudit) {
             const nowA = performance.now();
@@ -9932,7 +9932,7 @@ export class Gex {
           }
           const hib = (!hibPermSkip || !hibSkipReported) ? tryHibernate() : null;
           if (hib) return hib;
-          let capMs = (this.#evictStash.size || this.#sweepGcOwed || this.#markOwed) ? this.#nextEvictSweepMs() : 0;
+          let capMs = (this.#evictStash.size || this.#sweepGcOwed || (this.#markOwed && synthGaveBack)) ? this.#nextEvictSweepMs(synthGaveBack) : 0;
           if (this.#threadTid !== 0 && !this.#hibernateSuppressed && !this.#usedGpu && !(this.#net && !this.#netShared)) {
             const hibMs = this.#hibernateThresholdMs();
             if (hibMs > 0) {
@@ -10717,6 +10717,8 @@ export class Gex {
     this.#evictStash.clear();
     this.#stashBases = null;
     this.#stashDueAt = Infinity;
+    this.#lastEvictMarkAt = -Infinity;
+    this.#sweptOnce.clear();
     this.#coldBytes.clear();
     this.#coldDenseIndex = null;
     this.#lastPromoteRegCnt = -1;
@@ -13339,6 +13341,10 @@ export class Gex {
   #stashBases = null;
   /** Earliest `dueAt` across `#evictStash` (`Infinity` when empty). */
   #stashDueAt = Infinity;
+  /** Timestamp of the last Pass 1 mark that stashed >= 1 module (`-Infinity` initially). */
+  #lastEvictMarkAt = -Infinity;
+  /** Dense bases swept at least once; returning modules get a 4x sweep delay. */
+  #sweptOnce = new Set();
   /** Compressed local byte store for pure-dense `regIdx === -2` / rowless modules:
    *  `denseBase -> { base, span, zbytes, rawLen, key, need }`. */
   #coldBytes = new Map();
@@ -13468,8 +13474,18 @@ export class Gex {
     return st && d < at + st.span ? at : 0;
   }
 
-  /** Milliseconds until the next eviction sweep, fork-quiet mark, or owed post-sweep GC. */
-  #nextEvictSweepMs() {
+  /** Pass 1 mark cooldown (ms, configurable via GEX_COLD_MARK_MS, default clamp(sweep/4, 50..60000)). */
+  #coldMarkCooldownMs(sweepMs = this.#coldEvictMs()) {
+    const raw = globalThis.GEX_COLD_MARK_MS ?? globalThis.process?.env?.GEX_COLD_MARK_MS;
+    if (raw !== undefined && raw !== '') {
+      const ms = Number(raw);
+      if (Number.isFinite(ms) && ms >= 0) return ms;
+    }
+    return Math.min(60000, Math.max(50, Math.floor(sweepMs / 4)));
+  }
+
+  /** Milliseconds until the next eviction sweep, owed mark, or owed post-sweep GC. */
+  #nextEvictSweepMs(allowMark = true) {
     if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return 0;
     if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
     const now = performance.now();
@@ -13479,8 +13495,10 @@ export class Gex {
       const rem = this.#stashDueAt - now;
       best = Math.min(best, rem <= 0 ? 1000 : Math.ceil(rem));
     }
-    if (this.#markOwed) {
-      best = Math.min(best, qRem <= 0 ? 100 : Math.ceil(qRem));
+    if (this.#markOwed && allowMark) {
+      const coolRem = Math.max(0, (this.#lastEvictMarkAt + this.#coldMarkCooldownMs()) - now);
+      const wait = Math.max(qRem, coolRem);
+      best = Math.min(best, wait <= 0 ? 100 : Math.ceil(wait));
     }
     if (this.#sweepGcOwed) {
       const remGc = 5000 - (now - this.#lastSweepGcAt);
@@ -13503,6 +13521,7 @@ export class Gex {
       }
       this.#evictStash.delete(base);
       sweptBases.add(base);
+      this.#sweptOnce.add(base);
       if (st.key) sweptKeys.add(st.key);
     }
     this.#stashDueAt = nextDue;
@@ -13547,7 +13566,6 @@ export class Gex {
     if (quietRem > 0) {
       if (mark) this.#markOwed = true;
     } else {
-      if (mark) this.#markOwed = false;
       this.#dropPreExecModules();
       const e = this.#shim.exports;
       const curEpoch = e.gex_registry_epoch ? (e.gex_registry_epoch() | 0) : this.#registryEpoch;
@@ -13557,6 +13575,14 @@ export class Gex {
       const sweepMs = this.#coldEvictMs();
       swept = this.#sweepColdDense(now);
       if (swept > 0) this.#sweepGcOwed = true;
+      if (mark) {
+        if (now < this.#lastEvictMarkAt + this.#coldMarkCooldownMs(sweepMs)) {
+          this.#markOwed = true;
+          mark = false;
+        } else {
+          this.#markOwed = false;
+        }
+      }
       if (mark) {
         this.#promoteBackfilled(e, curEpoch, b.length);
         // Pass 1: mark cold evictable dense modules not yet stashed (only on idle give-back).
@@ -13592,12 +13618,15 @@ export class Gex {
             fns[k] = b.get(base + k);
             b.set(base + k, stub);
           }
-          const dueAt = now + sweepMs;
+          const dueAt = now + sweepMs * (this.#sweptOnce.has(base) ? 4 : 1);
           this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now, dueAt });
           if (dueAt < this.#stashDueAt) this.#stashDueAt = dueAt;
           stashedNow++;
         }
-        if (stashedNow > 0) this.#stashBases = null;
+        if (stashedNow > 0) {
+          this.#lastEvictMarkAt = now;
+          this.#stashBases = null;
+        }
       }
     }
     if (this.#sweepGcOwed && now - this.#lastSweepGcAt >= 5000
@@ -13765,6 +13794,7 @@ export class Gex {
       dead.add(base);
       this.#deadDenseBases.add(base);
       this.#evictStash.delete(base);
+      this.#sweptOnce.delete(base);
       if (!this.#evictStash.size) {
         this.#stashBases = null;
         this.#stashDueAt = Infinity;
@@ -13941,6 +13971,96 @@ export class Gex {
         g.#refSet(T, (at << 8) | 1, g.#entryOf(two));
         check('the watch comes off', !g.#entryWatch.has(at) && blocks.get(at) === g.#entryOf(two));
         return fails;
+      };
+    }
+    if (globalThis.process?.env?.GEX_TEST_COLD_EVICT) {
+      Gex.testColdEvictHarness = (tableSlots = 64) => {
+        const g = new Gex();
+        const blocks = new WebAssembly.Table({ element: 'anyfunc', initial: tableSlots });
+        // Minimal wasm module with 1 exported function `(func (export "f"))`.
+        const tinyWasm = new Uint8Array([
+          0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0,
+          3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 4, 1, 2, 0, 11,
+        ]);
+        const stub = new WebAssembly.Instance(new WebAssembly.Module(tinyWasm)).exports.f;
+        for (let i = 0; i < tableSlots; i++) blocks.set(i, stub);
+        let deadList = [];
+        let wantSlot = 0;
+        let execEpoch = 0;
+        g.#dense = true;
+        g.#opts = { dense: 1 };
+        g.#guest = { exports: { blocks } };
+        g.#shim = {
+          exports: {
+            gex_dense_want: () => wantSlot,
+            gex_dense_owner: () => -1,
+            gex_dense_dead_len: () => deadList.length,
+            gex_dense_dead_at: (idx, field) => (field === 0 ? deadList[idx][0] : deadList[idx][1]),
+            gex_registry_epoch: () => 0,
+            gex_committed_exec_gen: () => execEpoch,
+          },
+        };
+        g.#execGen = 0;
+        return {
+          stub,
+          blocks,
+          installColdLocal(base, span, key = `cold:${base}`) {
+            const mod = new WebAssembly.Module(tinyWasm);
+            const inst = new WebAssembly.Instance(mod);
+            const fn = inst.exports.f;
+            for (let k = 0; k < span; k++) blocks.set(base + k, fn);
+            g.#coldBytes.set(base, { base, span, sharedOff: 0, zbytes: new Uint8Array([1]), rawLen: 1, key, need: base + span });
+            g.#compiled.push({ mod, need: base + span, denseBase: base, denseSpan: span, pureDense: true, coldLocal: true, evictable: true, key });
+            g.#sharedModules.set(key, mod);
+            return { mod, fn };
+          },
+          evict(mark = true) { return g.#evictColdDense(mark); },
+          findStashed(d) { return g.#findStashed(d); },
+          restoreSlot(d) {
+            wantSlot = d;
+            g.#denseCatchUp();
+            wantSlot = 0;
+          },
+          clearLastWant() { g.#lastWant = 0; },
+          reap(base, span) {
+            deadList.push([base, span]);
+            g.#reapDead();
+          },
+          simulateForkStart() {
+            g.#hasForked = true;
+            g.#lastForkAt = performance.now();
+            g.#markOwed = false;
+            if (g.#threadTid === 0 && g.#evictStash.size) {
+              g.#reapDead();
+              for (const [base, st] of g.#evictStash) {
+                if (base + st.fns.length <= blocks.length) {
+                  for (let k = 0; k < st.fns.length; k++) blocks.set(base + k, st.fns[k]);
+                  g.#denseRestored++;
+                }
+              }
+              g.#evictStash.clear();
+              g.#stashBases = null;
+              g.#stashDueAt = Infinity;
+            }
+          },
+          simulateExec() {
+            execEpoch++;
+            g.#dropPreExecModules();
+          },
+          nextSweepMs(allowMark = true) { return g.#nextEvictSweepMs(allowMark); },
+          stats() {
+            return {
+              compiled: g.#compiled.length,
+              stashed: g.#evictStash.size,
+              evicted: g.#denseEvicted,
+              restored: g.#denseRestored,
+              markOwed: g.#markOwed,
+              sweptOnce: g.#sweptOnce.size,
+              stashDueAt: g.#stashDueAt,
+              shared: g.#sharedModules.size,
+            };
+          },
+        };
       };
     }
   }
