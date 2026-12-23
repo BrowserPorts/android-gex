@@ -5408,6 +5408,8 @@ export class Gex {
         }
       }
       this.#evictStash.clear();
+      this.#stashBases = null;
+      this.#stashDueAt = Infinity;
     }
     let wasm32Link = null;
     let forkSlots = 0;
@@ -10713,6 +10715,8 @@ export class Gex {
     this.#lazySentGen = -1;
     this.#compiled = [];
     this.#evictStash.clear();
+    this.#stashBases = null;
+    this.#stashDueAt = Infinity;
     this.#coldBytes.clear();
     this.#coldDenseIndex = null;
     this.#lastPromoteRegCnt = -1;
@@ -13162,14 +13166,18 @@ export class Gex {
     this.#lastWant = d;
     this.#denseAsks++;
     if (this.#evictStash.size) {
-      const b = this.#guest?.exports?.blocks;
-      for (const [base, st] of this.#evictStash) {
-        if (d >= base && d < base + st.span) {
-          if (b) for (let k = 0; k < st.fns.length; k++) b.set(base + k, st.fns[k]);
-          this.#evictStash.delete(base);
-          this.#denseRestored++;
-          return;
+      const base = this.#findStashed(d);
+      if (base) {
+        const st = this.#evictStash.get(base);
+        const b = this.#guest?.exports?.blocks;
+        if (b) for (let k = 0; k < st.fns.length; k++) b.set(base + k, st.fns[k]);
+        this.#evictStash.delete(base);
+        if (!this.#evictStash.size) {
+          this.#stashBases = null;
+          this.#stashDueAt = Infinity;
         }
+        this.#denseRestored++;
+        return;
       }
     }
     const i = e.gex_dense_owner(d);
@@ -13325,8 +13333,12 @@ export class Gex {
   #denseAsks = 0;
   /** Last `gex_dense_want()` index seen here (protects `TRIED` from eviction). */
   #lastWant = 0;
-  /** Second-chance cold dense eviction stash: `denseBase -> { span, fns, key, markedAt }`. */
+  /** Second-chance cold dense eviction stash: `denseBase -> { span, fns, key, markedAt, dueAt }`. */
   #evictStash = new Map();
+  /** Sorted numeric dense bases of `#evictStash` for O(log N) lookup (never retains entries). */
+  #stashBases = null;
+  /** Earliest `dueAt` across `#evictStash` (`Infinity` when empty). */
+  #stashDueAt = Infinity;
   /** Compressed local byte store for pure-dense `regIdx === -2` / rowless modules:
    *  `denseBase -> { base, span, zbytes, rawLen, key, need }`. */
   #coldBytes = new Map();
@@ -13442,21 +13454,30 @@ export class Gex {
     return ms > 0 && Number.isFinite(ms) ? ms : 60000;
   }
 
+  /** O(log N) lookup for a stashed dense base covering slot `d` (0 if none). */
+  #findStashed(d) {
+    const stash = this.#evictStash;
+    if (!stash.size) return 0;
+    const idx = this.#stashBases ??= Uint32Array.from(stash.keys()).sort();
+    let lo = 0, hi = idx.length - 1, at = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (idx[mid] <= d) { at = idx[mid]; lo = mid + 1; } else hi = mid - 1;
+    }
+    const st = at ? stash.get(at) : undefined;
+    return st && d < at + st.span ? at : 0;
+  }
+
   /** Milliseconds until the next eviction sweep, fork-quiet mark, or owed post-sweep GC. */
   #nextEvictSweepMs() {
+    if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return 0;
     if (this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return 0;
     const now = performance.now();
     let best = Infinity;
     const qRem = this.#forkQuietRemainingMs(now);
-    if (qRem <= 0) {
-      let oldest = Infinity;
-      for (const st of this.#evictStash.values()) {
-        if (st.markedAt < oldest) oldest = st.markedAt;
-      }
-      if (Number.isFinite(oldest)) {
-        const rem = this.#coldEvictMs() - (now - oldest);
-        best = Math.min(best, rem <= 0 ? 1000 : Math.ceil(rem));
-      }
+    if (qRem <= 0 && this.#evictStash.size && Number.isFinite(this.#stashDueAt)) {
+      const rem = this.#stashDueAt - now;
+      best = Math.min(best, rem <= 0 ? 1000 : Math.ceil(rem));
     }
     if (this.#markOwed) {
       best = Math.min(best, qRem <= 0 ? 100 : Math.ceil(qRem));
@@ -13470,15 +13491,22 @@ export class Gex {
 
   /** Execute Pass 2 sweep in its own stack frame so `sweptMods` is out of
    *  scope before `globalThis.gc()` runs. */
-  #sweepColdDense(now, sweepMs) {
+  #sweepColdDense(now) {
+    if (!this.#evictStash.size || now < this.#stashDueAt) return 0;
     const sweptBases = new Set();
     const sweptKeys = new Set();
+    let nextDue = Infinity;
     for (const [base, st] of this.#evictStash) {
-      if (now - st.markedAt < sweepMs) continue;
+      if (now < st.dueAt) {
+        if (st.dueAt < nextDue) nextDue = st.dueAt;
+        continue;
+      }
       this.#evictStash.delete(base);
       sweptBases.add(base);
       if (st.key) sweptKeys.add(st.key);
     }
+    this.#stashDueAt = nextDue;
+    if (!this.#evictStash.size) this.#stashBases = null;
     if (!sweptBases.size) return 0;
     let swept = 0;
     const sweptMods = new Set();
@@ -13527,12 +13555,13 @@ export class Gex {
         this.#programStore(false);
       }
       const sweepMs = this.#coldEvictMs();
-      swept = this.#sweepColdDense(now, sweepMs);
+      swept = this.#sweepColdDense(now);
       if (swept > 0) this.#sweepGcOwed = true;
       if (mark) {
         this.#promoteBackfilled(e, curEpoch, b.length);
         // Pass 1: mark cold evictable dense modules not yet stashed (only on idle give-back).
         const lw = this.#lastWant;
+        let stashedNow = 0;
         for (const c of this.#compiled) {
           if (!c.evictable || c.denseBase === undefined || !c.denseSpan) continue;
           const base = c.denseBase, span = c.denseSpan;
@@ -13563,8 +13592,12 @@ export class Gex {
             fns[k] = b.get(base + k);
             b.set(base + k, stub);
           }
-          this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now });
+          const dueAt = now + sweepMs;
+          this.#evictStash.set(base, { span, fns, key: c.key, markedAt: now, dueAt });
+          if (dueAt < this.#stashDueAt) this.#stashDueAt = dueAt;
+          stashedNow++;
         }
+        if (stashedNow > 0) this.#stashBases = null;
       }
     }
     if (this.#sweepGcOwed && now - this.#lastSweepGcAt >= 5000
@@ -13732,6 +13765,10 @@ export class Gex {
       dead.add(base);
       this.#deadDenseBases.add(base);
       this.#evictStash.delete(base);
+      if (!this.#evictStash.size) {
+        this.#stashBases = null;
+        this.#stashDueAt = Infinity;
+      }
       this.#denseRefs.delete(base);
       if (this.#coldBytes.delete(base)) this.#coldDenseIndex = null;
       if (b) for (let i = base, end = Math.min(base + count, b.length); i < end; i++) b.set(i, stub);
