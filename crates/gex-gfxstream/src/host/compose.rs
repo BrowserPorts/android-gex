@@ -347,8 +347,8 @@ impl Renderer {
             gfx_log!("[gex] gfxstream: composing into color buffer {}, which is not there", req.target);
             return false;
         };
-        let (tw, th, ttex, target_imaged) = (target.width as i32, target.height as i32, target.tex, target.imaged);
-        if skip_hint && !target_imaged {
+        let (tw, th, ttex) = (target.width as i32, target.height as i32, target.tex);
+        if skip_hint {
             // Ensure drawer creation succeeds before eliding so live failure
             // (returning false without posting) is preserved identically.
             if self.drawer.is_none() {

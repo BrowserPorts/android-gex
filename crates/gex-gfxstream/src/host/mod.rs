@@ -378,6 +378,9 @@ pub struct Thread {
     pub puid: u64,
     /// A malformed stream stops being read.
     pub broken: Option<crate::Malformed>,
+    /// Cached copy of current context's `sticky_finish` flag (updated in
+    /// `rebind`, `make_current`, and `rcBind*`/`rcCreateClientImage`).
+    pub(super) sticky_ctx: bool,
 }
 
 /// A string answer as renderControl gives one: its length with the NUL, or
@@ -410,7 +413,7 @@ impl Thread {
             r.threads += 1;
             r.threads
         };
-        Thread { renderer, id, context: 0, draw: 0, read: 0, flags_left: 4, pending: Vec::new(), puid: 0, broken: None }
+        Thread { renderer, id, context: 0, draw: 0, read: 0, flags_left: 4, pending: Vec::new(), puid: 0, broken: None, sticky_ctx: false }
     }
 
     /// Whose what this thread makes is.
@@ -424,8 +427,9 @@ impl Thread {
 
     /// The host thread feeding this stream has the stream's context current,
     /// or none: a host thread may serve more than one stream.
-    fn rebind(&self) {
+    fn rebind(&mut self) {
         let mut r = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
+        self.sticky_ctx = r.is_context_sticky(self.context);
         let want = r.objects.contexts.get(&self.context).map(|c| c.egl).unwrap_or(std::ptr::null_mut());
         let surf = |h: u32| r.objects.windows.get(&h).map(|w| w.surface).unwrap_or(std::ptr::null_mut());
         let (draw, read) = (surf(self.draw), surf(self.read));
@@ -506,6 +510,7 @@ impl Thread {
         self.context = context;
         self.draw = draw;
         self.read = read;
+        self.sticky_ctx = r.is_context_sticky(context);
         true
     }
 
@@ -790,6 +795,7 @@ impl Thread {
                 if ctx_arg != 0 {
                     r.mark_context_sticky(ctx_arg);
                 }
+                self.sticky_ctx = true;
                 reply(&[], r.create_image(ctx_arg, v(1) as u32, v(2) as u32, owner) as u64)
             }
             "rcDestroyClientImage" => reply(&[], r.destroy_image(v(0) as u32) as u64),
@@ -969,11 +975,13 @@ impl Thread {
             }
             "rcBindTexture" => {
                 r.mark_context_sticky(self.context);
+                self.sticky_ctx = true;
                 r.bind_color_buffer(v(0) as u32, false);
                 none
             }
             "rcBindRenderbuffer" => {
                 r.mark_context_sticky(self.context);
+                self.sticky_ctx = true;
                 r.bind_color_buffer(v(0) as u32, true);
                 none
             }
@@ -1311,6 +1319,35 @@ impl Renderer {
         }
         if let Some(c) = self.objects.contexts.get_mut(&ctx_handle) {
             c.sticky_finish = true;
+        }
+    }
+
+    pub(super) fn is_context_sticky(&self, ctx_handle: u32) -> bool {
+        if ctx_handle == 0 {
+            return false;
+        }
+        self.objects
+            .contexts
+            .get(&ctx_handle)
+            .is_some_and(|c| c.sticky_finish)
+    }
+
+    /// Runtime safety barrier: if any sticky (EGLImage-using or share-group)
+    /// context executes a GLES call while any imaged ColorBuffer is `stale`,
+    /// flag divergence so replay automatically falls back to full mode.
+    pub(super) fn check_no_stale_imaged_cbs(&mut self) {
+        if self.replay_fast.is_none() {
+            return;
+        }
+        if let Some((&bad, _)) = self
+            .objects
+            .color_buffers
+            .iter()
+            .find(|(_, cb)| cb.imaged && cb.stale)
+        {
+            self.note_replay_divergence(format!(
+                "sticky context executed GLES call while imaged color buffer {bad} was stale"
+            ));
         }
     }
 

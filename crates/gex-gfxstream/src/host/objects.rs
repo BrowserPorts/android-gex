@@ -360,14 +360,14 @@ impl Renderer {
         if win_w == 0 || win_h == 0 || cb.width != win_w || cb.height != win_h {
             return -1;
         }
-        let (cb_imaged, cb_image_null) = (cb.imaged, cb.image.is_null());
+        let cb_image_null = cb.image.is_null();
         let Some(ctx) = self.objects.contexts.get(&win_ctx) else {
             return -1;
         };
         let (ctx_egl, ctx_es3) = (ctx.egl, ctx.version > GLES_API_2);
         let was = Binding::current(self.display);
         let switch = !was.is(ctx_egl, win_surf, win_surf);
-        if skip_hint && !cb_imaged && !switch {
+        if skip_hint && !switch {
             if !cb_image_null {
                 dry_blit_from_read_buffer(self.fns(), ctx_es3);
             }

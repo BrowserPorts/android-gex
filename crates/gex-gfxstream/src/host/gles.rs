@@ -210,6 +210,10 @@ fn word(v: u64) -> isize {
 impl Thread {
     /// One OpenGL ES call: its answer (or a resumable fence block), if it has one.
     pub(super) fn gles_step(&mut self, call: &Call<'_>, entry: &'static Entry, resumable: bool, timed_out: bool) -> RunOutcome {
+        if self.sticky_ctx {
+            let mut r = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
+            r.check_no_stale_imaged_cbs();
+        }
         if let Some(a) = self.gles_by_hand(call, entry, resumable, timed_out) {
             return a;
         }

@@ -1462,6 +1462,8 @@ fn flush_replay_batch(
 }
 
 struct ScanOpcodes {
+    create_ctx: u32,
+    create_img: u32,
     set_win_cb: u32,
     destroy_win: u32,
     flush_sync: u32,
@@ -1491,6 +1493,8 @@ fn scan_opcodes() -> &'static ScanOpcodes {
                 .unwrap_or(u32::MAX)
         };
         ScanOpcodes {
+            create_ctx: rc("rcCreateContext"),
+            create_img: rc("rcCreateClientImage"),
             set_win_cb: rc("rcSetWindowColorBuffer"),
             destroy_win: rc("rcDestroyWindowSurface"),
             flush_sync: rc("rcFlushWindowColorBuffer"),
@@ -1522,6 +1526,9 @@ enum ScanEvent {
         cb: u32,
     },
     ReadCb(u32),
+    /// A sticky (EGLImage-using or share-group) pipe executed a GLES call;
+    /// conservatively treat all imaged ColorBuffers as live at this point.
+    UseImagedCbs,
 }
 
 fn parse_compose_target_and_layers(buf: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
@@ -1566,7 +1573,9 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
     let ops = scan_opcodes();
     let mut pipes: HashMap<u32, (usize, Vec<u8>)> = HashMap::new();
     let mut win_cb: HashMap<u32, u32> = HashMap::new();
-    let mut pinned_cbs: HashSet<u32> = HashSet::new();
+    let mut imaged_cbs: HashSet<u32> = HashSet::new();
+    let mut sticky_pipes: HashSet<u32> = HashSet::new();
+    let mut any_shared_ctx = false;
     let mut events: Vec<ScanEvent> = Vec::new();
     let mut compose_seq = 0usize;
     let mut flush_seq = 0usize;
@@ -1616,7 +1625,14 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                             break;
                         }
                         let pkt = &pending[at..at + pkt_len];
-                        if opcode == ops.set_win_cb {
+                        if opcode == ops.create_ctx {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            if matches!(call.args.get(1), Some(gex_gfxstream::Arg::Value(share)) if *share != 0) {
+                                any_shared_ctx = true;
+                            }
+                        } else if opcode == ops.create_img {
+                            sticky_pipes.insert(handle);
+                        } else if opcode == ops.set_win_cb {
                             let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
                             if let (Some(gex_gfxstream::Arg::Value(win)), Some(gex_gfxstream::Arg::Value(cb))) = (call.args.first(), call.args.get(1)) {
                                 win_cb.insert(*win as u32, *cb as u32);
@@ -1628,8 +1644,11 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                             }
                         } else if opcode == ops.bind_tex || opcode == ops.bind_rb {
                             let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            sticky_pipes.insert(handle);
                             if let Some(gex_gfxstream::Arg::Value(cb)) = call.args.first() {
-                                pinned_cbs.insert(*cb as u32);
+                                let cb = *cb as u32;
+                                imaged_cbs.insert(cb);
+                                events.push(ScanEvent::ReadCb(cb));
                             }
                         } else if opcode == ops.read_cb || opcode == ops.read_cb_dma || opcode == ops.update_cb || opcode == ops.update_cb_dma {
                             let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
@@ -1668,8 +1687,17 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                                 _ => 0,
                             };
                             events.push(ScanEvent::Flush { seq, cb });
-                        } else if gex_gfxstream::entry(opcode).is_none() {
-                            return None;
+                        } else {
+                            let Some((api, _)) = gex_gfxstream::entry(opcode) else {
+                                return None;
+                            };
+                            if api.name != "renderControl"
+                                && !imaged_cbs.is_empty()
+                                && (any_shared_ctx || sticky_pipes.contains(&handle))
+                                && !matches!(events.last(), Some(ScanEvent::UseImagedCbs))
+                            {
+                                events.push(ScanEvent::UseImagedCbs);
+                            }
                         }
                         at += pkt_len;
                     }
@@ -1727,8 +1755,13 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
             ScanEvent::ReadCb(cb) => {
                 overwritten_cbs.remove(cb);
             }
+            ScanEvent::UseImagedCbs => {
+                for cb in &imaged_cbs {
+                    overwritten_cbs.remove(cb);
+                }
+            }
             ScanEvent::Compose { seq, valid_display0, target, layers } => {
-                if !*valid_display0 || *target == 0 || pinned_cbs.contains(target) {
+                if !*valid_display0 || *target == 0 {
                     for l in layers {
                         overwritten_cbs.remove(l);
                     }
@@ -1742,7 +1775,7 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                 }
             }
             ScanEvent::Flush { seq, cb } => {
-                if *cb == 0 || pinned_cbs.contains(cb) {
+                if *cb == 0 {
                     continue;
                 }
                 if overwritten_cbs.contains(cb) {
@@ -1761,7 +1794,7 @@ fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
     advise_file: Option<&std::fs::File>,
 ) -> Result<(), String> {
     let batch = std::env::var("GEX_GFX_REPLAY_BATCH").as_deref() != Ok("0");
-    let fast = std::env::var("GEX_GFX_REPLAY_FAST").as_deref() == Ok("1");
+    let fast = std::env::var("GEX_GFX_REPLAY_FAST").as_deref() != Ok("0");
     gfxstream_restore_from_reader_opts(reader, advise_file, ReplayOpts { batch, fast })
 }
 
@@ -4538,33 +4571,61 @@ mod tests {
             j.extend_from_slice(data);
         };
 
+        let gles2_op = |name: &str| -> u32 {
+            let idx = gex_gfxstream::GLES2
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .expect(name);
+            gex_gfxstream::GLES2.base + idx as u32
+        };
+        let enc_gl_flush = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&gles2_op("glFlush").to_le_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b
+        };
         // Scenario:
-        // - win 1 -> cb 10, win 2 -> cb 20 (pinned via rcBindTexture)
+        // - pipe 1 (non-sticky producer): win 1 -> cb 10, win 2 -> cb 20
+        // - pipe 2 (sticky consumer): calls rcBindTexture(20), later runs a GLES call!
         // - flush #0 (win 1 -> cb 10) feeds dead compose #0 (target 100 <- layer 10) -> BOTH DEAD!
         // - flush #1 (win 1 -> cb 10) feeds live compose #1 (target 100 <- layer 10, 20) -> BOTH LIVE!
-        // - flush #2 (win 2 -> cb 20) on pinned cb 20, followed by flush #3 (win 2 -> cb 20) -> BOTH LIVE (pinned)!
-        // - compose #2 (target 100 <- layer 100 self-sample!): target 100 is live, and because it self-samples 100, compose #1 stays LIVE!
+        // - flush #2 (win 2 -> cb 20) BEFORE pipe 2 GLES call -> LIVE (UseImagedCbs barrier)!
+        // - flush #3 (win 2 -> cb 20) AFTER pipe 2 GLES call, then flush #4 (win 2 -> cb 20) -> flush #3 DEAD, flush #4 LIVE!
+        // - compose #2 (target 100 <- layer 100 self-sample!): target 100 is live, so compose #1 stays LIVE!
         push_open(&mut j, 1, "opengles");
-        let mut stream = 0u32.to_le_bytes().to_vec();
-        stream.extend(enc_u32s("rcSetWindowColorBuffer", &[1, 10]));
-        stream.extend(enc_u32s("rcSetWindowColorBuffer", &[2, 20]));
-        stream.extend(enc_u32s("rcBindTexture", &[20])); // pins cb 20
+        push_open(&mut j, 2, "opengles");
+        push_write(&mut j, 2, &0u32.to_le_bytes());
+        let mut s_bind = Vec::new();
+        s_bind.extend(enc_u32s("rcBindTexture", &[20]));
+        push_write(&mut j, 2, &s_bind);
+
+        let mut s1a = 0u32.to_le_bytes().to_vec();
+        s1a.extend(enc_u32s("rcSetWindowColorBuffer", &[1, 10]));
+        s1a.extend(enc_u32s("rcSetWindowColorBuffer", &[2, 20]));
         // Frame 0 (dead)
-        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[1, 1])); // flush #0 -> DEAD
-        stream.extend(enc_compose("rcCompose", 0, 100, &[10])); // compose #0 -> DEAD (overwritten by compose #1)
-        // Frame 1 (live because compose #2 self-samples 100)
-        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[1, 2])); // flush #1 -> LIVE
-        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 3])); // flush #2 -> LIVE (pinned)
-        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 4])); // flush #3 -> LIVE (pinned)
-        stream.extend(enc_compose("rcComposeWithoutPost", 0, 100, &[10, 20])); // compose #1 -> LIVE (self-sampled by #2)
-        // Frame 2 (final, self-samples target 100!)
-        stream.extend(enc_compose("rcCompose", 0, 100, &[100])); // compose #2 -> LIVE
-        push_write(&mut j, 1, &stream);
+        s1a.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[1, 1])); // flush #0 -> DEAD
+        s1a.extend(enc_compose("rcCompose", 0, 100, &[10])); // compose #0 -> DEAD
+        // Frame 1 (live)
+        s1a.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[1, 2])); // flush #1 -> LIVE
+        s1a.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 3])); // flush #2 -> LIVE (before sticky GLES call)
+        push_write(&mut j, 1, &s1a);
+
+        // Sticky pipe 2 executes a GLES call -> UseImagedCbs barrier keeps flush #2 live!
+        push_write(&mut j, 2, &enc_gl_flush());
+
+        // Subsequent flushes on cb 20 with no sticky GLES call between them: flush #3 DEAD, flush #4 LIVE!
+        let mut s1b = Vec::new();
+        s1b.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 4])); // flush #3 -> DEAD
+        s1b.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 5])); // flush #4 -> LIVE
+        s1b.extend(enc_compose("rcComposeWithoutPost", 0, 100, &[10, 20])); // compose #1 -> LIVE (self-sampled by #2)
+        s1b.extend(enc_compose("rcCompose", 0, 100, &[100])); // compose #2 -> LIVE
+        push_write(&mut j, 1, &s1b);
 
         let mut c = std::io::Cursor::new(j.as_slice());
         let plan = prescan_replay_fast_plan(&mut c, 0, j.len() as u64, None).expect("valid plan");
         assert_eq!(plan.skip_compose, vec![true, false, false], "compose #0 dead, #1 live (self-sampled), #2 live");
-        assert_eq!(plan.skip_flush, vec![true, false, false, false], "flush #0 dead, #1 live, #2/#3 pinned");
+        assert_eq!(plan.skip_flush, vec![true, false, false, true, false], "flush #0/#3 dead, #1/#2(barrier)/#4 live");
 
         // Handle reuse on JOP_OPEN resets flags_left=4 cleanly
         let mut j2 = j.clone();
