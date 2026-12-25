@@ -42,7 +42,7 @@
 // GEX_WEB_DIR: the directory holding the shim, kernel and seed (default
 // runtime/files/out/gex of this tree; an ejected project's runtime/web).
 
-import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, closeSync, constants as fsc, cpSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { readFile as readFileAsync, rm as rmAsync } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -927,8 +927,15 @@ if (process.env.GEX_GL_ADDON || process.env.GEX_GL_NATIVE === '1') {
   } else {
     gfxstreamServer = serveGfxstream(glAddon, gfxstreamChannel);
   }
-  if (SNAP_OUT && glAddon.gfxstreamRecordStart) {
-    glAddon.gfxstreamRecordStart();
+  if (SNAP_OUT && !SNAP_IN && glAddon.gfxstreamRecordStart) {
+    const spillDir = dirname(resolveSnapPath(SNAP_OUT));
+    mkdirSync(spillDir, { recursive: true });
+    try {
+      if (process.platform === 'linux' && statfsSync(spillDir).type === 0x01021994) {
+        process.stderr.write(`[gex] warning: gfxstream journal spill dir ${spillDir} is on tmpfs; spill pages count toward RAM/cgroup\n`);
+      }
+    } catch {}
+    glAddon.gfxstreamRecordStart(spillDir);
   }
 } else {
   if (candidateAddonPath) {

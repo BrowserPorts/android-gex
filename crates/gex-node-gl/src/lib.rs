@@ -503,11 +503,239 @@ const JOP_DMA_ALLOC: u8 = 5;
 const JOP_DMA_FREE: u8 = 6;
 const JOP_DMA_WRITE: u8 = 7;
 
-static JOURNAL_ON: AtomicBool = AtomicBool::new(false);
+const JOURNAL_ADVISE_CHUNK: u64 = 16 << 20;
 
-fn journal() -> &'static Mutex<Vec<u8>> {
-    static J: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-    J.get_or_init(|| Mutex::new(Vec::new()))
+static JOURNAL_ON: AtomicBool = AtomicBool::new(false);
+static JOURNAL_LEN: AtomicU64 = AtomicU64::new(0);
+static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn advise_dontneed(file: &std::fs::File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    if len > 0 {
+        unsafe {
+            posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_dontneed(_file: &std::fs::File, _offset: u64, _len: u64) {}
+
+enum JournalBacking {
+    Mem(Vec<u8>),
+    File {
+        writer: std::io::BufWriter<std::fs::File>,
+        advised: u64,
+    },
+}
+
+struct JournalStore {
+    backing: JournalBacking,
+    len: u64,
+    failed: Option<String>,
+    spill_dir: Option<String>,
+}
+
+impl JournalStore {
+    fn new_mem() -> Self {
+        Self {
+            backing: JournalBacking::Mem(Vec::new()),
+            len: 0,
+            failed: None,
+            spill_dir: None,
+        }
+    }
+
+    fn open_unlinked_file(dir: &str) -> Result<std::fs::File, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::path::Path::new(dir).join(format!(".gex-gfx-journal-{pid}-{seq}.tmp"));
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        drop(file);
+                        return Err(format!("unlink spill file {}: {e}", path.display()));
+                    }
+                    return Ok(file);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create spill file in {dir}: {e}")),
+            }
+        }
+        Err(format!("could not allocate unique spill file in {dir}"))
+    }
+
+    fn new_file(dir: &str) -> Result<Self, String> {
+        let file = Self::open_unlinked_file(dir)?;
+        Ok(Self {
+            backing: JournalBacking::File {
+                writer: std::io::BufWriter::with_capacity(256 * 1024, file),
+                advised: 0,
+            },
+            len: 0,
+            failed: None,
+            spill_dir: Some(dir.to_string()),
+        })
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn clear_to_mem(&mut self) {
+        *self = Self::new_mem();
+        JOURNAL_LEN.store(0, Ordering::Relaxed);
+    }
+
+    fn reset_preserving_mode(&mut self) -> Result<(), String> {
+        let dir = self.spill_dir.clone();
+        *self = match dir.as_deref() {
+            Some(d) => Self::new_file(d)?,
+            None => Self::new_mem(),
+        };
+        JOURNAL_LEN.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn mark_failed(&mut self, msg: String) {
+        if self.failed.is_none() {
+            eprintln!("[gex] gfxstream journal write failed (disabling recording): {msg}");
+            self.failed = Some(msg);
+        }
+        JOURNAL_ON.store(false, Ordering::SeqCst);
+    }
+
+    fn append_slices(&mut self, slices: &[&[u8]]) {
+        if self.failed.is_some() {
+            return;
+        }
+        let mut added = 0u64;
+        for s in slices {
+            added += s.len() as u64;
+        }
+        match &mut self.backing {
+            JournalBacking::Mem(v) => {
+                v.reserve(added as usize);
+                for s in slices {
+                    v.extend_from_slice(s);
+                }
+                self.len += added;
+                JOURNAL_LEN.store(self.len, Ordering::Relaxed);
+            }
+            JournalBacking::File { writer, advised } => {
+                use std::io::Write;
+                for s in slices {
+                    if let Err(e) = writer.write_all(s) {
+                        self.mark_failed(e.to_string());
+                        return;
+                    }
+                }
+                self.len += added;
+                JOURNAL_LEN.store(self.len, Ordering::Relaxed);
+                if self.len.saturating_sub(*advised) >= JOURNAL_ADVISE_CHUNK {
+                    if let Err(e) = writer.flush() {
+                        self.mark_failed(e.to_string());
+                        return;
+                    }
+                    advise_dontneed(writer.get_ref(), 0, self.len);
+                    *advised = self.len;
+                }
+            }
+        }
+    }
+
+    fn flush_and_check(&mut self) -> std::io::Result<u64> {
+        if let Some(err) = &self.failed {
+            return Err(std::io::Error::other(format!("gfxstream journal failed: {err}")));
+        }
+        if let JournalBacking::File { writer, .. } = &mut self.backing {
+            use std::io::Write;
+            if let Err(e) = writer.flush() {
+                let msg = e.to_string();
+                self.mark_failed(msg);
+                return Err(e);
+            }
+        }
+        Ok(self.len)
+    }
+
+    fn copy_to_writer<W: std::io::Write>(&mut self, out: &mut W) -> std::io::Result<u64> {
+        let expected = self.flush_and_check()?;
+        match &self.backing {
+            JournalBacking::Mem(v) => {
+                if v.len() as u64 != expected {
+                    return Err(std::io::Error::other(format!(
+                        "gfxstream memory journal length mismatch: expected {expected}, have {}",
+                        v.len()
+                    )));
+                }
+                out.write_all(v)?;
+                Ok(expected)
+            }
+            JournalBacking::File { writer, .. } => {
+                use std::os::unix::fs::FileExt;
+                let file = writer.get_ref();
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut off = 0u64;
+                let mut advised_at = 0u64;
+                while off < expected {
+                    let want = ((expected - off) as usize).min(buf.len());
+                    let n = file.read_at(&mut buf[..want], off)?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("gfxstream journal spill truncated at {off} of {expected} bytes"),
+                        ));
+                    }
+                    out.write_all(&buf[..n])?;
+                    off += n as u64;
+                    if off.saturating_sub(advised_at) >= JOURNAL_ADVISE_CHUNK {
+                        advise_dontneed(file, advised_at, off - advised_at);
+                        advised_at = off;
+                    }
+                }
+                if off > advised_at {
+                    advise_dontneed(file, advised_at, off - advised_at);
+                }
+                Ok(off)
+            }
+        }
+    }
+}
+
+fn journal() -> &'static Mutex<JournalStore> {
+    static J: OnceLock<Mutex<JournalStore>> = OnceLock::new();
+    J.get_or_init(|| Mutex::new(JournalStore::new_mem()))
+}
+
+fn journal_record_start(spill_dir: Option<&str>) -> Result<(), String> {
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(err) = &j.failed {
+        return Err(format!("gfxstream journal already failed: {err}"));
+    }
+    if JOURNAL_ON.load(Ordering::SeqCst) || j.len() > 0 {
+        JOURNAL_ON.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    if let Some(dir) = spill_dir.filter(|s| !s.is_empty()) {
+        *j = JournalStore::new_file(dir)?;
+    }
+    JOURNAL_LEN.store(j.len(), Ordering::Relaxed);
+    JOURNAL_ON.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 fn j_record_init(w: u32, h: u32, dpi: u32) {
@@ -515,10 +743,7 @@ fn j_record_init(w: u32, h: u32, dpi: u32) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_INIT);
-    j.extend_from_slice(&w.to_le_bytes());
-    j.extend_from_slice(&h.to_le_bytes());
-    j.extend_from_slice(&dpi.to_le_bytes());
+    j.append_slices(&[&[JOP_INIT], &w.to_le_bytes(), &h.to_le_bytes(), &dpi.to_le_bytes()]);
 }
 
 fn j_record_open(handle: u32, proc_id: u64, name: &str) {
@@ -526,11 +751,13 @@ fn j_record_open(handle: u32, proc_id: u64, name: &str) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_OPEN);
-    j.extend_from_slice(&handle.to_le_bytes());
-    j.extend_from_slice(&proc_id.to_le_bytes());
-    j.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    j.extend_from_slice(name.as_bytes());
+    j.append_slices(&[
+        &[JOP_OPEN],
+        &handle.to_le_bytes(),
+        &proc_id.to_le_bytes(),
+        &(name.len() as u32).to_le_bytes(),
+        name.as_bytes(),
+    ]);
 }
 
 fn j_record_write(handle: u32, data: &[u8]) {
@@ -538,10 +765,7 @@ fn j_record_write(handle: u32, data: &[u8]) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_WRITE);
-    j.extend_from_slice(&handle.to_le_bytes());
-    j.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    j.extend_from_slice(data);
+    j.append_slices(&[&[JOP_WRITE], &handle.to_le_bytes(), &(data.len() as u32).to_le_bytes(), data]);
 }
 
 fn j_record_close(handle: u32) {
@@ -549,8 +773,7 @@ fn j_record_close(handle: u32) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_CLOSE);
-    j.extend_from_slice(&handle.to_le_bytes());
+    j.append_slices(&[&[JOP_CLOSE], &handle.to_le_bytes()]);
 }
 
 fn j_record_dma_alloc(offset: u64, size: u64) {
@@ -558,9 +781,7 @@ fn j_record_dma_alloc(offset: u64, size: u64) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_DMA_ALLOC);
-    j.extend_from_slice(&offset.to_le_bytes());
-    j.extend_from_slice(&size.to_le_bytes());
+    j.append_slices(&[&[JOP_DMA_ALLOC], &offset.to_le_bytes(), &size.to_le_bytes()]);
 }
 
 fn j_record_dma_free(offset: u64) {
@@ -568,8 +789,7 @@ fn j_record_dma_free(offset: u64) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_DMA_FREE);
-    j.extend_from_slice(&offset.to_le_bytes());
+    j.append_slices(&[&[JOP_DMA_FREE], &offset.to_le_bytes()]);
 }
 
 fn j_record_dma_write(offset: u64, data: &[u8]) {
@@ -577,10 +797,7 @@ fn j_record_dma_write(offset: u64, data: &[u8]) {
         return;
     }
     let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-    j.push(JOP_DMA_WRITE);
-    j.extend_from_slice(&offset.to_le_bytes());
-    j.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    j.extend_from_slice(data);
+    j.append_slices(&[&[JOP_DMA_WRITE], &offset.to_le_bytes(), &(data.len() as u32).to_le_bytes(), data]);
 }
 
 const DMA_AREA_BASE: u64 = 0x40_0000_0000;
@@ -956,7 +1173,8 @@ fn gfxstream_snapshot_to_writer<W: std::io::Write>(out: &mut W) -> std::io::Resu
     // Lock order: gfx_state -> dma_area -> journal.
     let st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
     let dma = dma_area().lock().unwrap_or_else(|e| e.into_inner());
-    let j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
+    let jlen = j.flush_and_check()?;
     let mut total = 0u64;
     write_counted(out, &mut total, GFX_SNAP_MAGIC)?;
     match st.display {
@@ -973,8 +1191,14 @@ fn gfxstream_snapshot_to_writer<W: std::io::Write>(out: &mut W) -> std::io::Resu
     write_counted(out, &mut total, &PIPE_ID.load(Ordering::SeqCst).to_le_bytes())?;
     write_counted(out, &mut total, &PROC_ID.load(Ordering::SeqCst).to_le_bytes())?;
     write_counted(out, &mut total, &DMA_CHANGES.load(Ordering::Relaxed).to_le_bytes())?;
-    write_counted(out, &mut total, &(j.len() as u64).to_le_bytes())?;
-    write_counted(out, &mut total, &j)?;
+    write_counted(out, &mut total, &jlen.to_le_bytes())?;
+    let copied = j.copy_to_writer(out)?;
+    if copied != jlen {
+        return Err(std::io::Error::other(format!(
+            "gfxstream journal copy length mismatch: expected {jlen}, wrote {copied}"
+        )));
+    }
+    total += copied;
     write_counted(out, &mut total, &(dma.blocks.len() as u32).to_le_bytes())?;
     for (&off, bytes) in &dma.blocks {
         write_counted(out, &mut total, &off.to_le_bytes())?;
@@ -1314,9 +1538,10 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
 
     if res.is_ok() {
         let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-        j.clear();
-        if was_recording {
-            j.extend_from_slice(jbytes);
+        if let Err(e) = j.reset_preserving_mode() {
+            j.mark_failed(e);
+        } else if was_recording && !jbytes.is_empty() {
+            j.append_slices(&[jbytes]);
         }
     }
     JOURNAL_ON.store(was_recording, Ordering::SeqCst);
@@ -1324,16 +1549,28 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(test))]
-/// `gfxstreamRecordStart()` — enable journaling for snapshot/restore.
-unsafe extern "C" fn napi_gfxstream_record_start(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
-    JOURNAL_ON.store(true, Ordering::SeqCst);
-    js_undefined(env)
+/// `gfxstreamRecordStart(spillDir?: string)` — enable journaling for snapshot/restore.
+/// Idempotent when already recording or when a non-empty journal is present.
+/// When `spillDir` is provided on a fresh start, creates an unlinked temp file in
+/// `spillDir` and throws immediately if creation fails (no silent RAM fallback).
+unsafe extern "C" fn napi_gfxstream_record_start(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    let mut argc = 1usize;
+    let mut argv = [NapiValue(std::ptr::null_mut()); 1];
+    let spill_dir = if napi_get_cb_info(env, info, &mut argc, argv.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) == NAPI_OK && argc >= 1 {
+        arg_string(env, argv[0])
+    } else {
+        None
+    };
+    match journal_record_start(spill_dir.as_deref()) {
+        Ok(()) => js_undefined(env),
+        Err(e) => throw_msg(env, &format!("gfxstreamRecordStart: {e}")),
+    }
 }
 
 #[cfg(not(test))]
-/// `gfxstreamJournalBytes() -> number` — current in-memory journal size in bytes.
+/// `gfxstreamJournalBytes() -> number` — current recorded journal size in bytes.
 unsafe extern "C" fn napi_gfxstream_journal_bytes(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
-    let n = journal().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let n = JOURNAL_LEN.load(Ordering::Relaxed);
     js_f64(env, n as f64)
 }
 
@@ -2931,7 +3168,7 @@ mod tests {
     fn dma_and_journal_snapshot_roundtrip() {
         let _guard = test_lock();
         JOURNAL_ON.store(true, Ordering::SeqCst);
-        journal().lock().unwrap().clear();
+        journal().lock().unwrap().clear_to_mem();
         {
             let mut st = gfx_state().lock().unwrap();
             st.pipes.clear();
@@ -3065,6 +3302,108 @@ mod tests {
         snap.extend_from_slice(&0u32.to_le_bytes());
         let err = gfxstream_restore_bytes(&snap).unwrap_err();
         assert!(err.contains("DMA write failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn file_and_memory_journals_produce_identical_snapshots_and_resume_cleanly() {
+        let _guard = test_lock();
+        let reset_state = || {
+            JOURNAL_ON.store(false, Ordering::SeqCst);
+            journal().lock().unwrap().clear_to_mem();
+            {
+                let mut st = gfx_state().lock().unwrap();
+                st.pipes.clear();
+                st.renderer = None;
+                st.display = None;
+            }
+            dma_area().lock().unwrap().blocks.clear();
+            PIPE_ID.store(11, Ordering::SeqCst);
+            PROC_ID.store(5, Ordering::SeqCst);
+            DMA_CHANGES.store(42, Ordering::Relaxed);
+        };
+        let record_part1 = || {
+            let mut a = dma_area().lock().unwrap();
+            let off0 = a.place(4096).unwrap();
+            a.blocks.insert(off0, vec![0u8; 4096]);
+            j_record_dma_alloc(off0, 4096);
+            assert!(a.write_off(off0 + 16, b"spill-check-1"));
+            j_record_dma_write(off0 + 16, b"spill-check-1");
+            off0
+        };
+
+        // 1. Memory journal baseline
+        reset_state();
+        journal_record_start(None).unwrap();
+        let off0 = record_part1();
+        let mem_snap1 = gfxstream_snapshot_bytes();
+
+        // 2. File-backed unlinked spill journal in temp dir
+        let dir = std::env::temp_dir().join(format!("gex-journal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_str().unwrap().to_string();
+
+        reset_state();
+        journal_record_start(Some(&dir_str)).unwrap();
+        // Verify unlinked immediately: no files left in spill dir
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let off0_file = record_part1();
+        assert_eq!(off0_file, off0);
+        // Second record start must be idempotent and keep existing journal
+        let len_before = JOURNAL_LEN.load(Ordering::Relaxed);
+        journal_record_start(Some(&dir_str)).unwrap();
+        assert_eq!(JOURNAL_LEN.load(Ordering::Relaxed), len_before);
+        let file_snap1 = gfxstream_snapshot_bytes();
+        assert_eq!(file_snap1, mem_snap1, "file spill and memory journals must emit identical snapshot bytes");
+
+        // 3. Simulate failed first snapshot copy, then append more ops and snapshot again
+        struct FailingWriter {
+            left: usize,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "injected sink error"));
+                }
+                let n = buf.len().min(self.left);
+                self.left -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut bad_out = FailingWriter { left: 48 };
+        assert!(gfxstream_snapshot_to_writer(&mut bad_out).is_err());
+
+        // Append more ops after failed copy and take second snapshot
+        {
+            let mut a = dma_area().lock().unwrap();
+            assert!(a.write_off(off0 + 64, b"after-resume-2"));
+            j_record_dma_write(off0 + 64, b"after-resume-2");
+        }
+        let file_snap2 = gfxstream_snapshot_bytes();
+        dma_area().lock().unwrap().blocks.clear();
+        gfxstream_restore_bytes(&file_snap2).expect("restore second snapshot after failed first copy");
+        let mut b1 = [0u8; 13];
+        let mut b2 = [0u8; 14];
+        assert!(dma_area().lock().unwrap().read_off(off0 + 16, &mut b1));
+        assert!(dma_area().lock().unwrap().read_off(off0 + 64, &mut b2));
+        assert_eq!(&b1, b"spill-check-1");
+        assert_eq!(&b2, b"after-resume-2");
+
+        // 4. Injected journal write failure disables recording and makes snapshot fail
+        journal().lock().unwrap().mark_failed("simulated ENOSPC".into());
+        assert!(!JOURNAL_ON.load(Ordering::SeqCst));
+        let mut out = Vec::new();
+        let err = gfxstream_snapshot_to_writer(&mut out).unwrap_err();
+        assert!(err.to_string().contains("simulated ENOSPC"), "unexpected error: {err}");
+
+        // 5. Missing spill dir fails immediately on fresh start (no silent fallback)
+        reset_state();
+        let bad_dir = dir.join("does-not-exist-subdir");
+        assert!(journal_record_start(Some(bad_dir.to_str().unwrap())).is_err());
+
+        reset_state();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
