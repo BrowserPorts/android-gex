@@ -727,6 +727,13 @@ name = "gex-gfxstream"
 version = "0.0.1"
 
 [[package]]
+name = "gex-gfxstream-web"
+version = "0.0.1"
+dependencies = [
+ "gex-gfxstream",
+]
+
+[[package]]
 name = "gex-gl"
 version = "0.0.1"
 dependencies = [

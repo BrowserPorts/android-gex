@@ -15,11 +15,42 @@
 //! copied each way, syncs by handle, packed name lists. GLES 1's client
 //! arrays are not done yet and say so.
 
-use super::{not_yet, Thread};
+use super::log::gfx_log;
+use super::{not_yet, FenceWait, RunOutcome, Thread};
 use crate::{Arg, Call, Entry};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "gex_gl")]
+extern "C" {
+    fn gex_gl_vertex_attrib_data(
+        index: u32,
+        size: i32,
+        ty: u32,
+        normalized: u8,
+        stride: i32,
+        data: *const u8,
+        data_len: u32,
+        is_int: u8,
+    );
+    fn gex_gl_draw_elements_data(
+        mode: u32,
+        count: i32,
+        ty: u32,
+        data: *const u8,
+        data_len: u32,
+        primcount: i32,
+        start: u32,
+        end: u32,
+        kind: u32,
+    );
+    fn gex_gl_get_buffer_sub_data(target: u32, offset: i32, length: i32, out: *mut u8);
+    fn gex_gl_buffer_sub_data(target: u32, offset: i32, length: i32, data: *const u8);
+}
+
+const GL_TIMEOUT_EXPIRED: u32 = 0x911B;
 
 mod calls {
     use std::ffi::c_void;
@@ -145,8 +176,11 @@ const GL_MAX_VERTEX_ATTRIBS: u32 = 0x8869;
 const GL_VERTEX_ATTRIB_ARRAY_ENABLED: u32 = 0x8622;
 const GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: u32 = 0x889F;
 
+#[cfg(not(target_arch = "wasm32"))]
 type MapRange = unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void;
+#[cfg(not(target_arch = "wasm32"))]
 type Unmap = unsafe extern "C" fn(u32) -> u8;
+#[cfg(not(target_arch = "wasm32"))]
 type FlushRange = unsafe extern "C" fn(u32, isize, isize);
 type GetIntegerv = unsafe extern "C" fn(u32, *mut i32);
 
@@ -174,9 +208,9 @@ fn word(v: u64) -> isize {
 }
 
 impl Thread {
-    /// One OpenGL ES call: its answer, if it has one.
-    pub(super) fn gles(&mut self, call: &Call<'_>, entry: &'static Entry) -> Option<Vec<u8>> {
-        if let Some(a) = self.gles_by_hand(call, entry) {
+    /// One OpenGL ES call: its answer (or a resumable fence block), if it has one.
+    pub(super) fn gles_step(&mut self, call: &Call<'_>, entry: &'static Entry, resumable: bool, timed_out: bool) -> RunOutcome {
+        if let Some(a) = self.gles_by_hand(call, entry, resumable, timed_out) {
             return a;
         }
         let mut v = Vec::with_capacity(call.args.len());
@@ -223,21 +257,22 @@ impl Thread {
         };
         let Some(ret) = ret else {
             not_yet(name);
-            return entry.answers().then(|| crate::answer(entry, call, &[], 0));
+            return RunOutcome::Reply(entry.answers().then(|| crate::answer(entry, call, &[], 0)));
         };
         if !entry.answers() {
-            return None;
+            return RunOutcome::Reply(None);
         }
         let empty: &[u8] = &[];
         let slices: Vec<&[u8]> = outs.iter().map(|&i| if i == usize::MAX { empty } else { bufs[i].bytes() }).collect();
-        Some(crate::answer(entry, call, &slices, ret))
+        RunOutcome::Reply(Some(crate::answer(entry, call, &slices, ret)))
     }
 
     /// gfxstream's own calls. `None`: not one of them.
-    fn gles_by_hand(&mut self, call: &Call<'_>, entry: &'static Entry) -> Option<Option<Vec<u8>>> {
+    fn gles_by_hand(&mut self, call: &Call<'_>, entry: &'static Entry, resumable: bool, timed_out: bool) -> Option<RunOutcome> {
         let a = &call.args;
         let v = |i: usize| value(&a[i]);
-        let reply = |outs: &[&[u8]], ret: u64| Some(crate::answer(entry, call, outs, ret));
+        let reply = |outs: &[&[u8]], ret: u64| RunOutcome::Reply(Some(crate::answer(entry, call, outs, ret)));
+        let none = RunOutcome::Reply(None);
         let gles2 = call.api == "gles2";
         Some(match call.name {
             "glFinishRoundTrip" => {
@@ -249,7 +284,7 @@ impl Thread {
                 let mut formats = vec![0i32; count.max(0) as usize + SLACK];
                 // GLES 1's decoder asks no count.
                 if gles2 && integer(GL_NUM_COMPRESSED_TEXTURE_FORMATS) > count {
-                    eprintln!("[gex] gfxstream: glGetCompressedTextureFormats: the guest asked for fewer formats than the host has");
+                    gfx_log!("[gex] gfxstream: glGetCompressedTextureFormats: the guest asked for fewer formats than the host has");
                 } else if let Some(g) = f::<GetIntegerv>("glGetIntegerv") {
                     unsafe { g(GL_COMPRESSED_TEXTURE_FORMATS, formats.as_mut_ptr()) };
                 }
@@ -264,63 +299,99 @@ impl Thread {
                 }
                 let p = s.as_ptr();
                 forward(call, "glShaderSource", &[v(0), 1, &p as *const _ as u64, 0]);
-                None
+                none
             }
             "glVertexAttribPointerData" | "glVertexAttribIPointerDataAEMU" if gles2 => {
                 let int = call.name != "glVertexAttribPointerData";
                 let (data_at, index) = (if int { 4 } else { 5 }, v(0) as u32);
-                let addr = self.keep_array(index, bytes(&a[data_at]));
-                if int {
-                    forward(call, "glVertexAttribIPointer", &[v(0), v(1), v(2), 0, addr]);
-                } else {
-                    forward(call, "glVertexAttribPointer", &[v(0), v(1), v(2), v(3), 0, addr]);
+                let data = bytes(&a[data_at]);
+                #[cfg(target_arch = "wasm32")]
+                unsafe {
+                    gex_gl_vertex_attrib_data(
+                        index,
+                        v(1) as i32,
+                        v(2) as u32,
+                        if int { 0 } else { v(3) as u8 },
+                        0,
+                        data.as_ptr(),
+                        data.len() as u32,
+                        int as u8,
+                    );
                 }
-                None
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let addr = self.keep_array(index, data);
+                    if int {
+                        forward(call, "glVertexAttribIPointer", &[v(0), v(1), v(2), 0, addr]);
+                    } else {
+                        forward(call, "glVertexAttribPointer", &[v(0), v(1), v(2), v(3), 0, addr]);
+                    }
+                }
+                none
             }
             "glVertexAttribPointerOffset" => {
                 forward(call, "glVertexAttribPointer", &[v(0), v(1), v(2), v(3), v(4), v(5)]);
-                None
+                none
             }
             "glVertexAttribIPointerOffsetAEMU" => {
                 forward(call, "glVertexAttribIPointer", &[v(0), v(1), v(2), v(3), v(4)]);
-                None
+                none
             }
             "glDrawElementsData" | "glDrawElementsInstancedDataAEMU" | "glDrawRangeElementsDataAEMU" | "glDrawArraysIndirectDataAEMU" | "glDrawElementsIndirectDataAEMU" if gles2 => {
-                let mut b = Buf::from(bytes(&a[match call.name {
+                let raw = bytes(&a[match call.name {
                     "glDrawElementsData" | "glDrawElementsInstancedDataAEMU" => 3,
                     "glDrawRangeElementsDataAEMU" => 5,
                     "glDrawArraysIndirectDataAEMU" => 1,
                     _ => 2,
-                }]));
-                let p = b.addr();
-                match call.name {
-                    "glDrawElementsData" => forward(call, "glDrawElements", &[v(0), v(1), v(2), p]),
-                    "glDrawElementsInstancedDataAEMU" => forward(call, "glDrawElementsInstanced", &[v(0), v(1), v(2), p, v(4)]),
-                    "glDrawRangeElementsDataAEMU" => forward(call, "glDrawRangeElements", &[v(0), v(1), v(2), v(3), v(4), p]),
-                    "glDrawArraysIndirectDataAEMU" => forward(call, "glDrawArraysIndirect", &[v(0), p]),
-                    _ => forward(call, "glDrawElementsIndirect", &[v(0), v(1), p]),
-                };
-                None
+                }]);
+                #[cfg(target_arch = "wasm32")]
+                {
+                    match call.name {
+                        "glDrawElementsData" => unsafe {
+                            gex_gl_draw_elements_data(v(0) as u32, v(1) as i32, v(2) as u32, raw.as_ptr(), raw.len() as u32, 0, 0, 0, 0);
+                        },
+                        "glDrawElementsInstancedDataAEMU" => unsafe {
+                            gex_gl_draw_elements_data(v(0) as u32, v(1) as i32, v(2) as u32, raw.as_ptr(), raw.len() as u32, v(4) as i32, 0, 0, 1);
+                        },
+                        "glDrawRangeElementsDataAEMU" => unsafe {
+                            gex_gl_draw_elements_data(v(0) as u32, v(3) as i32, v(4) as u32, raw.as_ptr(), raw.len() as u32, 0, v(1) as u32, v(2) as u32, 2);
+                        },
+                        _ => not_yet(call.name),
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let mut b = Buf::from(raw);
+                    let p = b.addr();
+                    match call.name {
+                        "glDrawElementsData" => forward(call, "glDrawElements", &[v(0), v(1), v(2), p]),
+                        "glDrawElementsInstancedDataAEMU" => forward(call, "glDrawElementsInstanced", &[v(0), v(1), v(2), p, v(4)]),
+                        "glDrawRangeElementsDataAEMU" => forward(call, "glDrawRangeElements", &[v(0), v(1), v(2), v(3), v(4), p]),
+                        "glDrawArraysIndirectDataAEMU" => forward(call, "glDrawArraysIndirect", &[v(0), p]),
+                        _ => forward(call, "glDrawElementsIndirect", &[v(0), v(1), p]),
+                    };
+                }
+                none
             }
             "glDrawElementsOffset" => {
                 forward(call, "glDrawElements", &[v(0), v(1), v(2), v(3)]);
-                None
+                none
             }
             "glDrawElementsInstancedOffsetAEMU" => {
                 forward(call, "glDrawElementsInstanced", &[v(0), v(1), v(2), v(3), v(4)]);
-                None
+                none
             }
             "glDrawRangeElementsOffsetAEMU" => {
                 forward(call, "glDrawRangeElements", &[v(0), v(1), v(2), v(3), v(4), v(5)]);
-                None
+                none
             }
             "glDrawArraysIndirectOffsetAEMU" => {
                 forward(call, "glDrawArraysIndirect", &[v(0), v(1)]);
-                None
+                none
             }
             "glDrawElementsIndirectOffsetAEMU" => {
                 forward(call, "glDrawElementsIndirect", &[v(0), v(1), v(2)]);
-                None
+                none
             }
             // A buffer offset in place of the last pointer.
             "glReadPixelsOffsetAEMU" | "glTexImage2DOffsetAEMU" | "glTexSubImage2DOffsetAEMU" | "glCompressedTexImage2DOffsetAEMU" | "glCompressedTexSubImage2DOffsetAEMU" | "glTexImage3DOffsetAEMU" | "glTexSubImage3DOffsetAEMU" | "glCompressedTexImage3DOffsetAEMU" | "glCompressedTexSubImage3DOffsetAEMU" => {
@@ -328,11 +399,11 @@ impl Thread {
                 let base = crate::GLES2.entries.iter().find(|e| e.name == base).map(|e| e.name)?;
                 let vals: Vec<u64> = a.iter().map(value).collect();
                 forward(call, base, &vals);
-                None
+                none
             }
             "glDrawArraysNullAEMU" | "glDrawElementsNullAEMU" | "glDrawElementsOffsetNullAEMU" | "glDrawElementsDataNullAEMU" => {
                 self.null_draw(call);
-                None
+                none
             }
             "glGetUniformIndicesAEMU" => {
                 let names = unpack_names(v(1) as i32, bytes(&a[2]));
@@ -346,7 +417,7 @@ impl Thread {
                 let names = unpack_names(v(1) as i32, bytes(&a[2]));
                 let ptrs: Vec<*const u8> = names.iter().map(|n| n.as_ptr()).collect();
                 forward(call, "glTransformFeedbackVaryings", &[v(0), v(1), ptrs.as_ptr() as u64, v(4)]);
-                None
+                none
             }
             "glCreateShaderProgramvAEMU" => {
                 let mut s = bytes(&a[2]).to_vec();
@@ -362,10 +433,18 @@ impl Thread {
                 let mut out = vec![0u8; out_len(&a[4])];
                 let copy = access & GL_MAP_READ_BIT != 0 || (access & GL_MAP_WRITE_BIT != 0 && access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT) == 0);
                 if copy {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let n = (length.max(0) as usize).min(out.len());
+                        if n > 0 {
+                            unsafe { gex_gl_get_buffer_sub_data(target, offset as i32, n as i32, out.as_mut_ptr()) };
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let (Some(map), Some(unmap)) = (f::<MapRange>("glMapBufferRange"), f::<Unmap>("glUnmapBuffer")) {
                         let p = unsafe { map(target, offset, length, access) };
                         if p.is_null() {
-                            eprintln!("[gex] gfxstream: glMapBufferRangeAEMU: the host buffer could not be mapped");
+                            gfx_log!("[gex] gfxstream: glMapBufferRangeAEMU: the host buffer could not be mapped");
                         } else {
                             let n = (length.max(0) as usize).min(out.len());
                             unsafe { std::ptr::copy_nonoverlapping(p as *const u8, out.as_mut_ptr(), n) };
@@ -378,12 +457,21 @@ impl Thread {
             "glUnmapBufferAEMU" | "glUnmapBufferAsyncAEMU" => {
                 let (target, offset, length, access) = (v(0) as u32, word(v(1)), word(v(2)), v(3) as u32);
                 let guest = bytes(&a[4]);
+                #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
                 let mut res = 1u8;
                 if access & GL_MAP_WRITE_BIT != 0 && !guest.is_empty() {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let n = (length.max(0) as usize).min(guest.len());
+                        if n > 0 {
+                            unsafe { gex_gl_buffer_sub_data(target, offset as i32, n as i32, guest.as_ptr()) };
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let (Some(map), Some(unmap)) = (f::<MapRange>("glMapBufferRange"), f::<Unmap>("glUnmapBuffer")) {
                         let p = unsafe { map(target, offset, length, access) };
                         if p.is_null() {
-                            eprintln!("[gex] gfxstream: glUnmapBufferAEMU: the host buffer could not be mapped");
+                            gfx_log!("[gex] gfxstream: glUnmapBufferAEMU: the host buffer could not be mapped");
                         } else {
                             let n = (length.max(0) as usize).min(guest.len());
                             unsafe { std::ptr::copy_nonoverlapping(guest.as_ptr(), p as *mut u8, n) };
@@ -394,17 +482,26 @@ impl Thread {
                 if entry.answers() {
                     reply(&[&[res]], 0)
                 } else {
-                    None
+                    none
                 }
             }
             "glFlushMappedBufferRangeAEMU" | "glFlushMappedBufferRangeAEMU2" => {
                 let (target, offset, length, access) = (v(0) as u32, word(v(1)), word(v(2)), v(3) as u32);
                 let guest = bytes(&a[4]);
                 if !guest.is_empty() {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = access;
+                        let n = (length.max(0) as usize).min(guest.len());
+                        if n > 0 {
+                            unsafe { gex_gl_buffer_sub_data(target, offset as i32, n as i32, guest.as_ptr()) };
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let (Some(map), Some(flush), Some(unmap)) = (f::<MapRange>("glMapBufferRange"), f::<FlushRange>("glFlushMappedBufferRange"), f::<Unmap>("glUnmapBuffer")) {
                         let p = unsafe { map(target, offset, length, access) };
                         if p.is_null() {
-                            eprintln!("[gex] gfxstream: glFlushMappedBufferRangeAEMU: the host buffer could not be mapped");
+                            gfx_log!("[gex] gfxstream: glFlushMappedBufferRangeAEMU: the host buffer could not be mapped");
                         } else {
                             let n = (length.max(0) as usize).min(guest.len());
                             unsafe {
@@ -415,7 +512,7 @@ impl Thread {
                         }
                     }
                 }
-                None
+                none
             }
             "glBufferDataSyncAEMU" => {
                 let data = bytes(&a[2]);
@@ -432,8 +529,21 @@ impl Thread {
             }
             "glClientWaitSyncAEMU" => {
                 type ClientWait = unsafe extern "C" fn(*mut c_void, u32, u64) -> u32;
-                let sync = self.renderer().sync(v(0));
-                let r = f::<ClientWait>("glClientWaitSync").map(|g| unsafe { g(sync, v(1) as u32, v(2)) }).unwrap_or(0x911D);
+                let handle = v(0);
+                let flags = v(1) as u32;
+                let timeout_ns = v(2);
+                let sync = self.renderer().sync(handle);
+                if resumable {
+                    if timed_out {
+                        return Some(reply(&[], GL_TIMEOUT_EXPIRED as u64));
+                    }
+                    let r = f::<ClientWait>("glClientWaitSync").map(|g| unsafe { g(sync, flags, 0) }).unwrap_or(0x911D);
+                    if r == GL_TIMEOUT_EXPIRED && timeout_ns > 0 {
+                        return Some(RunOutcome::Blocked(FenceWait::GlSync { handle, flags, timeout_ns }));
+                    }
+                    return Some(reply(&[], r as u64));
+                }
+                let r = f::<ClientWait>("glClientWaitSync").map(|g| unsafe { g(sync, flags, timeout_ns) }).unwrap_or(0x911D);
                 reply(&[], r as u64)
             }
             "glWaitSyncAEMU" => {
@@ -442,7 +552,7 @@ impl Thread {
                 if let Some(g) = f::<Wait>("glWaitSync") {
                     unsafe { g(sync, v(1) as u32, v(2)) };
                 }
-                None
+                none
             }
             "glDeleteSyncAEMU" => {
                 type Delete = unsafe extern "C" fn(*mut c_void);
@@ -450,7 +560,7 @@ impl Thread {
                 if let Some(g) = f::<Delete>("glDeleteSync") {
                     unsafe { g(sync) };
                 }
-                None
+                none
             }
             "glIsSyncAEMU" => {
                 type IsSync = unsafe extern "C" fn(*mut c_void) -> u8;
@@ -490,7 +600,7 @@ impl Thread {
                 let mut vals = vals;
                 vals.push(addr);
                 forward(call, base, &vals);
-                None
+                none
             }
             n if !gles2 && n.ends_with("PointerOffset") => {
                 let base = match n {
@@ -505,13 +615,13 @@ impl Thread {
                 };
                 let vals: Vec<u64> = a.iter().map(value).collect();
                 forward(call, base, &vals);
-                None
+                none
             }
             "glDrawElementsData" => {
                 let mut b = Buf::from(bytes(&a[3]));
                 let p = b.addr();
                 forward(call, "glDrawElements", &[v(0), v(1), v(2), p]);
-                None
+                none
             }
             // An EGL image by the handle `rcCreateClientImage` gave; one it
             // never gave is null, which the host's GL refuses.
@@ -521,7 +631,7 @@ impl Thread {
                 if let Some(g) = f::<Target>(entry.name) {
                     unsafe { g(v(0) as u32, image) };
                 }
-                None
+                none
             }
             _ => return None,
         })

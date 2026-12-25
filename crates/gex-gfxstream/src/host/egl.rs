@@ -4,7 +4,9 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::{c_char, c_void, CString};
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::CString;
+use std::ffi::{c_char, c_void};
 
 pub type EGLDisplay = *mut c_void;
 pub type EGLConfig = *mut c_void;
@@ -74,6 +76,7 @@ pub const EGL_DRAW: EGLint = 0x3059;
 pub const EGL_READ: EGLint = 0x305A;
 pub const EGL_GL_TEXTURE_2D_KHR: EGLenum = 0x30B1;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[link(name = "EGL")]
 extern "C" {
     pub fn eglGetProcAddress(name: *const c_char) -> *mut c_void;
@@ -91,6 +94,75 @@ extern "C" {
     pub fn eglGetError() -> EGLint;
     pub fn eglGetCurrentContext() -> EGLContext;
     pub fn eglGetCurrentSurface(which: EGLint) -> EGLSurface;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "gex_egl")]
+extern "C" {
+    pub fn eglInitialize(dpy: EGLDisplay, major: *mut EGLint, minor: *mut EGLint) -> EGLBoolean;
+    pub fn eglBindAPI(api: EGLenum) -> EGLBoolean;
+    pub fn eglGetConfigs(dpy: EGLDisplay, configs: *mut EGLConfig, size: EGLint, num: *mut EGLint) -> EGLBoolean;
+    pub fn eglChooseConfig(dpy: EGLDisplay, attrs: *const EGLint, configs: *mut EGLConfig, size: EGLint, num: *mut EGLint) -> EGLBoolean;
+    pub fn eglGetConfigAttrib(dpy: EGLDisplay, config: EGLConfig, attr: EGLint, value: *mut EGLint) -> EGLBoolean;
+    pub fn eglCreateContext(dpy: EGLDisplay, config: EGLConfig, share: EGLContext, attrs: *const EGLint) -> EGLContext;
+    pub fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> EGLBoolean;
+    pub fn eglCreatePbufferSurface(dpy: EGLDisplay, config: EGLConfig, attrs: *const EGLint) -> EGLSurface;
+    pub fn eglDestroySurface(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
+    pub fn eglMakeCurrent(dpy: EGLDisplay, draw: EGLSurface, read: EGLSurface, ctx: EGLContext) -> EGLBoolean;
+    pub fn eglQueryString(dpy: EGLDisplay, name: EGLint) -> *const c_char;
+    pub fn eglGetError() -> EGLint;
+    pub fn eglGetCurrentContext() -> EGLContext;
+    pub fn eglGetCurrentSurface(which: EGLint) -> EGLSurface;
+    pub fn eglGetPlatformDisplayEXT(platform: EGLenum, native: *mut c_void, attrs: *const EGLint) -> EGLDisplay;
+    pub fn eglCreateImageKHR(dpy: EGLDisplay, ctx: EGLContext, target: EGLenum, buf: *mut c_void, attrs: *const EGLint) -> EGLImage;
+    pub fn eglDestroyImageKHR(dpy: EGLDisplay, img: EGLImage) -> EGLBoolean;
+    pub fn eglCreateSyncKHR(dpy: EGLDisplay, ty: EGLenum, attrs: *const EGLint) -> EGLSync;
+    pub fn eglDestroySyncKHR(dpy: EGLDisplay, sync: EGLSync) -> EGLBoolean;
+    pub fn eglClientWaitSyncKHR(dpy: EGLDisplay, sync: EGLSync, flags: EGLint, timeout: u64) -> EGLint;
+    pub fn eglWaitSyncKHR(dpy: EGLDisplay, sync: EGLSync, flags: EGLint) -> EGLint;
+    pub fn eglGetSyncAttribKHR(dpy: EGLDisplay, sync: EGLSync, attr: EGLint, val: *mut EGLint) -> EGLBoolean;
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_thunks {
+    use std::ffi::c_void;
+    include!(concat!(env!("OUT_DIR"), "/wasm_thunks.rs"));
+
+    #[link(wasm_import_module = "gex_gl")]
+    extern "C" {
+        fn gex_gl_get_string(name: u32) -> *const u8;
+        fn gex_gl_fence_sync(condition: u32, flags: u32) -> *mut c_void;
+        fn gex_gl_client_wait_sync(sync: *mut c_void, flags: u32, timeout: u64) -> u32;
+        fn gex_gl_wait_sync(sync: *mut c_void, flags: u32, timeout: u64);
+        fn gex_gl_delete_sync(sync: *mut c_void);
+        fn gex_gl_is_sync(sync: *mut c_void) -> u8;
+        fn gex_gl_get_synciv(sync: *mut c_void, pname: u32, buf_size: i32, length: *mut i32, values: *mut i32);
+        fn gex_gl_egl_image_target_texture_2d(target: u32, image: *mut c_void);
+        fn gex_gl_egl_image_target_renderbuffer(target: u32, image: *mut c_void);
+    }
+
+    pub fn lookup(name: &str) -> *mut c_void {
+        match name {
+            "eglGetPlatformDisplayEXT" => super::eglGetPlatformDisplayEXT as *const () as *mut c_void,
+            "eglCreateImageKHR" => super::eglCreateImageKHR as *const () as *mut c_void,
+            "eglDestroyImageKHR" => super::eglDestroyImageKHR as *const () as *mut c_void,
+            "eglCreateSyncKHR" => super::eglCreateSyncKHR as *const () as *mut c_void,
+            "eglDestroySyncKHR" => super::eglDestroySyncKHR as *const () as *mut c_void,
+            "eglClientWaitSyncKHR" => super::eglClientWaitSyncKHR as *const () as *mut c_void,
+            "eglWaitSyncKHR" => super::eglWaitSyncKHR as *const () as *mut c_void,
+            "eglGetSyncAttribKHR" => super::eglGetSyncAttribKHR as *const () as *mut c_void,
+            "glGetString" => gex_gl_get_string as *const () as *mut c_void,
+            "glFenceSync" => gex_gl_fence_sync as *const () as *mut c_void,
+            "glClientWaitSync" => gex_gl_client_wait_sync as *const () as *mut c_void,
+            "glWaitSync" => gex_gl_wait_sync as *const () as *mut c_void,
+            "glDeleteSync" => gex_gl_delete_sync as *const () as *mut c_void,
+            "glIsSync" => gex_gl_is_sync as *const () as *mut c_void,
+            "glGetSynciv" => gex_gl_get_synciv as *const () as *mut c_void,
+            "glEGLImageTargetTexture2DOES" => gex_gl_egl_image_target_texture_2d as *const () as *mut c_void,
+            "glEGLImageTargetRenderbufferStorageOES" => gex_gl_egl_image_target_renderbuffer as *const () as *mut c_void,
+            other => lookup_gl_thunk(other),
+        }
+    }
 }
 
 /// What is current on the calling thread, to be put back.
@@ -132,6 +204,7 @@ pub type EGLSync = *mut c_void;
 pub const EGL_SYNC_FENCE_KHR: EGLenum = 0x30F9;
 pub const EGL_SYNC_STATUS_KHR: EGLint = 0x30F1;
 pub const EGL_SIGNALED_KHR: EGLint = 0x30F2;
+pub const EGL_TIMEOUT_EXPIRED_KHR: EGLint = 0x30F5;
 pub const EGL_CONDITION_SATISFIED_KHR: EGLint = 0x30F6;
 pub const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: EGLint = 0x0001;
 pub const EGL_FOREVER_KHR: u64 = u64::MAX;
@@ -185,9 +258,17 @@ pub fn destroy_image(display: EGLDisplay, image: EGLImage) -> bool {
 }
 
 /// An entry point by name, or null.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn proc_address(name: &str) -> *mut c_void {
     let n = CString::new(name).unwrap();
     unsafe { eglGetProcAddress(n.as_ptr()) }
+}
+
+/// An entry point by name, or null (resolved to generated exact-signature
+/// wasm32 thunks forwarding to JS WebGL2 / virtual EGL imports).
+#[cfg(target_arch = "wasm32")]
+pub fn proc_address(name: &str) -> *mut c_void {
+    wasm_thunks::lookup(name)
 }
 
 /// A C string the driver owns, as Rust's.

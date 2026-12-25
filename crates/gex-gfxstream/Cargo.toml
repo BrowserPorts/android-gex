@@ -10,5 +10,8 @@ description = "gfxstream's wire protocol, as Android's emulator image speaks it:
 # The host's side (`host`), which links the host's EGL and OpenGL ES (Mesa).
 # Off for users that only read the protocol.
 host = []
+# Browser WebGL2 host (`wasm-host`), which compiles `host` for wasm32 against
+# JS virtual-EGL and WebGL2 imports without linking native libEGL.
+wasm-host = []
 
 [dependencies]

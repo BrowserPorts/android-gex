@@ -12,7 +12,17 @@
 //! so the texture's first row is the top of the screen.
 
 use super::gl::{self, Fns};
+use super::log::gfx_log;
 use super::Renderer;
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "gex_gl")]
+extern "C" {
+    /// Present the posted ColorBuffer's root texture directly onto the
+    /// browser `OffscreenCanvas` default framebuffer (with vertical flip,
+    /// avoiding any `glReadPixels` CPU roundtrip).
+    fn gex_gl_present(tex: u32, width: u32, height: u32, posts: u32);
+}
 
 /// `HWC2_COMPOSITION_DEVICE` and `_SOLID_COLOR`.
 const DEVICE: u32 = 2;
@@ -276,7 +286,7 @@ impl Drawer {
                     (f.glUniform4f)(self.color, c(0), c(1), c(2), c(3));
                 }
                 m => {
-                    eprintln!("[gex] gfxstream: a layer of composition mode {m} is not composed (gfxstream's host refuses it)");
+                    gfx_log!("[gex] gfxstream: a layer of composition mode {m} is not composed (gfxstream's host refuses it)");
                     return;
                 }
             }
@@ -284,7 +294,7 @@ impl Drawer {
                 BLEND_NONE => (f.glDisable)(gl::GL_BLEND),
                 BLEND_PREMULTIPLIED => {}
                 b => {
-                    eprintln!("[gex] gfxstream: a layer of blend mode {b} is not composed (gfxstream's host refuses it)");
+                    gfx_log!("[gex] gfxstream: a layer of blend mode {b} is not composed (gfxstream's host refuses it)");
                     return;
                 }
             }
@@ -318,15 +328,15 @@ impl Renderer {
     /// asked and for display 0, the target posted. Whether it was done.
     pub fn compose(&mut self, buf: &[u8], post: bool) -> bool {
         let Some(req) = Request::parse(buf) else {
-            eprintln!("[gex] gfxstream: a compose request of version {:?} or too short", u32_at(buf, 0));
+            gfx_log!("[gex] gfxstream: a compose request of version {:?} or too short", u32_at(buf, 0));
             return false;
         };
         if req.display != 0 {
-            eprintln!("[gex] gfxstream: composing for display {}: only display 0 is here", req.display);
+            gfx_log!("[gex] gfxstream: composing for display {}: only display 0 is here", req.display);
             return false;
         }
         let Some(target) = self.objects.color_buffers.get(&req.target) else {
-            eprintln!("[gex] gfxstream: composing into color buffer {}, which is not there", req.target);
+            gfx_log!("[gex] gfxstream: composing into color buffer {}, which is not there", req.target);
             return false;
         };
         let (tw, th, ttex) = (target.width as i32, target.height as i32, target.tex);
@@ -336,7 +346,7 @@ impl Renderer {
             .map(|l| match (l.mode, self.objects.color_buffers.get(&l.color_buffer)) {
                 (DEVICE, Some(c)) => (c.width as f32, c.height as f32, c.tex),
                 (DEVICE, None) => {
-                    eprintln!("[gex] gfxstream: a layer's color buffer {} is not there", l.color_buffer);
+                    gfx_log!("[gex] gfxstream: a layer's color buffer {} is not there", l.color_buffer);
                     (1.0, 1.0, 0)
                 }
                 _ => (1.0, 1.0, 0),
@@ -348,7 +358,7 @@ impl Renderer {
                 match Drawer::new(f) {
                     Ok(d) => drawer = Some(d),
                     Err(e) => {
-                        eprintln!("[gex] gfxstream: the compositor could not be made: {e}");
+                        gfx_log!("[gex] gfxstream: the compositor could not be made: {e}");
                         return false;
                     }
                 }
@@ -383,11 +393,11 @@ impl Renderer {
     /// held until another is.
     pub fn post(&mut self, handle: u32) {
         let Some(c) = self.objects.color_buffers.get_mut(&handle) else {
-            eprintln!("[gex] gfxstream: posting color buffer {handle}, which is not there");
+            gfx_log!("[gex] gfxstream: posting color buffer {handle}, which is not there");
             return;
         };
         c.hold(true);
-        let (w, h) = (c.width, c.height);
+        let (tex, w, h) = (c.tex, c.width, c.height);
         let old = std::mem::replace(&mut self.shown, handle);
         if old != 0 {
             if let Some(o) = self.objects.color_buffers.get_mut(&old) {
@@ -396,19 +406,32 @@ impl Renderer {
             self.free_if_unused(old);
         }
         self.posts += 1;
-        if self.sink.is_none() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let posts = self.posts as u32;
+            self.with_root(|_| unsafe {
+                gex_gl_present(tex, w, h, posts);
+            });
+            let _ = self.sink.as_ref();
             return;
         }
-        if let Some(min) = self.sink_min_interval {
-            if self.last_sink_at.is_some_and(|t| t.elapsed() < min) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = tex;
+            if self.sink.is_none() {
                 return;
             }
-        }
-        self.last_sink_at = Some(std::time::Instant::now());
-        let rgba = self.read_color_buffer(handle, 0, 0, w as i32, h as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, (w * h * 4) as usize);
-        let frame = Frame { width: w, height: h, rgba, number: self.posts };
-        if let Some(s) = self.sink.as_mut() {
-            s(&frame);
+            if let Some(min) = self.sink_min_interval {
+                if self.last_sink_at.is_some_and(|t| t.elapsed() < min) {
+                    return;
+                }
+            }
+            self.last_sink_at = Some(std::time::Instant::now());
+            let rgba = self.read_color_buffer(handle, 0, 0, w as i32, h as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, (w * h * 4) as usize);
+            let frame = Frame { width: w, height: h, rgba, number: self.posts };
+            if let Some(s) = self.sink.as_mut() {
+                s(&frame);
+            }
         }
     }
 
@@ -433,12 +456,16 @@ impl Renderer {
     /// Where posted frames go (unthrottled).
     pub fn set_sink(&mut self, sink: Sink) {
         self.sink = Some(sink);
-        self.sink_min_interval = None;
-        self.last_sink_at = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.sink_min_interval = None;
+            self.last_sink_at = None;
+        }
     }
 
     /// Where posted frames go, skipping `glReadPixels` when fewer than
     /// `min_interval` has elapsed since the previous emitted frame.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_sink_throttled(&mut self, min_interval: std::time::Duration, sink: Sink) {
         self.sink = Some(sink);
         self.sink_min_interval = Some(min_interval);

@@ -17,15 +17,44 @@ pub mod displays;
 pub mod egl;
 pub mod gl;
 mod gles;
+pub(crate) mod log;
 pub mod yuv;
 pub mod objects;
 pub mod translator;
 
 use crate::{Arg, Call};
 use egl::*;
+use log::gfx_log;
 use std::ffi::c_char;
 use objects::Owner;
 use std::sync::{Arc, Mutex};
+
+/// A fence wait that paused a resumable `Thread::feed_resumable` call so a
+/// single-threaded browser WebGL2 Worker can yield to the event loop before
+/// resuming the remaining wire bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceWait {
+    /// `rcClientWaitSyncKHR(fence_handle, flags, timeout_ns)`
+    EglSync { handle: u64, timeout_ns: u64 },
+    /// `glClientWaitSyncAEMU(sync_handle, flags, timeout_ns)`
+    GlSync { handle: u64, flags: u32, timeout_ns: u64 },
+}
+
+/// Result of [`Thread::feed_resumable`].
+#[derive(Debug)]
+pub enum FeedOutcome {
+    /// All whole calls in `data` (and prior `pending`) finished.
+    Done(Vec<u8>),
+    /// Paused on an unsignaled fence; `out` holds answers for all calls before
+    /// the blocked call, and the blocked call plus any trailing bytes remain
+    /// intact in `Thread.pending`.
+    Blocked { out: Vec<u8>, wait: FenceWait },
+}
+
+pub(crate) enum RunOutcome {
+    Reply(Option<Vec<u8>>),
+    Blocked(FenceWait),
+}
 
 /// gfxstream's renderer version (`rendererVersion`).
 const RENDERER_VERSION: i32 = 1;
@@ -114,7 +143,9 @@ pub struct Renderer {
     /// (EGL_BAD_ACCESS), and a failure says which thread holds it.
     current_on: std::collections::HashMap<u32, std::thread::ThreadId>,
     sink: Option<compose::Sink>,
+    #[cfg(not(target_arch = "wasm32"))]
     sink_min_interval: Option<std::time::Duration>,
+    #[cfg(not(target_arch = "wasm32"))]
     last_sink_at: Option<std::time::Instant>,
     /// The guest's syncs (`glFenceSyncAEMU`) by handle, from 1.
     syncs: std::collections::HashMap<u64, usize>,
@@ -215,7 +246,34 @@ impl Renderer {
         unsafe { eglMakeCurrent(display, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         let max_version = if features.gles_dynamic_version { max_version_of(&host_version) } else { MaxVersion::Es2 };
         let configs = config::Configs::new(display, max_version > MaxVersion::Es2);
-        Ok(Renderer { display, egl_version: TRANSLATOR_EGL_VERSION, configs, features, max_version, host_extensions, root, root_surface, size, objects: Default::default(), threads: 0, drawer: None, shown: 0, posts: 0, displays: Default::default(), current_on: Default::default(), sink: None, sink_min_interval: None, last_sink_at: None, syncs: Default::default(), next_sync: 0, dma: None, fences: Default::default(), next_fence: 0 })
+        Ok(Renderer {
+            display,
+            egl_version: TRANSLATOR_EGL_VERSION,
+            configs,
+            features,
+            max_version,
+            host_extensions,
+            root,
+            root_surface,
+            size,
+            objects: Default::default(),
+            threads: 0,
+            drawer: None,
+            shown: 0,
+            posts: 0,
+            displays: Default::default(),
+            current_on: Default::default(),
+            sink: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            sink_min_interval: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_sink_at: None,
+            syncs: Default::default(),
+            next_sync: 0,
+            dma: None,
+            fences: Default::default(),
+            next_fence: 0,
+        })
     }
 
     /// `rcGetGLString`'s answer for `name`: the translator's string for the
@@ -344,7 +402,7 @@ impl Thread {
             // thread had it last: Mesa answers EGL_BAD_ACCESS for a context
             // still current on another thread.
             let err = unsafe { eglGetError() };
-            eprintln!(
+            gfx_log!(
                 "[gex] gfxstream: render thread {} (process {}): its context {} could not be made current on host thread {:?} (last current on {:?}): {:#x}",
                 self.id,
                 self.puid,
@@ -381,7 +439,7 @@ impl Thread {
         }
         let me = std::thread::current().id();
         if unsafe { eglMakeCurrent(r.display, d, rd, egl) } != EGL_TRUE {
-            eprintln!(
+            gfx_log!(
                 "[gex] gfxstream: render thread {}: rcMakeCurrent of context {context} on host thread {me:?} (last current on {:?}) failed: {:#x}",
                 self.id,
                 r.current_on.get(&context),
@@ -431,6 +489,53 @@ impl Thread {
         self.feed_with_stats(data, None)
     }
 
+    /// Resumable variant of [`Self::feed`]: if a call would block waiting on an
+    /// unsignaled fence (`rcClientWaitSyncKHR` or `glClientWaitSyncAEMU` with
+    /// `timeout > 0`), leaves that call and all following bytes in `pending`
+    /// and returns [`FeedOutcome::Blocked`] so a single-threaded browser Worker
+    /// can yield to the event loop and resume by calling `feed_resumable(&[], timed_out)`.
+    pub fn feed_resumable(&mut self, mut data: &[u8], mut timed_out: bool) -> FeedOutcome {
+        let mut out = Vec::new();
+        if self.broken.is_some() {
+            return FeedOutcome::Done(out);
+        }
+        self.rebind();
+        if self.flags_left > 0 {
+            let n = self.flags_left.min(data.len());
+            self.flags_left -= n;
+            data = &data[n..];
+        }
+        self.pending.extend_from_slice(data);
+        let buf = std::mem::take(&mut self.pending);
+        let mut at = 0;
+        loop {
+            match crate::next_call(&buf[at..]) {
+                Ok(Some((call, len))) => {
+                    match self.run_step(&call, true, timed_out) {
+                        RunOutcome::Reply(a) => {
+                            if let Some(a) = a {
+                                out.extend_from_slice(&a);
+                            }
+                            timed_out = false;
+                            at += len;
+                        }
+                        RunOutcome::Blocked(wait) => {
+                            self.pending = buf[at..].to_vec();
+                            return FeedOutcome::Blocked { out, wait };
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    self.broken = Some(e);
+                    break;
+                }
+            }
+        }
+        self.pending = buf[at..].to_vec();
+        FeedOutcome::Done(out)
+    }
+
     /// Like [`Self::feed`], optionally recording `(count, elapsed_ns)` per wire call name.
     pub fn feed_with_stats(
         &mut self,
@@ -453,6 +558,7 @@ impl Thread {
         loop {
             match crate::next_call(&buf[at..]) {
                 Ok(Some((call, len))) => {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(map) = stats.as_deref_mut() {
                         let t0 = std::time::Instant::now();
                         if let Some(a) = self.run(&call) {
@@ -462,7 +568,20 @@ impl Thread {
                         let e = map.entry(call.name).or_insert((0, 0));
                         e.0 += 1;
                         e.1 = e.1.saturating_add(ns);
-                    } else if let Some(a) = self.run(&call) {
+                        at += len;
+                        continue;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(map) = stats.as_deref_mut() {
+                        if let Some(a) = self.run(&call) {
+                            out.extend_from_slice(&a);
+                        }
+                        let e = map.entry(call.name).or_insert((0, 0));
+                        e.0 += 1;
+                        at += len;
+                        continue;
+                    }
+                    if let Some(a) = self.run(&call) {
                         out.extend_from_slice(&a);
                     }
                     at += len;
@@ -480,15 +599,25 @@ impl Thread {
 
     /// One call: its answer, if it has one.
     fn run(&mut self, call: &Call<'_>) -> Option<Vec<u8>> {
-        let (_, entry) = crate::entry(call.opcode)?;
+        match self.run_step(call, false, false) {
+            RunOutcome::Reply(a) => a,
+            RunOutcome::Blocked(_) => None,
+        }
+    }
+
+    fn run_step(&mut self, call: &Call<'_>, resumable: bool, timed_out: bool) -> RunOutcome {
+        let Some((_, entry)) = crate::entry(call.opcode) else {
+            return RunOutcome::Reply(None);
+        };
         if call.api != "renderControl" {
-            return self.gles(call, entry);
+            return self.gles_step(call, entry, resumable, timed_out);
         }
         let renderer = self.renderer.clone();
         let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
         let a = &call.args;
         let v = |i: usize| value(&a[i]);
-        let reply = |outs: &[&[u8]], ret: u64| Some(crate::answer(entry, call, outs, ret));
+        let reply = |outs: &[&[u8]], ret: u64| RunOutcome::Reply(Some(crate::answer(entry, call, outs, ret)));
+        let none = RunOutcome::Reply(None);
         match call.name {
             "rcGetRendererVersion" => reply(&[], RENDERER_VERSION as u64),
             "rcGetEGLVersion" => reply(&[&r.egl_version.0.to_le_bytes(), &r.egl_version.1.to_le_bytes()], 1),
@@ -551,7 +680,7 @@ impl Thread {
             }
             "rcSetPuid" => {
                 self.puid = v(0);
-                None
+                none
             }
             "rcCreateContext" => {
                 let owner = self.owner();
@@ -559,7 +688,7 @@ impl Thread {
             }
             "rcDestroyContext" => {
                 r.destroy_context(v(0) as u32);
-                None
+                none
             }
             "rcCreateWindowSurface" => {
                 let owner = self.owner();
@@ -567,7 +696,7 @@ impl Thread {
             }
             "rcDestroyWindowSurface" => {
                 r.destroy_window(v(0) as u32);
-                None
+                none
             }
             "rcCreateColorBuffer" => reply(&[], r.create_color_buffer(v(0) as u32, v(1) as u32, v(2) as u32) as u64),
             "rcCreateColorBufferDMA" => {
@@ -576,16 +705,16 @@ impl Thread {
                 reply(&[], r.create_color_buffer_of(v(0) as u32, v(1) as u32, v(2) as u32, v(3) as u32) as u64)
             }
             // With the refcount pipe, opening and closing count nothing.
-            "rcOpenColorBuffer" | "rcCloseColorBuffer" => None,
+            "rcOpenColorBuffer" | "rcCloseColorBuffer" => none,
             "rcOpenColorBuffer2" => reply(&[], 0),
             "rcSetWindowColorBuffer" => {
                 r.set_window_color_buffer(v(0) as u32, v(1) as u32);
-                None
+                none
             }
             "rcFlushWindowColorBuffer" => reply(&[], r.flush_window(v(0) as u32) as u32 as u64),
             "rcFlushWindowColorBufferAsync" | "rcFlushWindowColorBufferAsyncWithFrameNumber" => {
                 r.flush_window(v(0) as u32);
-                None
+                none
             }
             "rcMakeCurrent" => {
                 let ok = self.make_current(&mut r, v(0) as u32, v(1) as u32, v(2) as u32);
@@ -593,7 +722,7 @@ impl Thread {
             }
             "rcMakeCurrentAsync" => {
                 self.make_current(&mut r, v(0) as u32, v(1) as u32, v(2) as u32);
-                None
+                none
             }
             "rcCreateClientImage" => {
                 let owner = self.owner();
@@ -614,21 +743,37 @@ impl Thread {
                 reply(&[&h.to_le_bytes(), &thread.to_le_bytes()], 0)
             }
             "rcClientWaitSyncKHR" => {
-                let Some(egl) = r.fences.get(&v(0)).map(|f| f.egl) else { return reply(&[], EGL_CONDITION_SATISFIED_KHR as u64) };
+                let handle = v(0);
+                let timeout_ns = v(2);
+                let Some(egl) = r.fences.get(&handle).map(|f| f.egl) else {
+                    return reply(&[], EGL_CONDITION_SATISFIED_KHR as u64);
+                };
                 let display = r.display;
                 drop(r);
-                let res = sync_fns().map(|s| unsafe { (s.client_wait)(display, egl, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, v(2)) }).unwrap_or(EGL_CONDITION_SATISFIED_KHR);
+                if resumable {
+                    if timed_out {
+                        return reply(&[], EGL_TIMEOUT_EXPIRED_KHR as u32 as u64);
+                    }
+                    let res = sync_fns()
+                        .map(|s| unsafe { (s.client_wait)(display, egl, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0) })
+                        .unwrap_or(EGL_CONDITION_SATISFIED_KHR);
+                    if res == EGL_TIMEOUT_EXPIRED_KHR && timeout_ns > 0 {
+                        return RunOutcome::Blocked(FenceWait::EglSync { handle, timeout_ns });
+                    }
+                    return reply(&[], res as u32 as u64);
+                }
+                let res = sync_fns().map(|s| unsafe { (s.client_wait)(display, egl, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, timeout_ns) }).unwrap_or(EGL_CONDITION_SATISFIED_KHR);
                 reply(&[], res as u32 as u64)
             }
             "rcWaitSyncKHR" => {
                 if let (Some(f), Some(s)) = (r.fences.get(&v(0)), sync_fns()) {
                     unsafe { (s.wait)(r.display, f.egl, 0) };
                 }
-                None
+                none
             }
             "rcDestroySyncKHR" | "rcDestroySyncKHRAsync" => {
                 r.fence_unref(v(0));
-                entry.answers().then(|| crate::answer(entry, call, &[], 0))
+                RunOutcome::Reply(entry.answers().then(|| crate::answer(entry, call, &[], 0)))
             }
             "rcIsSyncSignaled" => {
                 let signaled = match (r.fences.get(&v(0)), sync_fns()) {
@@ -734,16 +879,16 @@ impl Thread {
                         let n = len.min(c.yuv.len());
                         b[..n].copy_from_slice(&c.yuv[..n]);
                     }
-                    _ => eprintln!("[gex] gfxstream: rcReadColorBufferYUV of color buffer {}, which is not a YUV one", v(0)),
+                    _ => gfx_log!("[gex] gfxstream: rcReadColorBufferYUV of color buffer {}, which is not a YUV one", v(0)),
                 }
                 reply(&[&b], 0)
             }
             // Taken and not used here: the swap interval of a window, the
             // process's name, host-side tracing.
-            "rcFBSetSwapInterval" | "rcSetProcessMetadata" | "rcSetTracingForPuid" => None,
+            "rcFBSetSwapInterval" | "rcSetProcessMetadata" | "rcSetTracingForPuid" => none,
             "rcFBPost" => {
                 r.post(v(0) as u32);
-                None
+                none
             }
             "rcCompose" | "rcComposeWithoutPost" | "rcComposeAsync" | "rcComposeAsyncWithoutPost" => {
                 let buf = match &a[1] {
@@ -754,35 +899,35 @@ impl Thread {
                 if entry.answers() {
                     reply(&[], done as u64)
                 } else {
-                    None
+                    none
                 }
             }
             "rcBindTexture" => {
                 r.bind_color_buffer(v(0) as u32, false);
-                None
+                none
             }
             "rcBindRenderbuffer" => {
                 r.bind_color_buffer(v(0) as u32, true);
-                None
+                none
             }
             "rcUpdateColorBufferDMA" | "rcReadColorBufferDMA" => {
                 let (Arg::Dma(addr), size) = (&a[7], v(8) as usize) else { return reply(&[], 0) };
                 let (cb, x, y, w, h, fmt, ty) = (v(0) as u32, v(1) as i32, v(2) as i32, v(3) as i32, v(4) as i32, v(5) as u32, v(6) as u32);
                 if *addr == 0 || r.dma.is_none() {
-                    eprintln!("[gex] gfxstream: {} with no DMA memory at {addr:#x}", call.name);
+                    gfx_log!("[gex] gfxstream: {} with no DMA memory at {addr:#x}", call.name);
                     return reply(&[], 0);
                 }
                 if call.name == "rcUpdateColorBufferDMA" {
                     let mut px = vec![0u8; size];
                     if !r.dma.as_ref().unwrap().read(*addr, &mut px) {
-                        eprintln!("[gex] gfxstream: rcUpdateColorBufferDMA: {size} bytes at {addr:#x} are not all DMA memory");
+                        gfx_log!("[gex] gfxstream: rcUpdateColorBufferDMA: {size} bytes at {addr:#x} are not all DMA memory");
                         return reply(&[], 0);
                     }
                     r.update_color_buffer(cb, x, y, w, h, fmt, ty, &px);
                 } else {
                     let px = r.read_color_buffer(cb, x, y, w, h, fmt, ty, size);
                     if !r.dma.as_ref().unwrap().write(*addr, &px) {
-                        eprintln!("[gex] gfxstream: rcReadColorBufferDMA: {size} bytes at {addr:#x} are not all DMA memory");
+                        gfx_log!("[gex] gfxstream: rcReadColorBufferDMA: {size} bytes at {addr:#x} are not all DMA memory");
                     }
                 }
                 reply(&[], 0)
@@ -804,14 +949,14 @@ impl Thread {
                 reply(&[&b], 0)
             }
             // `rcSelectChecksumHelper`: none was offered, so none is chosen.
-            "rcSelectChecksumHelper" => None,
+            "rcSelectChecksumHelper" => none,
             _ => {
                 not_yet(call.name);
                 // The guest waits for an answer it would get: zeros.
                 if entry.answers() {
                     reply(&[], 0)
                 } else {
-                    None
+                    none
                 }
             }
         }
@@ -851,7 +996,7 @@ impl Renderer {
         };
         let egl = unsafe { (f.create)(self.display, EGL_SYNC_FENCE_KHR, std::ptr::null()) };
         if egl.is_null() {
-            eprintln!("[gex] gfxstream: no EGL fence sync: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: no EGL fence sync: {:#x}", unsafe { eglGetError() });
             return 0;
         }
         if let Ok(g) = gl::fns() {
@@ -895,6 +1040,31 @@ impl Renderer {
         if r.fences.get(&handle).is_some_and(|f| f.destroy_when_signaled) {
             r.fence_unref(handle);
         }
+    }
+
+    /// Non-blocking poll for `goldfish_sync` (`OP_WAIT_FENCE`) on single-threaded
+    /// browser WebGL2 Workers: returns `true` once the fence has signaled (and
+    /// drops its `destroy_when_signaled` ref), or `false` if the caller should
+    /// yield to the event loop and retry.
+    pub fn poll_fence(renderer: &Mutex<Renderer>, handle: u64) -> bool {
+        let (display, egl) = {
+            let r = renderer.lock().unwrap_or_else(|e| e.into_inner());
+            match r.fences.get(&handle) {
+                Some(f) => (r.display, f.egl),
+                None => return true,
+            }
+        };
+        if let Some(s) = sync_fns() {
+            let res = unsafe { (s.client_wait)(display, egl, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0) };
+            if res == EGL_TIMEOUT_EXPIRED_KHR {
+                return false;
+            }
+        }
+        let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
+        if r.fences.get(&handle).is_some_and(|f| f.destroy_when_signaled) {
+            r.fence_unref(handle);
+        }
+        true
     }
 
     /// Drain any queued GL work on the renderer's root context.
@@ -1013,7 +1183,7 @@ fn not_yet(name: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut s = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !s.iter().any(|x| x == name) {
-        eprintln!("[gex] gfxstream: {name} is not done here yet");
+        gfx_log!("[gex] gfxstream: {name} is not done here yet");
         s.push(name.to_string());
     }
 }

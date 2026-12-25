@@ -18,6 +18,7 @@
 
 use super::egl::*;
 use super::gl::{self, Fns, Format};
+use super::log::gfx_log;
 use super::Renderer;
 use std::collections::HashMap;
 
@@ -164,7 +165,7 @@ impl Renderer {
         let was = Binding::current(self.display);
         let switch = !was.is(self.root, self.root_surface, self.root_surface);
         if switch && unsafe { eglMakeCurrent(self.display, self.root_surface, self.root_surface, self.root) } != EGL_TRUE {
-            eprintln!("[gex] gfxstream: the root context could not be made current: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: the root context could not be made current: {:#x}", unsafe { eglGetError() });
             return None;
         }
         let r = f(self.fns());
@@ -181,7 +182,7 @@ impl Renderer {
             match self.objects.contexts.get(&share) {
                 Some(c) => c.egl,
                 None => {
-                    eprintln!("[gex] gfxstream: rcCreateContext: no context {share} to share with");
+                    gfx_log!("[gex] gfxstream: rcCreateContext: no context {share} to share with");
                     return 0;
                 }
             }
@@ -190,7 +191,7 @@ impl Renderer {
         };
         let handle = self.objects.handle();
         let Some(cfg) = self.configs.list.get(config as usize).map(|c| c.host) else {
-            eprintln!("[gex] gfxstream: rcCreateContext: no config {config}");
+            gfx_log!("[gex] gfxstream: rcCreateContext: no config {config}");
             return 0;
         };
         let (major, minor) = match version {
@@ -201,7 +202,7 @@ impl Renderer {
         let attrs = [EGL_CONTEXT_CLIENT_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor, EGL_NONE];
         let egl = unsafe { eglCreateContext(self.display, cfg, shared, attrs.as_ptr()) };
         if egl.is_null() {
-            eprintln!("[gex] gfxstream: rcCreateContext: the host made no OpenGL ES {major}.{minor} context: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: rcCreateContext: the host made no OpenGL ES {major}.{minor} context: {:#x}", unsafe { eglGetError() });
             return 0;
         }
         self.objects.contexts.insert(handle, Context { egl, version, owner, arrays: HashMap::new() });
@@ -225,12 +226,12 @@ impl Renderer {
     pub fn create_window(&mut self, config: u32, width: u32, height: u32, owner: Owner) -> u32 {
         let handle = self.objects.handle();
         let Some(cfg) = self.configs.list.get(config as usize).map(|c| c.host) else {
-            eprintln!("[gex] gfxstream: rcCreateWindowSurface: no config {config}");
+            gfx_log!("[gex] gfxstream: rcCreateWindowSurface: no config {config}");
             return 0;
         };
         let surface = self.pbuffer(cfg, width, height);
         if surface.is_null() {
-            eprintln!("[gex] gfxstream: rcCreateWindowSurface: no {width}x{height} pbuffer: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: rcCreateWindowSurface: no {width}x{height} pbuffer: {:#x}", unsafe { eglGetError() });
             return 0;
         }
         self.objects.windows.insert(handle, Window { surface, config: cfg, width, height, color_buffer: 0, draw_context: 0, read_context: 0, owner });
@@ -264,7 +265,7 @@ impl Renderer {
         let w = self.objects.windows.get_mut(&handle).unwrap();
         w.surface = new;
         if new.is_null() {
-            eprintln!("[gex] gfxstream: a window surface could not be made {width}x{height}: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: a window surface could not be made {width}x{height}: {:#x}", unsafe { eglGetError() });
             return false;
         }
         w.width = width;
@@ -291,11 +292,11 @@ impl Renderer {
     /// takes its size.
     pub fn set_window_color_buffer(&mut self, window: u32, cb: u32) {
         if !self.objects.windows.contains_key(&window) {
-            eprintln!("[gex] gfxstream: rcSetWindowColorBuffer: no window {window}");
+            gfx_log!("[gex] gfxstream: rcSetWindowColorBuffer: no window {window}");
             return;
         }
         let Some(c) = self.objects.color_buffers.get_mut(&cb) else {
-            eprintln!("[gex] gfxstream: rcSetWindowColorBuffer: no color buffer {cb}");
+            gfx_log!("[gex] gfxstream: rcSetWindowColorBuffer: no color buffer {cb}");
             return;
         };
         c.hold(true);
@@ -310,7 +311,7 @@ impl Renderer {
     /// its color buffer, with the window's draw context; 0, or -1.
     pub fn flush_window(&mut self, window: u32) -> i32 {
         let Some(w) = self.objects.windows.get(&window) else {
-            eprintln!("[gex] gfxstream: rcFlushWindowColorBuffer: no window {window}");
+            gfx_log!("[gex] gfxstream: rcFlushWindowColorBuffer: no window {window}");
             return -1;
         };
         if w.color_buffer == 0 {
@@ -326,7 +327,7 @@ impl Renderer {
         let was = Binding::current(self.display);
         let switch = !was.is(ctx.egl, w.surface, w.surface);
         if switch && unsafe { eglMakeCurrent(self.display, w.surface, w.surface, ctx.egl) } != EGL_TRUE {
-            eprintln!("[gex] gfxstream: rcFlushWindowColorBuffer: the draw context could not be made current: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: rcFlushWindowColorBuffer: the draw context could not be made current: {:#x}", unsafe { eglGetError() });
             return -1;
         }
         blit_from_read_buffer(self.fns(), cb, ctx.version > GLES_API_2);
@@ -346,13 +347,13 @@ impl Renderer {
     /// its uploads are converted to.
     pub fn create_color_buffer_of(&mut self, width: u32, height: u32, internal: u32, framework: u32) -> u32 {
         if framework != 0 && super::yuv::data_size(framework, width, height).is_none() {
-            eprintln!("[gex] gfxstream: a color buffer of framework format {framework} cannot be made (gfxstream's host aborts here)");
+            gfx_log!("[gex] gfxstream: a color buffer of framework format {framework} cannot be made (gfxstream's host aborts here)");
             return 0;
         }
         let internal = if framework != 0 { gl::GL_RGBA } else { internal };
         let handle = self.objects.handle();
         let Some(format) = gl::color_buffer_format(internal) else {
-            eprintln!("[gex] gfxstream: a color buffer of format {internal:#x} cannot be made (gfxstream's host aborts here)");
+            gfx_log!("[gex] gfxstream: a color buffer of format {internal:#x} cannot be made (gfxstream's host aborts here)");
             return 0;
         };
         let display = self.display;
@@ -380,7 +381,7 @@ impl Renderer {
         });
         let Some((tex, image)) = made else { return 0 };
         if image.is_null() {
-            eprintln!("[gex] gfxstream: no EGL image of a color buffer's texture: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: no EGL image of a color buffer's texture: {:#x}", unsafe { eglGetError() });
         }
         self.objects.color_buffers.insert(handle, ColorBuffer { tex, image, width, height, format, format_checked: framework != 0, fbo: 0, framework, yuv: Vec::new(), refs: 1, holds: 0 });
         handle
@@ -418,7 +419,7 @@ impl Renderer {
             let (fw, w, h) = (c.framework, c.width, c.height);
             let need = super::yuv::data_size(fw, w, h).unwrap_or(0);
             if pixels.len() < need {
-                eprintln!("[gex] gfxstream: a YUV frame of {} bytes where {need} are needed", pixels.len());
+                gfx_log!("[gex] gfxstream: a YUV frame of {} bytes where {need} are needed", pixels.len());
                 return;
             }
             c.yuv = pixels[..need].to_vec();
@@ -440,12 +441,12 @@ impl Renderer {
         let display = self.display;
         let root = self.root;
         let Some(c) = self.objects.color_buffers.get(&handle) else {
-            eprintln!("[gex] gfxstream: rcUpdateColorBuffer: no color buffer {handle}");
+            gfx_log!("[gex] gfxstream: rcUpdateColorBuffer: no color buffer {handle}");
             return;
         };
         let need = (width.max(0) as usize) * (height.max(0) as usize) * pixel_bytes(gl::unsized_format(format), ty) as usize;
         if pixels.len() < need {
-            eprintln!("[gex] gfxstream: rcUpdateColorBuffer: {} bytes for a {width}x{height} rectangle that takes {need}", pixels.len());
+            gfx_log!("[gex] gfxstream: rcUpdateColorBuffer: {} bytes for a {width}x{height} rectangle that takes {need}", pixels.len());
             return;
         }
         let reformat = !c.format_checked && (ty != c.format.ty || format != c.format.format);
@@ -453,7 +454,7 @@ impl Renderer {
         let mut new = c.format;
         if reformat {
             new = gl::color_buffer_format(format).unwrap_or_else(|| {
-                eprintln!("[gex] gfxstream: a color buffer reformatted to an unknown format {format:#x}");
+                gfx_log!("[gex] gfxstream: a color buffer reformatted to an unknown format {format:#x}");
                 Format { internal: format, format, ty, bytes: 4 }
             });
             new.ty = ty;
@@ -491,7 +492,7 @@ impl Renderer {
     pub fn read_color_buffer(&mut self, handle: u32, x: i32, y: i32, width: i32, height: i32, format: u32, ty: u32, len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         let Some(c) = self.objects.color_buffers.get(&handle) else {
-            eprintln!("[gex] gfxstream: rcReadColorBuffer: no color buffer {handle}");
+            gfx_log!("[gex] gfxstream: rcReadColorBuffer: no color buffer {handle}");
             return out;
         };
         let (tex, mut fbo) = (c.tex, c.fbo);
@@ -534,7 +535,7 @@ impl Renderer {
     /// current context's bound 2D texture or renderbuffer.
     pub fn bind_color_buffer(&self, handle: u32, renderbuffer: bool) {
         let Some(c) = self.objects.color_buffers.get(&handle) else {
-            eprintln!("[gex] gfxstream: binding color buffer {handle}, which is not there");
+            gfx_log!("[gex] gfxstream: binding color buffer {handle}, which is not there");
             return;
         };
         if c.image.is_null() || unsafe { eglGetCurrentContext() }.is_null() {
@@ -558,7 +559,7 @@ impl Renderer {
             match self.objects.contexts.get(&context) {
                 Some(c) => c.egl,
                 None => {
-                    eprintln!("[gex] gfxstream: rcCreateClientImage: no context {context}");
+                    gfx_log!("[gex] gfxstream: rcCreateClientImage: no context {context}");
                     return 0;
                 }
             }
@@ -567,7 +568,7 @@ impl Renderer {
         };
         let egl = create_image(self.display, ctx, target, buffer as usize as *mut _);
         if egl.is_null() {
-            eprintln!("[gex] gfxstream: rcCreateClientImage: the host made no image: {:#x}", unsafe { eglGetError() });
+            gfx_log!("[gex] gfxstream: rcCreateClientImage: the host made no image: {:#x}", unsafe { eglGetError() });
             return 0;
         }
         let o = &mut self.objects;
@@ -586,7 +587,7 @@ impl Renderer {
         match self.objects.images.remove(&handle) {
             Some(i) => destroy_image(self.display, i.egl),
             None => {
-                eprintln!("[gex] gfxstream: rcDestroyClientImage: no image {handle}");
+                gfx_log!("[gex] gfxstream: rcDestroyClientImage: no image {handle}");
                 false
             }
         }
@@ -691,7 +692,7 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
             (f.glDeleteFramebuffers)(1, &fbo);
         } else {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| eprintln!("[gex] gfxstream: a window flushed from an OpenGL ES 2 host context is copied without turning it (no blit there)"));
+            SAID.call_once(|| gfx_log!("[gex] gfxstream: a window flushed from an OpenGL ES 2 host context is copied without turning it (no blit there)"));
             (f.glCopyTexSubImage2D)(gl::GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
         }
         if read != 0 {

@@ -27,7 +27,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/apis.rs"));
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "wasm-host"))]
 pub mod host;
 
 /// One API's calls.
