@@ -433,9 +433,14 @@ unsafe extern "C" fn napi_gl_destroy(env: NapiEnv, info: NapiCallbackInfo) -> Na
 
 // --- Part 2: Android gex-gfxstream pipe host ---
 
+enum GfxMsg {
+    Live(Vec<u8>),
+    Finish,
+}
+
 enum GfxPipe {
     OpenGles {
-        to: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+        to: Option<std::sync::mpsc::Sender<GfxMsg>>,
         from: std::sync::mpsc::Receiver<(Vec<u8>, Option<String>)>,
         out: VecDeque<u8>,
         broken: Option<String>,
@@ -728,6 +733,10 @@ fn attach_frame_sink(r: &mut Renderer, frame_path: Option<String>) {
 }
 
 fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<String>) -> Result<Arc<Mutex<Renderer>>, String> {
+    ensure_gfx_renderer_opts(width, height, dpi, frame_path, true)
+}
+
+fn ensure_gfx_renderer_opts(width: u32, height: u32, dpi: u32, frame_path: Option<String>, install_sink: bool) -> Result<Arc<Mutex<Renderer>>, String> {
     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = &st.renderer {
         return Ok(Arc::clone(r));
@@ -742,7 +751,9 @@ fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<Str
         },
     )?;
     r.set_dma(Box::new(NodeDma));
-    attach_frame_sink(&mut r, frame_path);
+    if install_sink {
+        attach_frame_sink(&mut r, frame_path);
+    }
     let arc = Arc::new(Mutex::new(r));
     st.renderer = Some(Arc::clone(&arc));
     st.display = Some((width, height, dpi));
@@ -753,7 +764,7 @@ fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<Str
 fn make_gfx_pipe(r: Arc<Mutex<Renderer>>, name: &str, proc_id: Option<u64>) -> Option<(GfxPipe, u64)> {
     match name {
         "opengles" => {
-            let (to, input) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (to, input) = std::sync::mpsc::channel::<GfxMsg>();
             let (answers, from) = std::sync::mpsc::channel();
             let rr = Arc::clone(&r);
             let join = std::thread::Builder::new()
@@ -761,8 +772,14 @@ fn make_gfx_pipe(r: Arc<Mutex<Renderer>>, name: &str, proc_id: Option<u64>) -> O
                 .stack_size(8 << 20)
                 .spawn(move || {
                     let mut thread = GfxThread::new(rr);
-                    while let Ok(buf) = input.recv() {
-                        let answer = thread.feed(&buf);
+                    while let Ok(msg) = input.recv() {
+                        let answer = match msg {
+                            GfxMsg::Live(buf) => thread.feed(&buf),
+                            GfxMsg::Finish => {
+                                thread.finish();
+                                Vec::new()
+                            }
+                        };
                         let broken = thread.broken.as_ref().map(|e| format!("{e:?}"));
                         if answers.send((answer, broken)).is_err() {
                             break;
@@ -795,7 +812,7 @@ fn pipe_write(pipe: &mut GfxPipe, data: &[u8], keep_reply: bool) -> i32 {
         GfxPipe::OpenGles { to, from, out, broken, .. } => {
             if broken.is_some() {
                 -5
-            } else if let Some((answer, err)) = to.as_ref().and_then(|t| t.send(data.to_vec()).ok()).and_then(|()| from.recv().ok()) {
+            } else if let Some((answer, err)) = to.as_ref().and_then(|t| t.send(GfxMsg::Live(data.to_vec())).ok()).and_then(|()| from.recv().ok()) {
                 if keep_reply {
                     out.extend(answer);
                 }
@@ -960,7 +977,7 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
 
     let res = (|| -> Result<(), String> {
         if has_renderer {
-            ensure_gfx_renderer(width, height, dpi, None)?;
+            ensure_gfx_renderer_opts(width, height, dpi, None, false)?;
         }
         // Replay every journaled op in exact serial order so host EGL/GLES
         // contexts, surfaces, color buffers, shaders, textures, and handle IDs
@@ -972,7 +989,7 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     let w = read_u32(jbytes, &mut jp)?;
                     let h = read_u32(jbytes, &mut jp)?;
                     let d = read_u32(jbytes, &mut jp)?;
-                    ensure_gfx_renderer(w, h, d, None)?;
+                    ensure_gfx_renderer_opts(w, h, d, None, false)?;
                 }
                 JOP_OPEN => {
                     let handle = read_u32(jbytes, &mut jp)?;
@@ -980,7 +997,7 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     let nlen = read_u32(jbytes, &mut jp)? as usize;
                     let name = std::str::from_utf8(read_slice(jbytes, &mut jp, nlen)?)
                         .map_err(|_| "invalid utf-8 pipe name".to_string())?;
-                    let r = ensure_gfx_renderer(if width > 0 { width } else { 1080 }, if height > 0 { height } else { 1920 }, if dpi > 0 { dpi } else { 480 }, None)?;
+                    let r = ensure_gfx_renderer_opts(if width > 0 { width } else { 1080 }, if height > 0 { height } else { 1920 }, if dpi > 0 { dpi } else { 480 }, None, false)?;
                     let (pipe, _) = make_gfx_pipe(r, name, Some(pid))
                         .ok_or_else(|| format!("gfxstream restore: cannot reopen pipe {name}"))?;
                     let prev = {
@@ -1118,6 +1135,24 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                 }
                 other => return Err(format!("unknown gfxstream pipe kind {other}")),
             }
+        }
+        // Drain every live render thread before finalizing host state so queued
+        // GL work from replay completes even without journaled waitFence ops.
+        for pipe in st.pipes.values() {
+            if let GfxPipe::OpenGles { to: Some(tx), from, broken: None, .. } = pipe {
+                if tx.send(GfxMsg::Finish).is_ok() {
+                    let _ = from.recv();
+                }
+            }
+        }
+        let renderer = st.renderer.clone();
+        drop(st);
+        if let Some(r) = renderer {
+            let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
+            r.finish_root();
+            r.drop_signaled_destroy_fences();
+            attach_frame_sink(&mut r, None);
+            r.emit_shown();
         }
         Ok(())
     })();

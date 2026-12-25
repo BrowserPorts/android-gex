@@ -415,6 +415,17 @@ impl Thread {
         true
     }
 
+    /// Drain any queued GL work on this render thread's current context.
+    pub fn finish(&mut self) {
+        if self.broken.is_some() || self.context == 0 {
+            return;
+        }
+        self.rebind();
+        if let Ok(f) = gl::fns() {
+            unsafe { (f.glFinish)() };
+        }
+    }
+
     /// Bytes from the guest; what the host answers, in order.
     pub fn feed(&mut self, mut data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -865,6 +876,31 @@ impl Renderer {
         let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
         if r.fences.get(&handle).is_some_and(|f| f.destroy_when_signaled) {
             r.fence_unref(handle);
+        }
+    }
+
+    /// Drain any queued GL work on the renderer's root context.
+    pub fn finish_root(&mut self) {
+        self.with_root(|f| unsafe { (f.glFinish)() });
+    }
+
+    /// Drop fences created with `destroy_when_signaled` after all render
+    /// threads and the root context have been drained with `glFinish`.
+    /// `gfxstreamWaitFence` is not journaled, so those fences would otherwise
+    /// keep their second reference forever; every guest path treats a missing
+    /// fence handle as already signaled.
+    pub fn drop_signaled_destroy_fences(&mut self) {
+        let drop_ids: Vec<u64> = self
+            .fences
+            .iter()
+            .filter_map(|(&id, f)| f.destroy_when_signaled.then_some(id))
+            .collect();
+        for id in drop_ids {
+            if let Some(f) = self.fences.remove(&id) {
+                if let Some(s) = sync_fns() {
+                    unsafe { (s.destroy)(self.display, f.egl) };
+                }
+            }
         }
     }
 
