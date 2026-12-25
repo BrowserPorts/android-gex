@@ -32,8 +32,8 @@ export function makePageFsControl() {
 
 /** Signal all waiting PageFs callers that the PageFs host has stopped or crashed. */
 export function markPageFsDead(control) {
-  const sab = control?.ctl ?? control;
-  if (!sab || sab.byteLength < HEAD) return;
+  const sab = control instanceof SharedArrayBuffer ? control : control?.ctl;
+  if (!(sab instanceof SharedArrayBuffer) || sab.byteLength < HEAD) return;
   const i32 = new Int32Array(sab);
   Atomics.store(i32, HOST_GONE, 1);
   Atomics.add(i32, 1, 1);
@@ -59,9 +59,9 @@ export function setPageFs(c) {
 
 /** Reclaim any PageFs slots held by a terminated or crashed Worker (`ownerId`). */
 export function recoverPageFsOwner(control, ownerId) {
-  const sab = control?.ctl ?? control;
+  const sab = control instanceof SharedArrayBuffer ? control : control?.ctl;
   const id = ownerId | 0;
-  if (!sab || id <= 0 || sab.byteLength < OWNER_BASE + SLOTS * 4) return;
+  if (!(sab instanceof SharedArrayBuffer) || id <= 0 || sab.byteLength < OWNER_BASE + SLOTS * 4) return;
   const i32 = new Int32Array(sab);
   const ownerBaseI32 = OWNER_BASE / 4;
   for (let s = 0; s < SLOTS; s++) {
