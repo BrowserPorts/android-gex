@@ -7,7 +7,7 @@
 
 use gex_kernel::errno::Errno;
 use gex_kernel::goldfishpipe::{Service, Services};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[link(wasm_import_module = "gex_env")]
 extern "C" {
@@ -25,6 +25,22 @@ extern "C" {
 }
 
 static HAVE_GFXSTREAM: AtomicBool = AtomicBool::new(false);
+static GFX_LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Number of live gfxstream pipes and address-space DMA blocks owned by this
+/// guest process. Checked before allowing a main thread to hibernate to zero
+/// Workers.
+#[no_mangle]
+pub extern "C" fn gex_gfx_live() -> u32 {
+    GFX_LIVE.load(Ordering::Acquire)
+}
+
+/// Reset the process-wide live gfxstream handle count in a fork child before
+/// its inherited descriptors are adopted (the child inherits a copy of the
+/// parent's memory and does not run the parent's `Drop`s).
+pub(crate) fn reset_live() {
+    GFX_LIVE.store(0, Ordering::Release);
+}
 
 /// Enable or disable the emulator-host devices (`vsock`, `hvc`, `dmaheap`,
 /// `goldfish_pipe_dprctd`, `goldfish_address_space`, `goldfish_sync`).
@@ -53,10 +69,16 @@ impl gex_kernel::goldfishas::Host for DmaHost {
             return None;
         }
         let r = unsafe { gfxstream_dma_alloc(size as u32) };
-        (r >= 0).then_some(r as u32 as u64)
+        if r >= 0 {
+            GFX_LIVE.fetch_add(1, Ordering::AcqRel);
+            Some(r as u32 as u64)
+        } else {
+            None
+        }
     }
 
     fn free_block(&self, offset: u64) {
+        let _ = GFX_LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
         unsafe { gfxstream_dma_free(offset as u32) };
     }
 
@@ -120,6 +142,7 @@ impl Services for Host {
             return None;
         }
         crate::gfxpipe_ref(h as u32);
+        GFX_LIVE.fetch_add(1, Ordering::AcqRel);
         Some(Box::new(RemotePipe { handle: h as u32 }))
     }
 }
@@ -127,6 +150,7 @@ impl Services for Host {
 /// Adopt an already-referenced host gfxstream pipe handle (received over Binder
 /// or inherited across fork).
 pub fn adopt_pipe(handle: u32) -> Box<dyn Service> {
+    GFX_LIVE.fetch_add(1, Ordering::AcqRel);
     Box::new(RemotePipe { handle })
 }
 
@@ -182,6 +206,7 @@ impl Service for RemotePipe {
 
 impl Drop for RemotePipe {
     fn drop(&mut self) {
+        let _ = GFX_LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
         if crate::gfxpipe_unref(self.handle) == 0 {
             unsafe { gfxstream_close(self.handle) };
         }

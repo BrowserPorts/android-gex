@@ -14627,6 +14627,16 @@ pub extern "C" fn gex_hibernate_detach() -> i32 {
     if why != 0 {
         return why;
     }
+    // An unthreaded process does not retain translated modules in the shared
+    // registry until its first thread/hibernation edge. Backfill now so the
+    // Worker that resumes this thread catches up without re-translating.
+    with_jit_only(|j| {
+        if !j.ever_threaded {
+            backfill_registry(j);
+            j.ever_threaded = true;
+            regview::set_threaded(true);
+        }
+    });
     #[cfg(feature = "shared-memory")]
     PROMISED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     waitq::detach_for_hibernate();
@@ -14889,6 +14899,7 @@ pub extern "C" fn gex_adopt_child(
     if gex_has_host() != 0 {
         forget_copied_host();
     }
+    gfxstream::reset_live();
     FORK_COPY.store(true, std::sync::atomic::Ordering::Relaxed);
     // The slot maps the copied low region names are the parent's.
     dense::child();

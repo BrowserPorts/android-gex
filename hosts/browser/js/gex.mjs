@@ -2287,7 +2287,7 @@ export class Gex {
 
   /** `threw`: after a throw (worker.mjs), which may have left the shim's
    *  heap mid-call, so nothing more is asked of it. */
-  releaseWorker(threw = false, forgetMem = undefined) {
+  releaseWorker(threw = false, forgetMem = undefined, keepMemory = false) {
     if (this.#stackTop !== null) {
       // The census first: its timer calls into this instance every 3 s
       // (gex_alloc, gex_wait_census). An ordinary exit has `close` stop it
@@ -2309,6 +2309,7 @@ export class Gex {
       try { this.#shim?.exports?.gex_worker_release?.(); } catch {}
       this.#stackTop = null;
     }
+    if (keepMemory) return;
     const doForget = forgetMem ?? this.#ownsMemory;
     if (doForget) {
       const span = this.#wide ? BigInt(LIMIT64_BYTES) : 0x1_0000_0000n;
@@ -2319,6 +2320,9 @@ export class Gex {
       wasmMemoryGone(this.#wide ? 'a process memory64' : 'a process memory', this.#kernelSpec?.spare);
     }
   }
+
+  get moduleStore() { return this.#moduleStore; }
+  get ownsMemory() { return this.#ownsMemory; }
 
   /**
    * Translated modules this Worker has installed into its own dispatch tables.
@@ -5076,7 +5080,7 @@ export class Gex {
    *  with `blocked: true` so `gex_wake` completes or re-parks the wait. */
   async resumeThread(shimWasm, guestWasm, thread) {
     this.#threaded();
-    this.#threadTid = thread.tid;
+    this.#threadTid = thread.hibMain ? 0 : thread.tid;
     this.#cloneAt = thread.cloneAt;
     // Restored hibernated threads wake after main's `snapReset` cleared
     // `PROMISED` (`gex_worker_slots_reset`), so they must not decrement it.
@@ -9801,15 +9805,22 @@ export class Gex {
         const c = e.gex_wait_code?.(ctx) ?? -1;
         return (c >= 0 && c < WAIT_KINDS.length ? WAIT_KINDS[c] : `w${c}`).replace(/\s+/g, '_');
       };
+      const isMain = !!this.#snapMainWorker;
+      const canMainHib = () => isMain && this.#allowMainHibernate() && (e.gex_my_pid?.() ?? 0) > 1 && !this.#lastForkAt;
+      const hibEligibleNow = () => (!isMain || canMainHib());
       const tryHibernate = () => {
-        if (this.#threadTid === 0) return null;
+        if (!hibEligibleNow()) return null;
         const hibMs = this.#hibernateThresholdMs();
         if (!hibMs || performance.now() - idleSince < hibMs) return null;
         if (this.#hibernateSuppressed) return noteHibSkip('suppressed');
         if (this.#usedGpu) return noteHibSkip('gpu');
+        if (isMain && (e.gex_gfx_live?.() ?? 0) > 0) return noteHibSkip('gfx');
         if (this.#net && !this.#netShared) return noteHibSkip('net');
         if ((SP_CODE && single.on) || this.#callouts.length || this.#vfork.length || this.#snapRec || this.#kernel?.k_snap_pending?.()) return noteHibSkip('guard');
-        if (e.gex_exited?.() || (e.gex_exec_gen?.() ?? 0) !== this.adoptGen) return noteHibSkip('exited');
+        const curGen = e.gex_exec_gen?.() ?? 0;
+        if (e.gex_exited?.() || (!isMain && curGen !== this.adoptGen)) return noteHibSkip('exited');
+        const realTid = isMain ? (e.gex_snap_tid?.() ?? 0) : this.#threadTid;
+        if (realTid <= 0) return noteHibSkip('tid0');
         const deadlineMs = e.gex_hibernate_deadline_ms?.() ?? -1;
         if (deadlineMs < 0) return noteHibSkip(`dlNeg:${waitTag()}`);
         const baseHibMs = this.#baseHibernateThresholdMs();
@@ -9823,9 +9834,13 @@ export class Gex {
         for (let i = 0; i < qn; i++) queues[i] = e.gex_wait_queue_at(i) >>> 0;
         const rc = e.gex_hibernate_detach?.() ?? -99;
         if (rc !== 1) return noteHibSkip(`detach:${rc}`);
+        const lazyInherited = isMain && this.#lazyInherited.length
+          ? this.#lazyInherited.map((x) => [x.mod, x.need, x.denseBase, x.denseSpan, x.pureDense])
+          : undefined;
         return {
           hibernate: {
-            tid: this.#threadTid,
+            tid: realTid,
+            wasMain: isMain,
             ctx,
             pc,
             slot,
@@ -9833,9 +9848,13 @@ export class Gex {
             queues,
             deadlineMs,
             deadlineAt,
-            execGen: this.adoptGen,
+            execGen: isMain ? curGen : this.adoptGen,
             cloneAt: this.#cloneAt,
             procOpts: this.#opts,
+            ownsMemory: this.#ownsMemory,
+            memoryId: this.#memoryId,
+            lazyInherited,
+            inheritedDenseRefs: isMain ? (this.#inheritedDenseRefs ?? undefined) : undefined,
             ranGuest: this.#ranGuestSinceResume,
             backoff: this.#hibernateBackoff,
             waitKind: waitTag(),
@@ -9928,8 +9947,8 @@ export class Gex {
               });
             }
           }
-          const hibPermSkip = this.#hibernateSuppressed || this.#usedGpu || (this.#net && !this.#netShared);
-          const hibCheckMs = (this.#threadTid !== 0 && !hibPermSkip) ? this.#hibernateThresholdMs() : 0;
+          const hibPermSkip = this.#hibernateSuppressed || this.#usedGpu || (isMain && (e.gex_gfx_live?.() ?? 0) > 0) || (this.#net && !this.#netShared);
+          const hibCheckMs = (hibEligibleNow() && !hibPermSkip) ? this.#hibernateThresholdMs() : 0;
           if (hibCheckMs > 0 && performance.now() - idleSince >= hibCheckMs) {
             woke = e.gex_wake();
             if (woke === 1) break;
@@ -9939,7 +9958,7 @@ export class Gex {
           const hib = (!hibPermSkip || !hibSkipReported) ? tryHibernate() : null;
           if (hib) return hib;
           let capMs = (this.#evictStash.size || this.#sweepGcOwed || (this.#markOwed && synthGaveBack)) ? this.#nextEvictSweepMs(synthGaveBack) : 0;
-          if (this.#threadTid !== 0 && !this.#hibernateSuppressed && !this.#usedGpu && !(this.#net && !this.#netShared)) {
+          if (hibEligibleNow() && !hibPermSkip) {
             const hibMs = this.#hibernateThresholdMs();
             if (hibMs > 0) {
               let elapsed = performance.now() - idleSince;
@@ -11872,9 +11891,15 @@ export class Gex {
   /** Optional diagnostic callback invoked when a process creates a moduleStore. */
   onModuleStore = null;
 
+  #allowMainHibernate() {
+    if ((SP_CODE && single.on) || denseArg(this.#opts, this.#dense) !== 1) return false;
+    const raw = this.#opts?.hibernateMain ?? globalThis.GEX_HIBERNATE_MAIN ?? globalThis.process?.env?.GEX_HIBERNATE_MAIN;
+    return raw === 1 || raw === true || raw === '1';
+  }
+
   #baseHibernateThresholdMs() {
     if ((SP_CODE && single.on) || denseArg(this.#opts, this.#dense) !== 1) return 0;
-    const raw = globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
+    const raw = this.#opts?.hibernateMs ?? globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
     if (raw === undefined) return 0;
     const ms = Number(raw);
     return ms > 0 && Number.isFinite(ms) ? ms : 0;
@@ -11897,7 +11922,7 @@ export class Gex {
     }
     const raw = globalThis.GEX_IDLE_GIVEBACK_MS ?? globalThis.process?.env?.GEX_IDLE_GIVEBACK_MS;
     let ms = raw === undefined ? 30000 : Number(raw);
-    const hibBaseRaw = globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
+    const hibBaseRaw = this.#opts?.hibernateMs ?? globalThis.GEX_HIBERNATE_MS ?? globalThis.process?.env?.GEX_HIBERNATE_MS;
     const hibBase = hibBaseRaw === undefined ? 0 : Number(hibBaseRaw);
     if (hibBase > 0 && Number.isFinite(hibBase) && (ms <= 0 || hibBase < ms)) ms = hibBase;
     this.#idleGivebackMs = ms > 0 && Number.isFinite(ms) ? (ms >>> 0) : 0;

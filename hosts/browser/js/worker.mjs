@@ -1141,6 +1141,12 @@ async function handle(msg) {
     }
     return env;
   };
+  if (msg.hibernateMs !== undefined && globalThis.GEX_HIBERNATE_MS === undefined) {
+    globalThis.GEX_HIBERNATE_MS = msg.hibernateMs;
+  }
+  if (msg.hibernateMain !== undefined && globalThis.GEX_HIBERNATE_MAIN === undefined) {
+    globalThis.GEX_HIBERNATE_MAIN = msg.hibernateMain;
+  }
   const cowMem = msg.child?.cowMemory ?? null;
   const cowMemId = msg.child?.cowMemoryId ?? undefined;
   let gex;
@@ -1154,8 +1160,8 @@ async function handle(msg) {
       // A fork child may arrive with a COW-mapped memory (`child.cowMemory`) or
       // an exited process's memory, zeroed (`recycledMemory`, host.mjs).
       memory: msg.memory ?? cowMem ?? msg.recycledMemory ?? null,
-      ownsMemory: !msg.memory && !msg.recycledMemory,
-      memoryId: cowMemId,
+      ownsMemory: msg.hibMain ? !!msg.ownsMemory : (!msg.memory && !msg.recycledMemory),
+      memoryId: msg.hibMain ? msg.memoryId : cowMemId,
       moduleStore: msg.moduleStore ?? null,
       sharedColdStore: msg.sharedColdStore ?? null,
       shared: !!msg.shared,
@@ -1184,7 +1190,8 @@ async function handle(msg) {
   // Module-scope, so a `sharedModule` message (which arrives outside this
   // handler's run/adopt/thread path) can reach this Worker's runtime.
   workerGex = gex;
-  gex.setSnapMain(msg.kind !== 'thread' || !!msg.snapMain);
+  gex.setSnapMain(msg.kind !== 'thread' || !!msg.snapMain || !!msg.hibMain);
+  if (msg.hibMain) recyclable = false;
   if (msg.snapScanTable) gex.setSnapScanTable(msg.snapScanTable);
   if (msg.sharedColdStore) gex.setSharedColdStore(msg.sharedColdStore);
   gex.setDoorWord(msg.doorWord);
@@ -1697,8 +1704,8 @@ async function handle(msg) {
     // an abandoned process stack.
     // A restored snapshot's first thread is its process's, as the Worker
     // that ran `load` was (`ProcessHost.restore`).
-    const asThread = msg.kind === 'thread' && !msg.snapMain;
-    if (asThread && globalThis.process?.env?.GEX_MEM_CENSUS_SECS) {
+    const asThread = msg.kind === 'thread' && !msg.snapMain && !msg.hibMain;
+    if ((asThread || globalThis.GEX_HIBERNATE_MAIN || globalThis.process?.env?.GEX_HIBERNATE_MAIN === '1') && globalThis.process?.env?.GEX_MEM_CENSUS_SECS) {
       gex.onHibSkip = (reason) => {
         try { port.post({ kind: 'hib-skip', reason }); } catch {}
       };
@@ -1718,7 +1725,7 @@ async function handle(msg) {
     // reserves its address space, did -- about one process in a hundred
     // under load, which the parent's CreateProcess saw as a child that died
     // at once). Growing by nothing takes the memory's present length.
-    if (asThread && !gone && gex.memory) {
+    if ((asThread || msg.hibMain) && !gone && gex.memory) {
       try {
         gex.memory.grow(0);
       } catch {
@@ -1743,9 +1750,9 @@ async function handle(msg) {
         } catch {}
       };
       gex.onModuleStore = reportStore;
-      if (!asThread && msg.moduleStore) reportStore(msg.moduleStore);
+      if (!asThread && !msg.hibernateResume && msg.moduleStore) reportStore(msg.moduleStore);
     }
-    if (!asThread && addon?.memBase && gex.memory) {
+    if (!asThread && !msg.hibernateResume && addon?.memBase && gex.memory) {
       try {
         const lo = addon.memBase(new Uint8Array(gex.memory.buffer));
         if (lo > 0n) {
@@ -1756,20 +1763,39 @@ async function handle(msg) {
         }
       } catch {}
     }
+    // Resumed hibernated main whose thread slot was replaced (`execve` by a
+    // sibling) or whose process exited while hibernated: never call
+    // `gex_process_gone(134)` on a live sibling's program.
+    if (gone && msg.hibMain) {
+      const procExited = !!ex.gex_exited?.();
+      const exitStatus = procExited ? (ex.gex_exit_code?.() ?? 0) : 0;
+      gex.close?.();
+      gex.releaseWorker?.(false, procExited, !procExited);
+      port.post({
+        kind: 'exit',
+        status: exitStatus,
+        threadGone: !procExited ? true : undefined,
+        procExited: procExited || undefined,
+      });
+      return;
+    }
     let status = gone ? 0 : await gex.run(entry, ctx, { blocked: startBlocked });
     if (status && typeof status === 'object' && status.hibernate) {
+      const gfxLive = ex.gex_gfx_live?.() ?? 0;
       gex.close?.();
-      gex.releaseWorker?.(false, false);
+      gex.releaseWorker?.(false, false, true);
       port.post({
         kind: 'hibernate',
         hib: {
           ...status.hibernate,
+          wasMain: !asThread,
           memory: gex.memory,
-          moduleStore: msg.moduleStore,
+          moduleStore: gex.moduleStore ?? msg.moduleStore,
           compat: msg.compat,
           mem64: msg.mem64,
           park: msg.park,
           parkReport: msg.parkReport,
+          gfxLive,
         },
       });
       return;
@@ -2016,6 +2042,8 @@ async function handle(msg) {
     // Keep fork-snapshot tracking alive if another thread Worker took over this
     // process's memory (`threadGone`); drop it when the process actually exits.
     const procExiting = !(thread && !asThread) && (!thread || carries);
+    const procExited = procExiting || !!ex.gex_exited?.();
+    exitMsg.procExited = procExited || undefined;
     gex.releaseWorker?.(false, procExiting);
     // This process's memory, zeroed, for the host to give the next fork child
     // (`Gex#recycleMemory`): its pages are touched, which a fresh memory's are
