@@ -74,7 +74,7 @@ pub struct ColorBuffer {
     /// The guest's references (`ColorBufferRef::refcount`).
     pub refs: u32,
     /// The windows it is attached to, and the display while it shows it.
-    holds: u32,
+    pub(super) holds: u32,
 }
 
 impl ColorBuffer {
@@ -109,6 +109,14 @@ pub struct Objects {
 unsafe impl Send for Objects {}
 
 impl Objects {
+    pub(super) fn next_handle(&self) -> u32 {
+        self.next
+    }
+
+    pub(super) fn next_image_handle(&self) -> u32 {
+        self.next_image
+    }
+
     /// `genHandle_locked`: the next number that is not 0 and names nothing.
     fn handle(&mut self) -> u32 {
         loop {

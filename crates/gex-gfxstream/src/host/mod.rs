@@ -427,7 +427,16 @@ impl Thread {
     }
 
     /// Bytes from the guest; what the host answers, in order.
-    pub fn feed(&mut self, mut data: &[u8]) -> Vec<u8> {
+    pub fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        self.feed_with_stats(data, None)
+    }
+
+    /// Like [`Self::feed`], optionally recording `(count, elapsed_ns)` per wire call name.
+    pub fn feed_with_stats(
+        &mut self,
+        mut data: &[u8],
+        mut stats: Option<&mut std::collections::HashMap<&'static str, (u64, u64)>>,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         if self.broken.is_some() {
             return out;
@@ -444,7 +453,16 @@ impl Thread {
         loop {
             match crate::next_call(&buf[at..]) {
                 Ok(Some((call, len))) => {
-                    if let Some(a) = self.run(&call) {
+                    if let Some(map) = stats.as_deref_mut() {
+                        let t0 = std::time::Instant::now();
+                        if let Some(a) = self.run(&call) {
+                            out.extend_from_slice(&a);
+                        }
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        let e = map.entry(call.name).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 = e.1.saturating_add(ns);
+                    } else if let Some(a) = self.run(&call) {
                         out.extend_from_slice(&a);
                     }
                     at += len;
@@ -902,6 +920,65 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Deterministic FNV-1a digest of live renderer counters and every live
+    /// color buffer's metadata and RGBA pixels (in ascending handle order).
+    /// Call after draining all render threads and `finish_root()`.
+    pub fn state_digest(&mut self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        mix(&mut h, &self.objects.next_handle().to_le_bytes());
+        mix(&mut h, &self.objects.next_image_handle().to_le_bytes());
+        mix(&mut h, &self.next_fence.to_le_bytes());
+        mix(&mut h, &self.next_sync.to_le_bytes());
+        mix(&mut h, &self.posts.to_le_bytes());
+        mix(&mut h, &self.threads.to_le_bytes());
+        mix(&mut h, &self.shown.to_le_bytes());
+        let mut handles: Vec<u32> = self.objects.color_buffers.keys().copied().collect();
+        handles.sort_unstable();
+        mix(&mut h, &(handles.len() as u64).to_le_bytes());
+        for handle in handles {
+            let Some((w, h_px, framework, refs, holds, yuv_len)) = self
+                .objects
+                .color_buffers
+                .get(&handle)
+                .map(|c| (c.width, c.height, c.framework, c.refs, c.holds, c.yuv.len()))
+            else {
+                continue;
+            };
+            mix(&mut h, &handle.to_le_bytes());
+            mix(&mut h, &w.to_le_bytes());
+            mix(&mut h, &h_px.to_le_bytes());
+            mix(&mut h, &framework.to_le_bytes());
+            mix(&mut h, &refs.to_le_bytes());
+            mix(&mut h, &holds.to_le_bytes());
+            if w > 0 && h_px > 0 {
+                let len = (w as usize).saturating_mul(h_px as usize).saturating_mul(4);
+                let rgba = self.read_color_buffer(handle, 0, 0, w as i32, h_px as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, len);
+                mix(&mut h, &rgba);
+            }
+            if yuv_len > 0 {
+                if let Some(c) = self.objects.color_buffers.get(&handle) {
+                    mix(&mut h, &(c.yuv.len() as u64).to_le_bytes());
+                    mix(&mut h, &c.yuv);
+                }
+            }
+        }
+        h
+    }
+
+    pub fn posts(&self) -> u64 {
+        self.posts
+    }
+
+    pub fn color_buffer_count(&self) -> usize {
+        self.objects.color_buffers.len()
     }
 
     /// Where DMA pointers' memory is.

@@ -761,7 +761,96 @@ fn ensure_gfx_renderer_opts(width: u32, height: u32, dpi: u32, frame_path: Optio
     Ok(arc)
 }
 
+type CallStatsMap = HashMap<&'static str, (u64, u64)>;
+
+#[derive(Default)]
+struct ReplayOpStats {
+    ops: [(u64, u64, u64); 8], // indexed by JOP_* (1..=7): (count, bytes, ns)
+    write_runs: u64,
+    write_runs_ge2: u64,
+    max_write_run: u64,
+    cur_write_handle: Option<u32>,
+    cur_write_run: u64,
+    drain_ns: u64,
+    tail_ns: u64,
+}
+
+impl ReplayOpStats {
+    fn end_write_run(&mut self) {
+        if self.cur_write_run > 0 {
+            self.write_runs += 1;
+            if self.cur_write_run >= 2 {
+                self.write_runs_ge2 += 1;
+            }
+            if self.cur_write_run > self.max_write_run {
+                self.max_write_run = self.cur_write_run;
+            }
+            self.cur_write_run = 0;
+            self.cur_write_handle = None;
+        }
+    }
+
+    fn note_op(&mut self, op: u8, handle_if_write: Option<u32>, bytes: usize, ns: u64) {
+        if let Some(h) = handle_if_write {
+            if self.cur_write_handle == Some(h) {
+                self.cur_write_run += 1;
+            } else {
+                self.end_write_run();
+                self.cur_write_handle = Some(h);
+                self.cur_write_run = 1;
+            }
+        } else {
+            self.end_write_run();
+        }
+        if let Some(slot) = self.ops.get_mut(op as usize) {
+            slot.0 += 1;
+            slot.1 = slot.1.saturating_add(bytes as u64);
+            slot.2 = slot.2.saturating_add(ns);
+        }
+    }
+
+    fn print(&mut self, total_ns: u64, posts: u64, cbs: usize, calls: &CallStatsMap) {
+        self.end_write_run();
+        const NAMES: [&str; 8] = ["?", "init", "open", "write", "close", "dma_alloc", "dma_free", "dma_write"];
+        eprintln!(
+            "[gex] gfxstream replay stats: total={:.1}ms tail={:.1}ms drain={:.1}ms posts={posts} cbs={cbs} write_runs={} (ge2={}, max={})",
+            total_ns as f64 / 1e6,
+            self.tail_ns as f64 / 1e6,
+            self.drain_ns as f64 / 1e6,
+            self.write_runs,
+            self.write_runs_ge2,
+            self.max_write_run,
+        );
+        for op in 1..=7 {
+            let (cnt, bytes, ns) = self.ops[op];
+            if cnt > 0 {
+                eprintln!(
+                    "  op {:<10} count={:<8} bytes={:<11} time={:.1}ms",
+                    NAMES[op],
+                    cnt,
+                    bytes,
+                    ns as f64 / 1e6,
+                );
+            }
+        }
+        let mut ranked: Vec<(&'static str, u64, u64)> = calls.iter().map(|(&k, &(c, ns))| (k, c, ns)).collect();
+        ranked.sort_by(|a, b| b.2.cmp(&a.2));
+        for (name, cnt, ns) in ranked.into_iter().take(15) {
+            eprintln!("  call {:<38} count={:<8} time={:.1}ms", name, cnt, ns as f64 / 1e6);
+        }
+    }
+}
+
 fn make_gfx_pipe(r: Arc<Mutex<Renderer>>, name: &str, proc_id: Option<u64>) -> Option<(GfxPipe, u64)> {
+    make_gfx_pipe_with_stats(r, name, proc_id, None)
+}
+
+fn make_gfx_pipe_with_stats(
+    r: Arc<Mutex<Renderer>>,
+    name: &str,
+    proc_id: Option<u64>,
+    call_stats: Option<Arc<Mutex<CallStatsMap>>>,
+) -> Option<(GfxPipe, u64)> {
     match name {
         "opengles" => {
             let (to, input) = std::sync::mpsc::channel::<GfxMsg>();
@@ -772,11 +861,25 @@ fn make_gfx_pipe(r: Arc<Mutex<Renderer>>, name: &str, proc_id: Option<u64>) -> O
                 .stack_size(8 << 20)
                 .spawn(move || {
                     let mut thread = GfxThread::new(rr);
+                    let mut local_stats: Option<CallStatsMap> = call_stats.as_ref().map(|_| HashMap::new());
+                    let flush_stats = |local: &mut Option<CallStatsMap>| {
+                        if let (Some(shared), Some(map)) = (call_stats.as_ref(), local.as_mut()) {
+                            if !map.is_empty() {
+                                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                for (k, (c, ns)) in map.drain() {
+                                    let e = g.entry(k).or_insert((0, 0));
+                                    e.0 += c;
+                                    e.1 = e.1.saturating_add(ns);
+                                }
+                            }
+                        }
+                    };
                     while let Ok(msg) = input.recv() {
                         let answer = match msg {
-                            GfxMsg::Live(buf) => thread.feed(&buf),
+                            GfxMsg::Live(buf) => thread.feed_with_stats(&buf, local_stats.as_mut()),
                             GfxMsg::Finish => {
                                 thread.finish();
+                                flush_stats(&mut local_stats);
                                 Vec::new()
                             }
                         };
@@ -785,6 +888,7 @@ fn make_gfx_pipe(r: Arc<Mutex<Renderer>>, name: &str, proc_id: Option<u64>) -> O
                             break;
                         }
                     }
+                    flush_stats(&mut local_stats);
                 })
                 .ok()?;
             Some((
@@ -975,6 +1079,12 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
     drop(old_pipes);
     dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.clear();
 
+    let stats_on = std::env::var("GEX_GFX_REPLAY_STATS").as_deref() == Ok("1");
+    let digest_on = stats_on || std::env::var("GEX_GFX_REPLAY_DIGEST").as_deref() == Ok("1");
+    let replay_t0 = stats_on.then(std::time::Instant::now);
+    let mut op_stats = stats_on.then(ReplayOpStats::default);
+    let call_stats: Option<Arc<Mutex<CallStatsMap>>> = stats_on.then(|| Arc::new(Mutex::new(HashMap::new())));
+
     let res = (|| -> Result<(), String> {
         if has_renderer {
             ensure_gfx_renderer_opts(width, height, dpi, None, false)?;
@@ -984,12 +1094,17 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
         // match the snapshotted guest state.
         let mut jp = 0usize;
         while jp < jbytes.len() {
-            match read_u8(jbytes, &mut jp)? {
+            let op_t0 = op_stats.is_some().then(std::time::Instant::now);
+            let op = read_u8(jbytes, &mut jp)?;
+            match op {
                 JOP_INIT => {
                     let w = read_u32(jbytes, &mut jp)?;
                     let h = read_u32(jbytes, &mut jp)?;
                     let d = read_u32(jbytes, &mut jp)?;
                     ensure_gfx_renderer_opts(w, h, d, None, false)?;
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, None, 12, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 JOP_OPEN => {
                     let handle = read_u32(jbytes, &mut jp)?;
@@ -998,13 +1113,16 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     let name = std::str::from_utf8(read_slice(jbytes, &mut jp, nlen)?)
                         .map_err(|_| "invalid utf-8 pipe name".to_string())?;
                     let r = ensure_gfx_renderer_opts(if width > 0 { width } else { 1080 }, if height > 0 { height } else { 1920 }, if dpi > 0 { dpi } else { 480 }, None, false)?;
-                    let (pipe, _) = make_gfx_pipe(r, name, Some(pid))
+                    let (pipe, _) = make_gfx_pipe_with_stats(r, name, Some(pid), call_stats.clone())
                         .ok_or_else(|| format!("gfxstream restore: cannot reopen pipe {name}"))?;
                     let prev = {
                         let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
                         st.pipes.insert(handle, pipe)
                     };
                     drop(prev);
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, None, 16 + nlen, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 JOP_WRITE => {
                     let handle = read_u32(jbytes, &mut jp)?;
@@ -1027,6 +1145,9 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                             data.len()
                         ));
                     }
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, Some(handle), dlen, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 JOP_CLOSE => {
                     let handle = read_u32(jbytes, &mut jp)?;
@@ -1035,6 +1156,9 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                         st.pipes.remove(&handle)
                     };
                     drop(removed);
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, None, 4, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 JOP_DMA_ALLOC => {
                     let off = read_u64(jbytes, &mut jp)?;
@@ -1043,10 +1167,16 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                         return Err(format!("invalid gfxstream journal DMA block size {size}"));
                     }
                     dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.insert(off, vec![0u8; size as usize]);
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, None, 16, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 JOP_DMA_FREE => {
                     let off = read_u64(jbytes, &mut jp)?;
                     dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.remove(&off);
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, None, 8, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 JOP_DMA_WRITE => {
                     let off = read_u64(jbytes, &mut jp)?;
@@ -1057,12 +1187,16 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                             "gfxstream restore: DMA write failed at offset {off:#x} len {dlen:#x}"
                         ));
                     }
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                        s.note_op(op, None, dlen, t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 other => return Err(format!("unknown gfxstream journal op {other}")),
             }
         }
 
         // Restore exact final DMA blocks and change counter.
+        let tail_t0 = op_stats.is_some().then(std::time::Instant::now);
         let nblocks = read_u32(raw, &mut at)?;
         {
             let mut dma = dma_area().lock().unwrap_or_else(|e| e.into_inner());
@@ -1136,8 +1270,12 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                 other => return Err(format!("unknown gfxstream pipe kind {other}")),
             }
         }
+        if let (Some(s), Some(t0)) = (op_stats.as_mut(), tail_t0) {
+            s.tail_ns = t0.elapsed().as_nanos() as u64;
+        }
         // Drain every live render thread before finalizing host state so queued
         // GL work from replay completes even without journaled waitFence ops.
+        let drain_t0 = op_stats.is_some().then(std::time::Instant::now);
         for pipe in st.pipes.values() {
             if let GfxPipe::OpenGles { to: Some(tx), from, broken: None, .. } = pipe {
                 if tx.send(GfxMsg::Finish).is_ok() {
@@ -1147,12 +1285,29 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
         }
         let renderer = st.renderer.clone();
         drop(st);
+        let mut final_posts = 0u64;
+        let mut final_cbs = 0usize;
         if let Some(r) = renderer {
             let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
             r.finish_root();
             r.drop_signaled_destroy_fences();
+            if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
+                s.drain_ns = t0.elapsed().as_nanos() as u64;
+            }
+            final_posts = r.posts();
+            final_cbs = r.color_buffer_count();
+            if digest_on {
+                let d = r.state_digest();
+                eprintln!("[gex] gfxstream replay digest: 0x{d:016x} (posts={final_posts}, cbs={final_cbs})");
+            }
             attach_frame_sink(&mut r, None);
             r.emit_shown();
+        } else if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
+            s.drain_ns = t0.elapsed().as_nanos() as u64;
+        }
+        if let (Some(mut s), Some(t0), Some(cs)) = (op_stats, replay_t0, call_stats) {
+            let calls = cs.lock().unwrap_or_else(|e| e.into_inner());
+            s.print(t0.elapsed().as_nanos() as u64, final_posts, final_cbs, &calls);
         }
         Ok(())
     })();
