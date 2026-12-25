@@ -1248,51 +1248,75 @@ fn gfxstream_snapshot_bytes() -> Vec<u8> {
     out
 }
 
-fn read_u8(b: &[u8], at: &mut usize) -> Result<u8, String> {
-    let v = *b.get(*at).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
-    *at += 1;
-    Ok(v)
+fn r_exact<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> Result<(), String> {
+    r.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            "truncated gfxstream snapshot".to_string()
+        } else {
+            format!("gfxstream snapshot read error: {e}")
+        }
+    })
 }
 
-fn read_u32(b: &[u8], at: &mut usize) -> Result<u32, String> {
-    let s = b.get(*at..*at + 4).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
-    *at += 4;
-    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+fn r_u8<R: std::io::Read>(r: &mut R) -> Result<u8, String> {
+    let mut b = [0u8; 1];
+    r_exact(r, &mut b)?;
+    Ok(b[0])
 }
 
-fn read_u64(b: &[u8], at: &mut usize) -> Result<u64, String> {
-    let s = b.get(*at..*at + 8).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
-    *at += 8;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+fn r_u32<R: std::io::Read>(r: &mut R) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r_exact(r, &mut b)?;
+    Ok(u32::from_le_bytes(b))
 }
 
-fn read_slice<'a>(b: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8], String> {
-    let end = at.checked_add(len).ok_or_else(|| "gfxstream snapshot length overflow".to_string())?;
-    let s = b.get(*at..end).ok_or_else(|| "truncated gfxstream snapshot".to_string())?;
-    *at = end;
-    Ok(s)
+fn r_u64<R: std::io::Read>(r: &mut R) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r_exact(r, &mut b)?;
+    Ok(u64::from_le_bytes(b))
 }
 
-fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
-    let mut at = 0usize;
-    let magic = read_slice(raw, &mut at, 8)?;
-    if magic != GFX_SNAP_MAGIC {
-        return Err("invalid gfxstream snapshot magic".into());
+fn r_skip<R: std::io::Seek>(r: &mut R, total_len: u64, n: u64) -> Result<u64, String> {
+    let cur = r.stream_position().map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+    let end = cur.checked_add(n).ok_or_else(|| "gfxstream snapshot length overflow".to_string())?;
+    if end > total_len {
+        return Err("truncated gfxstream snapshot".into());
     }
-    let has_renderer = read_u8(raw, &mut at)? != 0;
-    let width = read_u32(raw, &mut at)?;
-    let height = read_u32(raw, &mut at)?;
-    let dpi = read_u32(raw, &mut at)?;
-    let pipe_id_next = read_u32(raw, &mut at)?;
-    let proc_id_next = read_u64(raw, &mut at)?;
-    let dma_changes = read_u64(raw, &mut at)?;
-    let jlen = usize::try_from(read_u64(raw, &mut at)?)
-        .map_err(|_| "gfxstream journal length overflow".to_string())?;
-    let jbytes = read_slice(raw, &mut at, jlen)?;
+    r.seek(std::io::SeekFrom::Start(end))
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+    Ok(end)
+}
 
-    // Reset live host state before replaying. Drop removed pipes outside
-    // gfx_state so render threads join cleanly before teardown finishes.
-    let was_recording = JOURNAL_ON.swap(false, Ordering::SeqCst);
+fn j_take(rem: &mut u64, n: u64) -> Result<(), String> {
+    if n > *rem {
+        return Err("truncated gfxstream snapshot".into());
+    }
+    *rem -= n;
+    Ok(())
+}
+
+fn j_u8<R: std::io::Read>(r: &mut R, rem: &mut u64) -> Result<u8, String> {
+    j_take(rem, 1)?;
+    r_u8(r)
+}
+
+fn j_u32<R: std::io::Read>(r: &mut R, rem: &mut u64) -> Result<u32, String> {
+    j_take(rem, 4)?;
+    r_u32(r)
+}
+
+fn j_u64<R: std::io::Read>(r: &mut R, rem: &mut u64) -> Result<u64, String> {
+    j_take(rem, 8)?;
+    r_u64(r)
+}
+
+fn j_bytes_into<R: std::io::Read>(r: &mut R, rem: &mut u64, scratch: &mut Vec<u8>, len: usize) -> Result<(), String> {
+    j_take(rem, len as u64)?;
+    scratch.resize(len, 0);
+    r_exact(r, scratch)
+}
+
+fn clear_live_gfx_and_dma() {
     let old_pipes: Vec<GfxPipe> = {
         let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
         let old = st.pipes.drain().map(|(_, p)| p).collect();
@@ -1302,6 +1326,101 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
     };
     drop(old_pipes);
     dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.clear();
+}
+
+#[cfg(test)]
+fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
+    let mut cursor = std::io::Cursor::new(raw);
+    gfxstream_restore_from_reader(&mut cursor, None)
+}
+
+fn gfxstream_restore_from_file(file: std::fs::File) -> Result<(), String> {
+    let advise_fd = file.try_clone().ok();
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    gfxstream_restore_from_reader(&mut reader, advise_fd.as_ref())
+}
+
+fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    advise_file: Option<&std::fs::File>,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    // Preflight: validate header, journal bounds, and the entire DMA/pipe tail
+    // BEFORE tearing down any live host state.
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+
+    let mut magic = [0u8; 8];
+    r_exact(reader, &mut magic)?;
+    if &magic != GFX_SNAP_MAGIC {
+        return Err("invalid gfxstream snapshot magic".into());
+    }
+    let has_renderer = r_u8(reader)? != 0;
+    let width = r_u32(reader)?;
+    let height = r_u32(reader)?;
+    let dpi = r_u32(reader)?;
+    let pipe_id_next = r_u32(reader)?;
+    let proc_id_next = r_u64(reader)?;
+    let dma_changes = r_u64(reader)?;
+    let jlen = r_u64(reader)?;
+    let journal_start = reader
+        .stream_position()
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+    let journal_end = journal_start
+        .checked_add(jlen)
+        .ok_or_else(|| "gfxstream journal length overflow".to_string())?;
+    if journal_end > total_len {
+        return Err("truncated gfxstream snapshot".into());
+    }
+
+    // Preflight-walk the tail (DMA blocks + live pipes) so truncated or corrupt
+    // snapshots fail cleanly without touching live host state.
+    reader
+        .seek(SeekFrom::Start(journal_end))
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+    let nblocks_pre = r_u32(reader)?;
+    for _ in 0..nblocks_pre {
+        let _off = r_u64(reader)?;
+        let len = r_u64(reader)?;
+        if len > MAX_DMA_BLOCK {
+            return Err(format!("invalid gfxstream snapshot DMA block size {len}"));
+        }
+        r_skip(reader, total_len, len)?;
+    }
+    let npipes_pre = r_u32(reader)?;
+    for _ in 0..npipes_pre {
+        let _handle = r_u32(reader)?;
+        match r_u8(reader)? {
+            1 => {
+                let ulen = r_u32(reader)? as u64;
+                r_skip(reader, total_len, ulen)?;
+                let has_broken = r_u8(reader)? != 0;
+                if has_broken {
+                    let blen = r_u32(reader)? as u64;
+                    r_skip(reader, total_len, blen)?;
+                }
+            }
+            2 => {
+                r_skip(reader, total_len, 9)?;
+            }
+            3 => {
+                r_skip(reader, total_len, 4)?;
+            }
+            other => return Err(format!("unknown gfxstream pipe kind {other}")),
+        }
+    }
+    reader
+        .seek(SeekFrom::Start(journal_start))
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+
+    // Reset live host state before replaying. Drop removed pipes outside
+    // gfx_state so render threads join cleanly before teardown finishes.
+    let was_recording = JOURNAL_ON.swap(false, Ordering::SeqCst);
+    clear_live_gfx_and_dma();
 
     let stats_on = std::env::var("GEX_GFX_REPLAY_STATS").as_deref() == Ok("1");
     let digest_on = stats_on || std::env::var("GEX_GFX_REPLAY_DIGEST").as_deref() == Ok("1");
@@ -1316,25 +1435,28 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
         // Replay every journaled op in exact serial order so host EGL/GLES
         // contexts, surfaces, color buffers, shaders, textures, and handle IDs
         // match the snapshotted guest state.
-        let mut jp = 0usize;
-        while jp < jbytes.len() {
+        let mut rem = jlen;
+        let mut advised_at = journal_start;
+        let mut scratch: Vec<u8> = Vec::new();
+        while rem > 0 {
             let op_t0 = op_stats.is_some().then(std::time::Instant::now);
-            let op = read_u8(jbytes, &mut jp)?;
+            let op = j_u8(reader, &mut rem)?;
             match op {
                 JOP_INIT => {
-                    let w = read_u32(jbytes, &mut jp)?;
-                    let h = read_u32(jbytes, &mut jp)?;
-                    let d = read_u32(jbytes, &mut jp)?;
+                    let w = j_u32(reader, &mut rem)?;
+                    let h = j_u32(reader, &mut rem)?;
+                    let d = j_u32(reader, &mut rem)?;
                     ensure_gfx_renderer_opts(w, h, d, None, false)?;
                     if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
                         s.note_op(op, None, 12, t0.elapsed().as_nanos() as u64);
                     }
                 }
                 JOP_OPEN => {
-                    let handle = read_u32(jbytes, &mut jp)?;
-                    let pid = read_u64(jbytes, &mut jp)?;
-                    let nlen = read_u32(jbytes, &mut jp)? as usize;
-                    let name = std::str::from_utf8(read_slice(jbytes, &mut jp, nlen)?)
+                    let handle = j_u32(reader, &mut rem)?;
+                    let pid = j_u64(reader, &mut rem)?;
+                    let nlen = j_u32(reader, &mut rem)? as usize;
+                    j_bytes_into(reader, &mut rem, &mut scratch, nlen)?;
+                    let name = std::str::from_utf8(&scratch)
                         .map_err(|_| "invalid utf-8 pipe name".to_string())?;
                     let r = ensure_gfx_renderer_opts(if width > 0 { width } else { 1080 }, if height > 0 { height } else { 1920 }, if dpi > 0 { dpi } else { 480 }, None, false)?;
                     let (pipe, _) = make_gfx_pipe_with_stats(r, name, Some(pid), call_stats.clone())
@@ -1349,24 +1471,24 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     }
                 }
                 JOP_WRITE => {
-                    let handle = read_u32(jbytes, &mut jp)?;
-                    let dlen = read_u32(jbytes, &mut jp)? as usize;
-                    let data = read_slice(jbytes, &mut jp, dlen)?;
+                    let handle = j_u32(reader, &mut rem)?;
+                    let dlen = j_u32(reader, &mut rem)? as usize;
+                    j_bytes_into(reader, &mut rem, &mut scratch, dlen)?;
                     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
                     let pipe = st
                         .pipes
                         .get_mut(&handle)
                         .ok_or_else(|| format!("gfxstream restore: write to missing pipe handle {handle}"))?;
-                    let r = pipe_write(pipe, data, false);
-                    let refcount_noop = matches!(pipe, GfxPipe::Refcount { .. }) && data.len() > 4 && r == 0;
-                    if !refcount_noop && (r < 0 || (r as usize) != data.len()) {
+                    let r = pipe_write(pipe, &scratch, false);
+                    let refcount_noop = matches!(pipe, GfxPipe::Refcount { .. }) && scratch.len() > 4 && r == 0;
+                    if !refcount_noop && (r < 0 || (r as usize) != scratch.len()) {
                         let detail = match pipe {
                             GfxPipe::OpenGles { broken: Some(msg), .. } => format!(" ({msg})"),
                             _ => String::new(),
                         };
                         return Err(format!(
                             "gfxstream restore: pipe_write failed on handle {handle} (wrote {r} of {} bytes){detail}",
-                            data.len()
+                            scratch.len()
                         ));
                     }
                     if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
@@ -1374,7 +1496,7 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     }
                 }
                 JOP_CLOSE => {
-                    let handle = read_u32(jbytes, &mut jp)?;
+                    let handle = j_u32(reader, &mut rem)?;
                     let removed = {
                         let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
                         st.pipes.remove(&handle)
@@ -1385,8 +1507,8 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     }
                 }
                 JOP_DMA_ALLOC => {
-                    let off = read_u64(jbytes, &mut jp)?;
-                    let size = read_u64(jbytes, &mut jp)?;
+                    let off = j_u64(reader, &mut rem)?;
+                    let size = j_u64(reader, &mut rem)?;
                     if size == 0 || size > MAX_DMA_BLOCK {
                         return Err(format!("invalid gfxstream journal DMA block size {size}"));
                     }
@@ -1396,17 +1518,17 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     }
                 }
                 JOP_DMA_FREE => {
-                    let off = read_u64(jbytes, &mut jp)?;
+                    let off = j_u64(reader, &mut rem)?;
                     dma_area().lock().unwrap_or_else(|e| e.into_inner()).blocks.remove(&off);
                     if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
                         s.note_op(op, None, 8, t0.elapsed().as_nanos() as u64);
                     }
                 }
                 JOP_DMA_WRITE => {
-                    let off = read_u64(jbytes, &mut jp)?;
-                    let dlen = read_u32(jbytes, &mut jp)? as usize;
-                    let data = read_slice(jbytes, &mut jp, dlen)?;
-                    if !dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, data) {
+                    let off = j_u64(reader, &mut rem)?;
+                    let dlen = j_u32(reader, &mut rem)? as usize;
+                    j_bytes_into(reader, &mut rem, &mut scratch, dlen)?;
+                    if !dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, &scratch) {
                         return Err(format!(
                             "gfxstream restore: DMA write failed at offset {off:#x} len {dlen:#x}"
                         ));
@@ -1417,22 +1539,35 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                 }
                 other => return Err(format!("unknown gfxstream journal op {other}")),
             }
+            if let Some(f) = advise_file {
+                let pos = journal_end - rem;
+                if pos.saturating_sub(advised_at) >= JOURNAL_ADVISE_CHUNK {
+                    advise_dontneed(f, advised_at, pos - advised_at);
+                    advised_at = pos;
+                }
+            }
+        }
+        if let Some(f) = advise_file {
+            if journal_end > advised_at {
+                advise_dontneed(f, advised_at, journal_end - advised_at);
+            }
         }
 
         // Restore exact final DMA blocks and change counter.
         let tail_t0 = op_stats.is_some().then(std::time::Instant::now);
-        let nblocks = read_u32(raw, &mut at)?;
+        let nblocks = r_u32(reader)?;
         {
             let mut dma = dma_area().lock().unwrap_or_else(|e| e.into_inner());
             dma.blocks.clear();
             for _ in 0..nblocks {
-                let off = read_u64(raw, &mut at)?;
-                let len = read_u64(raw, &mut at)?;
+                let off = r_u64(reader)?;
+                let len = r_u64(reader)?;
                 if len > MAX_DMA_BLOCK {
                     return Err(format!("invalid gfxstream snapshot DMA block size {len}"));
                 }
-                let data = read_slice(raw, &mut at, len as usize)?;
-                dma.blocks.insert(off, data.to_vec());
+                let mut data = vec![0u8; len as usize];
+                r_exact(reader, &mut data)?;
+                dma.blocks.insert(off, data);
             }
         }
         DMA_CHANGES.store(dma_changes, Ordering::Relaxed);
@@ -1440,19 +1575,23 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
         PROC_ID.store(proc_id_next, Ordering::SeqCst);
 
         // Restore exact unread output tails / pipe state for every live pipe.
-        let npipes = read_u32(raw, &mut at)?;
+        let npipes = r_u32(reader)?;
         let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..npipes {
-            let handle = read_u32(raw, &mut at)?;
-            let kind = read_u8(raw, &mut at)?;
+            let handle = r_u32(reader)?;
+            let kind = r_u8(reader)?;
             match kind {
                 1 => {
-                    let ulen = read_u32(raw, &mut at)? as usize;
-                    let unread = read_slice(raw, &mut at, ulen)?;
-                    let has_broken = read_u8(raw, &mut at)? != 0;
+                    let ulen = r_u32(reader)? as usize;
+                    scratch.resize(ulen, 0);
+                    r_exact(reader, &mut scratch)?;
+                    let unread = scratch.clone();
+                    let has_broken = r_u8(reader)? != 0;
                     let bmsg = if has_broken {
-                        let blen = read_u32(raw, &mut at)? as usize;
-                        Some(String::from_utf8_lossy(read_slice(raw, &mut at, blen)?).into_owned())
+                        let blen = r_u32(reader)? as usize;
+                        scratch.resize(blen, 0);
+                        r_exact(reader, &mut scratch)?;
+                        Some(String::from_utf8_lossy(&scratch).into_owned())
                     } else {
                         None
                     };
@@ -1470,8 +1609,8 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     }
                 }
                 2 => {
-                    let id = read_u64(raw, &mut at)?;
-                    let has_data = read_u8(raw, &mut at)? != 0;
+                    let id = r_u64(reader)?;
+                    let has_data = r_u8(reader)? != 0;
                     match st.pipes.get_mut(&handle) {
                         Some(GfxPipe::ProcessPipe { id: pid, has_data: hd, .. }) => {
                             *pid = id;
@@ -1482,7 +1621,7 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
                     }
                 }
                 3 => {
-                    let cb = read_u32(raw, &mut at)?;
+                    let cb = r_u32(reader)?;
                     match st.pipes.get_mut(&handle) {
                         Some(GfxPipe::Refcount { handle: h, .. }) => {
                             *h = cb;
@@ -1540,11 +1679,36 @@ fn gfxstream_restore_bytes(raw: &[u8]) -> Result<(), String> {
         let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = j.reset_preserving_mode() {
             j.mark_failed(e);
-        } else if was_recording && !jbytes.is_empty() {
-            j.append_slices(&[jbytes]);
+        } else if was_recording && jlen > 0 {
+            if let Err(e) = reader.seek(SeekFrom::Start(journal_start)) {
+                j.mark_failed(format!("seek journal for copy-back: {e}"));
+            } else {
+                let mut left = jlen;
+                let mut copy_buf = vec![0u8; 256 * 1024];
+                while left > 0 {
+                    let want = (left as usize).min(copy_buf.len());
+                    if let Err(e) = r_exact(reader, &mut copy_buf[..want]) {
+                        j.mark_failed(e);
+                        break;
+                    }
+                    j.append_slices(&[&copy_buf[..want]]);
+                    if j.failed.is_some() {
+                        break;
+                    }
+                    left -= want as u64;
+                }
+            }
         }
+        if j.failed.is_none() {
+            JOURNAL_ON.store(was_recording, Ordering::SeqCst);
+        }
+    } else {
+        // Mid-replay failure after live state was torn down: leave everything
+        // cleanly empty rather than preserving a journal for torn-down state.
+        clear_live_gfx_and_dma();
+        journal().lock().unwrap_or_else(|e| e.into_inner()).clear_to_mem();
+        JOURNAL_ON.store(false, Ordering::SeqCst);
     }
-    JOURNAL_ON.store(was_recording, Ordering::SeqCst);
     res
 }
 
@@ -1610,11 +1774,11 @@ unsafe extern "C" fn napi_gfxstream_restore(env: NapiEnv, info: NapiCallbackInfo
     let Some(path) = arg_string(env, argv[0]) else {
         return throw_msg(env, "gfxstreamRestore: invalid path");
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
         Err(e) => return throw_msg(env, &format!("gfxstreamRestore: {path}: {e}")),
     };
-    match gfxstream_restore_bytes(&bytes) {
+    match gfxstream_restore_from_file(file) {
         Ok(()) => js_i32(env, 0),
         Err(e) => throw_msg(env, &format!("gfxstreamRestore: {e}")),
     }
@@ -3404,6 +3568,77 @@ mod tests {
 
         reset_state();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_snapshot_rejected_without_touching_live_state_and_mid_replay_error_clears_all() {
+        let _guard = test_lock();
+        JOURNAL_ON.store(false, Ordering::SeqCst);
+        journal().lock().unwrap().clear_to_mem();
+        clear_live_gfx_and_dma();
+
+        // Populate live DMA + journal state before trying a truncated restore.
+        journal_record_start(None).unwrap();
+        let off = {
+            let mut a = dma_area().lock().unwrap();
+            let o = a.place(4096).unwrap();
+            a.blocks.insert(o, vec![0u8; 4096]);
+            j_record_dma_alloc(o, 4096);
+            assert!(a.write_off(o + 8, b"live-data"));
+            j_record_dma_write(o + 8, b"live-data");
+            o
+        };
+        let valid_snap = gfxstream_snapshot_bytes();
+        let jlen_before = JOURNAL_LEN.load(Ordering::Relaxed);
+
+        // Truncate the tail (missing last 2 bytes of DMA block) -> preflight must reject
+        // and leave live DMA + journal completely untouched!
+        let truncated = &valid_snap[..valid_snap.len() - 2];
+        let err = gfxstream_restore_bytes(truncated).unwrap_err();
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+        let mut check = [0u8; 9];
+        assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check));
+        assert_eq!(&check, b"live-data");
+        assert_eq!(JOURNAL_LEN.load(Ordering::Relaxed), jlen_before);
+        assert!(JOURNAL_ON.load(Ordering::SeqCst));
+
+        // Now test a valid header+tail whose journal fails mid-replay (alloc succeeds, then bad DMA write).
+        let mut bad_mid = Vec::new();
+        bad_mid.extend_from_slice(GFX_SNAP_MAGIC);
+        bad_mid.extend_from_slice(&[0u8; 13]);
+        bad_mid.extend_from_slice(&1u32.to_le_bytes());
+        bad_mid.extend_from_slice(&0u64.to_le_bytes());
+        bad_mid.extend_from_slice(&1u64.to_le_bytes());
+        let mut j = Vec::new();
+        j.push(JOP_DMA_ALLOC);
+        j.extend_from_slice(&0u64.to_le_bytes());
+        j.extend_from_slice(&4096u64.to_le_bytes());
+        j.push(JOP_DMA_WRITE);
+        j.extend_from_slice(&0x9000u64.to_le_bytes()); // unmapped offset -> fails mid-replay!
+        j.extend_from_slice(&4u32.to_le_bytes());
+        j.extend_from_slice(&[1, 2, 3, 4]);
+        bad_mid.extend_from_slice(&(j.len() as u64).to_le_bytes());
+        bad_mid.extend_from_slice(&j);
+        bad_mid.extend_from_slice(&0u32.to_le_bytes());
+        bad_mid.extend_from_slice(&0u32.to_le_bytes());
+        let err = gfxstream_restore_bytes(&bad_mid).unwrap_err();
+        assert!(err.contains("DMA write failed"), "unexpected error: {err}");
+        assert!(dma_area().lock().unwrap().blocks.is_empty(), "mid-replay error must clear DMA");
+        assert!(gfx_state().lock().unwrap().pipes.is_empty(), "mid-replay error must clear pipes");
+        assert!(gfx_state().lock().unwrap().renderer.is_none(), "mid-replay error must clear renderer");
+        assert_eq!(JOURNAL_LEN.load(Ordering::Relaxed), 0, "mid-replay error must clear journal");
+        assert!(!JOURNAL_ON.load(Ordering::SeqCst));
+
+        // Finally verify streaming file restore on disk.
+        let path = std::env::temp_dir().join(format!("gex-stream-restore-{}.bin", std::process::id()));
+        std::fs::write(&path, &valid_snap).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        gfxstream_restore_from_file(f).expect("streaming file restore");
+        let _ = std::fs::remove_file(&path);
+        let mut check2 = [0u8; 9];
+        assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check2));
+        assert_eq!(&check2, b"live-data");
+        clear_live_gfx_and_dma();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
