@@ -13491,6 +13491,10 @@ export class Gex {
     return Math.min(60000, Math.max(50, Math.floor(sweepMs / 4)));
   }
 
+  #canWorkerGc() {
+    return globalThis.process?.env?.GEX_WORKER_GC !== '0' && typeof globalThis.gc === 'function';
+  }
+
   /** Milliseconds until the next eviction sweep, owed mark, or owed post-sweep GC. */
   #nextEvictSweepMs(allowMark = true) {
     if (globalThis.process?.env?.GEX_COLD_EVICT === '0') return 0;
@@ -13507,7 +13511,7 @@ export class Gex {
       const wait = Math.max(qRem, coolRem);
       best = Math.min(best, wait <= 0 ? 100 : Math.ceil(wait));
     }
-    if (this.#sweepGcOwed) {
+    if (this.#sweepGcOwed && this.#canWorkerGc()) {
       const remGc = 5000 - (now - this.#lastSweepGcAt);
       best = Math.min(best, remGc <= 0 ? 50 : Math.ceil(remGc));
     }
@@ -13581,7 +13585,7 @@ export class Gex {
       }
       const sweepMs = this.#coldEvictMs();
       swept = this.#sweepColdDense(now);
-      if (swept > 0) this.#sweepGcOwed = true;
+      if (swept > 0 && this.#canWorkerGc()) this.#sweepGcOwed = true;
       if (mark) {
         if (now < this.#lastEvictMarkAt + this.#coldMarkCooldownMs(sweepMs)) {
           this.#markOwed = true;
@@ -13636,14 +13640,16 @@ export class Gex {
         }
       }
     }
-    if (this.#sweepGcOwed && now - this.#lastSweepGcAt >= 5000
-        && globalThis.process?.env?.GEX_WORKER_GC !== '0'
-        && typeof globalThis.gc === 'function') {
-      this.#sweepGcOwed = false;
-      this.#lastSweepGcAt = now;
-      this.#lastParkGcAt = now;
-      this.#lastParkGcInstalls = this.#installs;
-      globalThis.gc();
+    if (this.#sweepGcOwed) {
+      if (!this.#canWorkerGc()) {
+        this.#sweepGcOwed = false;
+      } else if (now - this.#lastSweepGcAt >= 5000) {
+        this.#sweepGcOwed = false;
+        this.#lastSweepGcAt = now;
+        this.#lastParkGcAt = now;
+        this.#lastParkGcInstalls = this.#installs;
+        globalThis.gc();
+      }
     }
     return swept;
   }
@@ -14049,6 +14055,7 @@ export class Gex {
               evicted: g.#denseEvicted,
               restored: g.#denseRestored,
               markOwed: g.#markOwed,
+              sweepGcOwed: g.#sweepGcOwed,
               sweptOnce: g.#sweptOnce.size,
               stashDueAt: g.#stashDueAt,
               shared: g.#sharedModules.size,

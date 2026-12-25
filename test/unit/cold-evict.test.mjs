@@ -222,3 +222,59 @@ test('5. Fork while stashed, exec while stashed, fork-quiet with owed mark, and 
     delete process.env.GEX_COLD_EVICT;
   }
 });
+
+test('6. Post-sweep GC does not schedule recurring 50ms wakes when GEX_WORKER_GC=0 or gc is absent', async () => {
+  const prevGcEnv = process.env.GEX_WORKER_GC;
+  process.env.GEX_WORKER_GC = '0';
+  try {
+    const h = Gex.testColdEvictHarness(32);
+    h.installColdLocal(4, 2);
+    h.evict(true);
+    await sleep(340);
+    assert.equal(h.evict(false), 1);
+    assert.equal(h.stats().sweepGcOwed, false, 'sweep must not owe GC when GEX_WORKER_GC=0');
+    assert.equal(h.nextSweepMs(true), 0, 'must not schedule 50ms GC wake when GEX_WORKER_GC=0');
+    assert.equal(h.nextSweepMs(false), 0);
+  } finally {
+    if (prevGcEnv === undefined) delete process.env.GEX_WORKER_GC;
+    else process.env.GEX_WORKER_GC = prevGcEnv;
+  }
+
+  // Also verify runtime toggle: if globalThis.gc is available and an owed GC is pending
+  // within the 5s throttle window, disabling GEX_WORKER_GC=0 stops wakes immediately and
+  // the next evict() clears #sweepGcOwed.
+  if (typeof globalThis.gc === 'function') {
+    const h = Gex.testColdEvictHarness(32);
+    h.installColdLocal(4, 2);
+    h.evict(true);
+    await sleep(340);
+    assert.equal(h.evict(false), 1);
+    // If performance.now() >= 5000ms, the first sweep ran GC immediately; do a second sweep inside the 5s window.
+    if (!h.stats().sweepGcOwed) {
+      h.installColdLocal(8, 2);
+      h.evict(true);
+      await sleep(340);
+      assert.equal(h.evict(false), 1);
+    }
+    assert.equal(h.stats().sweepGcOwed, true);
+    assert.ok(h.nextSweepMs(false) > 0, 'owed GC should schedule wake when GC is enabled');
+
+    process.env.GEX_WORKER_GC = '0';
+    try {
+      assert.equal(h.nextSweepMs(false), 0, 'disabling GEX_WORKER_GC must suppress GC wake immediately');
+      h.evict(false);
+      assert.equal(h.stats().sweepGcOwed, false, 'evict() must clear stale #sweepGcOwed when GC is disabled');
+    } finally {
+      if (prevGcEnv === undefined) delete process.env.GEX_WORKER_GC;
+      else process.env.GEX_WORKER_GC = prevGcEnv;
+    }
+  } else {
+    const h = Gex.testColdEvictHarness(32);
+    h.installColdLocal(4, 2);
+    h.evict(true);
+    await sleep(340);
+    assert.equal(h.evict(false), 1);
+    assert.equal(h.stats().sweepGcOwed, false, 'sweep must not owe GC when globalThis.gc is absent');
+    assert.equal(h.nextSweepMs(true), 0, 'must not schedule 50ms GC wake when globalThis.gc is absent');
+  }
+});
