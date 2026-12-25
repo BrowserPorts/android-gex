@@ -1767,6 +1767,9 @@ async function handle(msg) {
       };
     }
     if (globalThis.process?.env?.GEX_MEM_AUDIT === '1') {
+      if (!asThread && !msg.hibMain && (msg.kind === 'adopt' || msg.snapMain)) {
+        gex.captureProcStatBase?.();
+      }
       gex.onMemAudit = (stats) => {
         try { port.post({ kind: 'mem-audit', stats }); } catch {}
       };
@@ -1828,6 +1831,7 @@ async function handle(msg) {
     }
     const finishHibernate = (hib, wasMain) => {
       const gfxLive = ex.gex_gfx_live?.() ?? 0;
+      const hibMemAudit = globalThis.process?.env?.GEX_MEM_AUDIT === '1' ? gex.memAuditStats?.() : undefined;
       gex.close?.();
       const dirtyRuns = msg.mem64 ? (gex.scanDirtyRuns64?.() ?? null) : null;
       gex.releaseWorker?.(false, false, true);
@@ -1838,6 +1842,7 @@ async function handle(msg) {
           wasMain,
           memory: gex.memory,
           ownsMemory: gex.ownsMemory,
+          memAudit: hibMemAudit,
           memoryId: gex.memoryId,
           moduleStore: gex.moduleStore ?? msg.moduleStore,
           compat: msg.compat,
@@ -1855,6 +1860,7 @@ async function handle(msg) {
     if (gone && msg.hibMain) {
       const procExited = !!ex.gex_exited?.();
       const exitStatus = procExited ? (ex.gex_exit_code?.() ?? 0) : 0;
+      const exitMemAudit = globalThis.process?.env?.GEX_MEM_AUDIT === '1' ? gex.memAuditStats?.() : undefined;
       gex.close?.();
       gex.releaseWorker?.(false, procExited, !procExited);
       port.post({
@@ -1862,6 +1868,7 @@ async function handle(msg) {
         status: exitStatus,
         threadGone: !procExited ? true : undefined,
         procExited: procExited || undefined,
+        memAudit: exitMemAudit,
       });
       return;
     }
@@ -1908,9 +1915,10 @@ async function handle(msg) {
     // not. The host starts the exec as a posix_spawn child's.
     const away = !gone && !asThread ? gex.execAwayRecord?.() : null;
     if (away) {
+      const awayMemAudit = globalThis.process?.env?.GEX_MEM_AUDIT === '1' ? gex.memAuditStats?.() : undefined;
       gex.close?.();
       gex.releaseWorker?.();
-      port.post({ kind: 'execAway', child: away });
+      port.post({ kind: 'execAway', child: away, memAudit: awayMemAudit });
       return;
     }
     // This Worker's thread went with the old program when another thread
@@ -2101,6 +2109,9 @@ async function handle(msg) {
     const procExiting = !(thread && !asThread) && (!thread || carries);
     const procExited = procExiting || !!ex.gex_exited?.();
     exitMsg.procExited = procExited || undefined;
+    if (globalThis.process?.env?.GEX_MEM_AUDIT === '1') {
+      exitMsg.memAudit = gex.memAuditStats?.(replaced);
+    }
     gex.releaseWorker?.(false, procExiting);
     // This process's memory, zeroed, for the host to give the next fork child
     // (`Gex#recycleMemory`): its pages are touched, which a fresh memory's are

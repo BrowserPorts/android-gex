@@ -53,6 +53,7 @@ const RELAY_MIN_BYTES = 256 * 1024;
  *  all Workers, so the host relay only holds large units to skip decode CPU. */
 const UNIT_RELAY_MIN_BYTES = 256 * 1024;
 /** Byte size encoded in a translated unit key (`u:<len>:<hi>:<lo>`), or 0. */
+const MEM_AUDIT_ON = globalThis.process?.env?.GEX_MEM_AUDIT === '1';
 function unitKeyBytes(key) {
   if (typeof key !== 'string' || !key.startsWith('u:')) return 0;
   return Number(key.split(':')[1]) || 0;
@@ -9937,39 +9938,7 @@ export class Gex {
             const nowA = performance.now();
             if (didSweep > 0 || nowA - this.#lastAuditAt >= 20000) {
               this.#lastAuditAt = nowA;
-              let evictable = 0, pureNonEvict = 0, nonPure = 0, lazyInst = 0;
-              for (const c of this.#compiled) {
-                if (c.evictable) evictable++;
-                else if (c.pureDense) pureNonEvict++;
-                else nonPure++;
-              }
-              for (const l of this.#lazyInherited) if (l.inst) lazyInst++;
-              this.onMemAudit({
-                tid: this.#threadTid,
-                forked: this.#hasForked ? 1 : 0,
-                compiled: this.#compiled.length,
-                evictable,
-                pureNonEvict,
-                nonPure,
-                stashed: this.#evictStash.size,
-                evicted: this.#denseEvicted,
-                restored: this.#denseRestored,
-                lazyInh: this.#lazyInherited.length,
-                lazyInst,
-                shared: this.#sharedModules.size,
-                regCnt: e.gex_module_count ? (e.gex_module_count() >>> 0) : 0,
-                regHeapM: e.gex_registry_mib ? (e.gex_registry_mib(0) >>> 0) : 0,
-                regExtM: e.gex_registry_mib ? (e.gex_registry_mib(1) >>> 0) : 0,
-                blocks: this.#guest?.exports?.blocks?.length ?? 0,
-                compiles: this.#compiles,
-                unitHits: this.#unitHits,
-                denseMode: denseArg(this.#opts, this.#dense),
-                hasStore: this.#moduleStore ? 1 : 0,
-                coldCnt: this.#coldBytes.size,
-                coldKiB: Math.round(this.#coldBytesTotal() / 1024),
-                coldRefills: this.#denseColdRefills,
-                fillMs: Math.round(this.#denseFillMs),
-              });
+              this.onMemAudit(this.memAuditStats());
             }
           }
           const hibPermSkip = this.#hibernateSuppressed || this.#usedGpu || (isMain && (e.gex_gfx_live?.() ?? 0) > 0) || (this.#net && !this.#netShared);
@@ -12314,13 +12283,84 @@ export class Gex {
    *  engine may still find the code of the same bytes compiled elsewhere. */
   #compiles = 0;
   get compileCount() { return this.#compiles; }
+  #unitRelaySkipped = 0;
+  #unitHistC = [0, 0, 0, 0];
+  #unitHistB = [0, 0, 0, 0];
+  #procStatBase = null;
+
+  /** Capture baseline of per-process shim counters right after fork-adopt or
+   *  snapshot restore so host cumulative attribution subtracts inherited work. */
+  captureProcStatBase() {
+    if (!MEM_AUDIT_ON || !this.#shim) return;
+    const e = this.#shim.exports;
+    this.#procStatBase = {
+      xlate: e.gex_xlate_stat ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((i) => Number(e.gex_xlate_stat(i))) : null,
+      sysUs: e.gex_sys_us ? Number(e.gex_sys_us()) : null,
+      sysCalls: e.gex_sys_calls ? Number(e.gex_sys_calls()) : null,
+    };
+  }
+
+  /** Snapshot of per-Worker and per-Process telemetry for `GEX_MEM_AUDIT=1`. */
+  memAuditStats(skipProc = false) {
+    const e = (!skipProc && this.#shim) ? this.#shim.exports : null;
+    let evictable = 0, pureNonEvict = 0, nonPure = 0, lazyInst = 0;
+    for (const c of this.#compiled) {
+      if (c.evictable) evictable++;
+      else if (c.pureDense) pureNonEvict++;
+      else nonPure++;
+    }
+    for (const l of this.#lazyInherited) if (l.inst) lazyInst++;
+    return {
+      tid: this.#threadTid,
+      forked: this.#hasForked ? 1 : 0,
+      compiled: this.#compiled.length,
+      evictable,
+      pureNonEvict,
+      nonPure,
+      stashed: this.#evictStash.size,
+      evicted: this.#denseEvicted,
+      restored: this.#denseRestored,
+      lazyInh: this.#lazyInherited.length,
+      lazyInst,
+      shared: this.#sharedModules.size,
+      regCnt: e?.gex_module_count ? (e.gex_module_count() >>> 0) : 0,
+      regHeapM: e?.gex_registry_mib ? (e.gex_registry_mib(0) >>> 0) : 0,
+      regExtM: e?.gex_registry_mib ? (e.gex_registry_mib(1) >>> 0) : 0,
+      blocks: this.#guest?.exports?.blocks?.length ?? 0,
+      compiles: this.#compiles,
+      unitHits: this.#unitHits,
+      denseMode: denseArg(this.#opts, this.#dense),
+      hasStore: this.#moduleStore ? 1 : 0,
+      coldCnt: this.#coldBytes.size,
+      coldKiB: Math.round(this.#coldBytesTotal() / 1024),
+      coldRefills: this.#denseColdRefills,
+      fillMs: Math.round(this.#denseFillMs),
+      iComp: Math.round(this.#compileMs),
+      iInst: Math.round(this.#instantiateMs),
+      iGrow: Math.round(this.#growMs),
+      unitRelaySkipped: this.#unitRelaySkipped,
+      unitHistC: this.#unitHistC.slice(),
+      unitHistB: this.#unitHistB.slice(),
+      skipProc: skipProc || undefined,
+      xlate: e?.gex_xlate_stat ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((i) => Number(e.gex_xlate_stat(i))) : null,
+      sysUs: e?.gex_sys_us ? Number(e.gex_sys_us()) : null,
+      sysCalls: e?.gex_sys_calls ? Number(e.gex_sys_calls()) : null,
+      procBase: !skipProc ? this.#procStatBase : null,
+    };
+  }
 
   /** The module just installed, to the page's unit cache under `ukey`. */
   #unitShare(ukey) {
     if (!ukey || this.#sharedModules.has(ukey)) return;
     const bytes = unitKeyBytes(ukey);
+    if (MEM_AUDIT_ON) {
+      const bi = bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < UNIT_RELAY_MIN_BYTES ? 2 : 3;
+      this.#unitHistC[bi]++;
+      this.#unitHistB[bi] += bytes;
+    }
     if (!shouldRelayModule(ukey, bytes)) {
       this.#relaySkipped++;
+      if (MEM_AUDIT_ON) this.#unitRelaySkipped++;
       return;
     }
     const mod = this.#compiled[this.#compiled.length - 1]?.mod;

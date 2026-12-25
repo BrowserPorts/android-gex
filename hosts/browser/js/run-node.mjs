@@ -1934,6 +1934,48 @@ let censusTimer = null;
 let censusInFlight = false;
 const censusAbort = new AbortController();
 let lastTrim = null;
+const formatMemAudit = () => {
+  const ma = host.memAuditSummary;
+  const cs = host.sharedColdStoreStats;
+  const csStr = cs
+    ? ` coldSab=${(cs.usedBytes / 1048576).toFixed(1)}/${(cs.capBytes / 1048576).toFixed(0)}M(h=${cs.hits}/m=${cs.misses}/s1=${cs.seenOnce ?? 0}/sav=${(cs.savedBytes / 1048576).toFixed(1)}M/f=${cs.full})`
+    : '';
+  const c = ma.cum;
+  const u = ma.unit;
+  let out = `[mem-audit] rep=${ma.reported}(m=${ma.mainRep}/fk=${ma.forkedMain},t=${ma.thrRep}) `
+    + `comp=${ma.compiled}(ev=${ma.evictable},pNE=${ma.pureNonEvict},nP=${ma.nonPure}) `
+    + `stash=${ma.stashed} evict=${ma.evicted} rest=${ma.restored} `
+    + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) refLazy=${ma.procRefProcs ?? 0}/${ma.procRefEntries ?? 0} `
+    + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
+    + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills})${csStr} `
+    + `tblLen=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits} fillMs=${ma.fillMs ?? 0}\n`;
+  if (c) {
+    const xl = c.xlate;
+    const sysStr = (c.sysCalls > 0 || c.sysUs > 0)
+      ? `sys=${c.sysCalls}x/${(c.sysUs / 1000).toFixed(0)}ms(inclWait)`
+      : 'sys=off';
+    out += `[mem-audit] cum>= (depW=${c.departedWorkers},p=${c.liveProcs}+${c.departedProcs}dep): `
+      + `cmp=${c.compiles} uhit=${c.unitHits} ev=${c.evicted} rest=${c.restored} coldRef=${c.coldRefills} `
+      + `wallMs(overlap)[fill=${c.fillMs} iComp=${c.iComp} iInst=${c.iInst} iGrow=${c.iGrow}] `
+      + `xlate[insns=${xl[0]} wasmKiB=${Math.round(xl[1] / 1024)} units=${xl[2]} smc=${xl[3]} retP=${xl[4]} relift=${xl[6]} anon=${xl[7]}] ${sysStr}\n`;
+  }
+  if (u) {
+    const kb = (b) => Math.round(b / 1024);
+    out += `[unit-audit] cache=${u.cacheMods}/${(u.cacheBytes / 1048576).toFixed(1)}M `
+      + `adds=${u.adds} reoffers=${u.reoffers} capEv=${u.capEvictions} dropDel=${u.dropDeletes} skip=${u.relaySkipped} `
+      + `hist[<16K:${u.histC[0]}/${kb(u.histB[0])}K 16-64K:${u.histC[1]}/${kb(u.histB[1])}K 64-256K:${u.histC[2]}/${kb(u.histB[2])}K >=256K:${u.histC[3]}/${kb(u.histB[3])}K]\n`;
+  }
+  if (ma.top.length) {
+    const topW = ma.top.map((w) => `${w.k}(f${w.forked}:c${w.compiled}[e${w.evictable}/p${w.pureNonEvict}/n${w.nonPure}],st${w.stashed}/ev${w.evicted},lz${w.lazyInh},sh${w.shared},r${w.regCnt}/${w.regHeapM}h+${w.regExtM}x)`).join(' ');
+    out += `[mem-audit] topW: ${topW}\n`;
+  }
+  if (ma.topEv?.length) {
+    const topEv = ma.topEv.map((w) => `${w.k}(ev${w.evicted}/rst${w.restored}/fm${w.fillMs ?? 0}ms/c${w.compiled}/st${w.stashed})`).join(' ');
+    out += `[mem-audit] topEv: ${topEv}\n`;
+  }
+  return out;
+};
+
 const logMemCensus = async () => {
   if (censusInFlight || censusAbort.signal.aborted) return;
   censusInFlight = true;
@@ -1950,9 +1992,11 @@ const logMemCensus = async () => {
     const hsEntries = ws.hibSkips ? Object.entries(ws.hibSkips).sort((a, b) => b[1] - a[1]).slice(0, 6) : [];
     const hsStr = hsEntries.length ? ` hibSkip=${hsEntries.map(([k, v]) => `${k}:${v}`).join(',')}` : '';
     if (process.platform !== 'linux') {
+      const maStr = process.env.GEX_MEM_AUDIT === '1' ? formatMemAudit() : '';
       process.stderr.write(
         `[census] rss=${mib(mu.rss)}M heap=${mib(mu.heapUsed)}M ext=${mib(mu.external)}M ab=${mib(mu.arrayBuffers)}M${gfxJStr} `
-        + `workers=${ws.total} hib=${ws.hib ?? 0}${hrStr}${hsStr} spares=${ws.spares} warm=${ws.warm}\n`,
+        + `workers=${ws.total} hib=${ws.hib ?? 0}${hrStr}${hsStr} spares=${ws.spares} warm=${ws.warm}\n`
+        + maStr,
       );
       return;
     }
@@ -2130,26 +2174,7 @@ const logMemCensus = async () => {
       }
     }
     if (process.env.GEX_MEM_AUDIT === '1') {
-      const ma = host.memAuditSummary;
-      const cs = host.sharedColdStoreStats;
-      const csStr = cs
-        ? ` coldSab=${(cs.usedBytes / 1048576).toFixed(1)}/${(cs.capBytes / 1048576).toFixed(0)}M(h=${cs.hits}/m=${cs.misses}/s1=${cs.seenOnce ?? 0}/sav=${(cs.savedBytes / 1048576).toFixed(1)}M/f=${cs.full})`
-        : '';
-      diagStr += `[mem-audit] rep=${ma.reported}(m=${ma.mainRep}/fk=${ma.forkedMain},t=${ma.thrRep}) `
-        + `comp=${ma.compiled}(ev=${ma.evictable},pNE=${ma.pureNonEvict},nP=${ma.nonPure}) `
-        + `stash=${ma.stashed} evict=${ma.evicted} rest=${ma.restored} `
-        + `lazy=${ma.lazyInh}(inst=${ma.lazyInst}) procLazy=${ma.procLazyProcs}/${ma.procLazyEntries}(u=${ma.procLazyUniq}) refLazy=${ma.procRefProcs ?? 0}/${ma.procRefEntries ?? 0} `
-        + `sh=${ma.shared} reg=${ma.regCnt}(heap=${ma.regHeapM}M,ext=${ma.regExtM}M,st=${ma.withStore}) `
-        + `cold=${ma.coldCnt}/${(ma.coldKiB / 1024).toFixed(1)}M(ref=${ma.coldRefills})${csStr} `
-        + `blk=${ma.blocks} cmp=${ma.compiles} uhit=${ma.unitHits} fillMs=${ma.fillMs ?? 0}\n`;
-      if (ma.top.length) {
-        const topW = ma.top.map((w) => `${w.k}(f${w.forked}:c${w.compiled}[e${w.evictable}/p${w.pureNonEvict}/n${w.nonPure}],st${w.stashed}/ev${w.evicted},lz${w.lazyInh},sh${w.shared},r${w.regCnt}/${w.regHeapM}h+${w.regExtM}x)`).join(' ');
-        diagStr += `[mem-audit] topW: ${topW}\n`;
-      }
-      if (ma.topEv?.length) {
-        const topEv = ma.topEv.map((w) => `${w.k}(ev${w.evicted}/rst${w.restored}/fm${w.fillMs ?? 0}ms/c${w.compiled}/st${w.stashed})`).join(' ');
-        diagStr += `[mem-audit] topEv: ${topEv}\n`;
-      }
+      diagStr += formatMemAudit();
     }
     process.stderr.write(
       `[census] rss=${kbM(rk('Rss'))}M pss=${kbM(rk('Pss'))}M privDirty=${kbM(rk('Private_Dirty'))}M `
@@ -2501,6 +2526,9 @@ if (hostForwardConns.size > 0) {
 for (const s of hostForwards) { try { s.close(); } catch {} }
 if (SINGLE && process.env.GEX_SINGLE_STATS) {
   process.stderr.write(`[single] fibers ${FiberWorker.count}, sched ${JSON.stringify(sched.stats)}\n`);
+}
+if (process.env.GEX_MEM_AUDIT === '1') {
+  process.stderr.write(`[mem-audit-final]\n${formatMemAudit()}`);
 }
 if (process.env.GEX_AUDIO_TAP) audioTap();
 process.exitCode = status;

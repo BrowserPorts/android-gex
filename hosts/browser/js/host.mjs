@@ -1474,7 +1474,36 @@ export class ProcessHost {
   /** Skip-reason tallies for idle threads that did not hibernate (diagnostics). */
   #hibSkips = new Map();
   /** Per-Worker module retention telemetry when `GEX_MEM_AUDIT=1`. */
+  // Keyed by Worker object so `#park` + spare reuse never double-counts.
   #workerAudit = new Map();
+  #departedWorkerAudit = {
+    workers: 0,
+    compiles: 0,
+    unitHits: 0,
+    evicted: 0,
+    restored: 0,
+    coldRefills: 0,
+    fillMs: 0,
+    iComp: 0,
+    iInst: 0,
+    iGrow: 0,
+    unitRelaySkipped: 0,
+    unitHistC: [0, 0, 0, 0],
+    unitHistB: [0, 0, 0, 0],
+  };
+  // Per-process incarnation records for shared-memory counters (`xlate[0..11]`,
+  // `sysUs`, `sysCalls`), folded once on `procDead` or `execAway`.
+  #procAudit = new Map();
+  #departedProcAudit = {
+    procs: 0,
+    xlate: new Array(12).fill(0),
+    sysUs: 0,
+    sysCalls: 0,
+  };
+  #unitAdds = 0;
+  #unitReoffers = 0;
+  #unitCapEvictions = 0;
+  #unitDropDeletes = 0;
 
   #reuseStack(key) {
     if (!this.#stacks) return undefined;
@@ -1598,7 +1627,7 @@ export class ProcessHost {
   /** Handle a Worker's `hibernate` message in a dedicated method so `#onMessage`'s
    *  shared closure context cannot retain `m.hib.memory`. */
   #handleHibernate(pid, w, hib) {
-    this.#workerAudit.delete(String(pid));
+    this.#departAudit(w, pid, hib?.memAudit ?? null);
     const proc = String(pid).split(':')[0];
     const hibKey = hib.wasMain ? Number(proc) : pid;
     const slice = this.#stackOf.get(pid);
@@ -1989,6 +2018,104 @@ export class ProcessHost {
   }
 
   /** Aggregated module retention & eviction telemetry across live Workers (`GEX_MEM_AUDIT=1`). */
+  #updateProcAudit(proc, s) {
+    if (!s || s.skipProc) return;
+    const hasXlate = Array.isArray(s.xlate) && s.xlate.length >= 12;
+    const hasSys = typeof s.sysUs === 'number' || typeof s.sysCalls === 'number';
+    if (!hasXlate && !hasSys) return;
+    let rec = this.#procAudit.get(proc);
+    if (!rec) {
+      const bx = Array.isArray(s.procBase?.xlate) && s.procBase.xlate.length >= 12 ? s.procBase.xlate : null;
+      rec = {
+        xlateLast: bx ? bx.slice(0, 12) : new Array(12).fill(0),
+        xlateBase: bx ? bx.slice(0, 12) : new Array(12).fill(0),
+        xlateAccum: new Array(12).fill(0),
+        sysUsLast: s.procBase?.sysUs ?? 0,
+        sysUsBase: s.procBase?.sysUs ?? 0,
+        sysUsAccum: 0,
+        sysCallsLast: s.procBase?.sysCalls ?? 0,
+        sysCallsBase: s.procBase?.sysCalls ?? 0,
+        sysCallsAccum: 0,
+      };
+      this.#procAudit.set(proc, rec);
+    }
+    if (hasXlate) {
+      for (let i = 0; i < 12; i++) {
+        const v = Number(s.xlate[i]) || 0;
+        if (v < rec.xlateLast[i]) {
+          rec.xlateAccum[i] += Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
+          rec.xlateBase[i] = 0;
+        }
+        rec.xlateLast[i] = v;
+      }
+    }
+    if (typeof s.sysUs === 'number') {
+      const v = s.sysUs;
+      if (v < rec.sysUsLast) {
+        rec.sysUsAccum += Math.max(0, rec.sysUsLast - rec.sysUsBase);
+        rec.sysUsBase = 0;
+      }
+      rec.sysUsLast = v;
+    }
+    if (typeof s.sysCalls === 'number') {
+      const v = s.sysCalls;
+      if (v < rec.sysCallsLast) {
+        rec.sysCallsAccum += Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+        rec.sysCallsBase = 0;
+      }
+      rec.sysCallsLast = v;
+    }
+  }
+
+  #recordAudit(pid, w, s) {
+    if (!w || !s || typeof s !== 'object') return;
+    this.#workerAudit.set(w, { key: String(pid), stats: s });
+    this.#updateProcAudit(String(pid).split(':')[0], s);
+  }
+
+  #departAudit(w, pid = null, finalStats = null) {
+    if (!w) return;
+    const prev = this.#workerAudit.get(w);
+    this.#workerAudit.delete(w);
+    const s = finalStats ?? prev?.stats ?? null;
+    const keyStr = pid !== null && pid !== undefined ? String(pid) : prev?.key;
+    if (finalStats && keyStr) {
+      this.#updateProcAudit(keyStr.split(':')[0], finalStats);
+    }
+    if (!s) return;
+    const d = this.#departedWorkerAudit;
+    d.workers++;
+    d.compiles += s.compiles ?? 0;
+    d.unitHits += s.unitHits ?? 0;
+    d.evicted += s.evicted ?? 0;
+    d.restored += s.restored ?? 0;
+    d.coldRefills += s.coldRefills ?? 0;
+    d.fillMs += s.fillMs ?? 0;
+    d.iComp += s.iComp ?? 0;
+    d.iInst += s.iInst ?? 0;
+    d.iGrow += s.iGrow ?? 0;
+    d.unitRelaySkipped += s.unitRelaySkipped ?? 0;
+    if (Array.isArray(s.unitHistC)) {
+      for (let i = 0; i < 4; i++) d.unitHistC[i] += s.unitHistC[i] ?? 0;
+    }
+    if (Array.isArray(s.unitHistB)) {
+      for (let i = 0; i < 4; i++) d.unitHistB[i] += s.unitHistB[i] ?? 0;
+    }
+  }
+
+  #departProcAudit(proc) {
+    const rec = this.#procAudit.get(proc);
+    if (!rec) return;
+    this.#procAudit.delete(proc);
+    const d = this.#departedProcAudit;
+    d.procs++;
+    for (let i = 0; i < 12; i++) {
+      d.xlate[i] += rec.xlateAccum[i] + Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
+    }
+    d.sysUs += rec.sysUsAccum + Math.max(0, rec.sysUsLast - rec.sysUsBase);
+    d.sysCalls += rec.sysCallsAccum + Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+  }
+
   get memAuditSummary() {
     const agg = {
       reported: 0, mainRep: 0, thrRep: 0, forkedMain: 0,
@@ -1998,11 +2125,18 @@ export class ProcessHost {
       regCnt: 0, regHeapM: 0, regExtM: 0, blocks: 0,
       compiles: 0, unitHits: 0, withStore: 0,
       coldCnt: 0, coldKiB: 0, coldRefills: 0, fillMs: 0,
+      iComp: 0, iInst: 0, iGrow: 0,
+      unitRelaySkipped: 0,
     };
+    const liveHistC = [0, 0, 0, 0];
+    const liveHistB = [0, 0, 0, 0];
     const seenProcs = new Set();
     const byWorker = [];
-    for (const [k, s] of this.#workerAudit) {
-      if (!this.#workers.has(k) && !this.#workers.has(Number(k))) continue;
+    const liveWorkers = new Set(this.#workers.values());
+    for (const [w, rec] of this.#workerAudit) {
+      if (!liveWorkers.has(w)) continue;
+      const k = rec.key;
+      const s = rec.stats;
       agg.reported++;
       if (s.tid === 0) {
         agg.mainRep++;
@@ -2027,6 +2161,16 @@ export class ProcessHost {
       agg.coldKiB += s.coldKiB ?? 0;
       agg.coldRefills += s.coldRefills ?? 0;
       agg.fillMs += s.fillMs ?? 0;
+      agg.iComp += s.iComp ?? 0;
+      agg.iInst += s.iInst ?? 0;
+      agg.iGrow += s.iGrow ?? 0;
+      agg.unitRelaySkipped += s.unitRelaySkipped ?? 0;
+      if (Array.isArray(s.unitHistC)) {
+        for (let i = 0; i < 4; i++) liveHistC[i] += s.unitHistC[i] ?? 0;
+      }
+      if (Array.isArray(s.unitHistB)) {
+        for (let i = 0; i < 4; i++) liveHistB[i] += s.unitHistB[i] ?? 0;
+      }
       const proc = String(k).split(':')[0];
       if (!seenProcs.has(proc)) {
         seenProcs.add(proc);
@@ -2037,6 +2181,48 @@ export class ProcessHost {
       }
       byWorker.push({ k, ...s });
     }
+    const dw = this.#departedWorkerAudit;
+    const dp = this.#departedProcAudit;
+    const cumXlate = dp.xlate.slice();
+    let cumSysUs = dp.sysUs;
+    let cumSysCalls = dp.sysCalls;
+    for (const rec of this.#procAudit.values()) {
+      for (let i = 0; i < 12; i++) {
+        cumXlate[i] += rec.xlateAccum[i] + Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
+      }
+      cumSysUs += rec.sysUsAccum + Math.max(0, rec.sysUsLast - rec.sysUsBase);
+      cumSysCalls += rec.sysCallsAccum + Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+    }
+    const cumHistC = liveHistC.map((v, i) => v + dw.unitHistC[i]);
+    const cumHistB = liveHistB.map((v, i) => v + dw.unitHistB[i]);
+    const cum = {
+      departedWorkers: dw.workers,
+      departedProcs: dp.procs,
+      liveProcs: this.#procAudit.size,
+      compiles: agg.compiles + dw.compiles,
+      unitHits: agg.unitHits + dw.unitHits,
+      evicted: agg.evicted + dw.evicted,
+      restored: agg.restored + dw.restored,
+      coldRefills: agg.coldRefills + dw.coldRefills,
+      fillMs: agg.fillMs + dw.fillMs,
+      iComp: agg.iComp + dw.iComp,
+      iInst: agg.iInst + dw.iInst,
+      iGrow: agg.iGrow + dw.iGrow,
+      xlate: cumXlate,
+      sysUs: cumSysUs,
+      sysCalls: cumSysCalls,
+    };
+    const unit = {
+      cacheMods: this.#unitModules.size,
+      cacheBytes: this.#unitBytes,
+      adds: this.#unitAdds,
+      reoffers: this.#unitReoffers,
+      capEvictions: this.#unitCapEvictions,
+      dropDeletes: this.#unitDropDeletes,
+      relaySkipped: agg.unitRelaySkipped + dw.unitRelaySkipped,
+      histC: cumHistC,
+      histB: cumHistB,
+    };
     byWorker.sort((a, b) => (b.compiled + b.lazyInh) - (a.compiled + a.lazyInh));
     let procLazyProcs = 0, procLazyEntries = 0, procRefProcs = 0, procRefEntries = 0;
     const uniqLazyMods = new Set();
@@ -2060,6 +2246,8 @@ export class ProcessHost {
       .slice(0, 8);
     return {
       ...agg,
+      cum,
+      unit,
       procLazyProcs,
       procLazyEntries,
       procLazyUniq: uniqLazyMods.size,
@@ -2973,8 +3161,12 @@ export class ProcessHost {
     }
     this.#liveProcs.clear();
     this.#purgeHibernated(null);
-    for (const w of this.#workers.values()) w.terminate();
+    for (const [k, w] of this.#workers) {
+      this.#departAudit(w, k);
+      w.terminate();
+    }
     this.#workers.clear();
+    for (const proc of [...this.#procAudit.keys()]) this.#departProcAudit(proc);
     for (const { mem, id } of this.#cowPending.values()) {
       try { this.#onMemGone?.(0n, 0n, id, mem); } catch {}
     }
@@ -3084,6 +3276,7 @@ export class ProcessHost {
       w.on?.('message', onMsg);
       const fail = (e) => {
         workerFailed(pid, 'process', e);
+        this.#departAudit(w, pid);
         this.#workers.delete(pid);
         this.#pending.delete(pid);
         if (typeof w.on !== 'function') {
@@ -3091,6 +3284,7 @@ export class ProcessHost {
         }
         if (isMainKey) {
           const procStr = String(pid);
+          this.#departProcAudit(procStr);
           const pe = this.#liveProcs.get(procStr);
           this.#liveProcs.delete(procStr);
           this.#purgeHibernated(procStr);
@@ -3410,6 +3604,7 @@ export class ProcessHost {
     // Captures only primitives (`isHibMain`, `procStr`), never `rec` or `rec.memory`.
     const threadFailed = (e) => {
       workerFailed(pid, `thread ${ref.key}`, e);
+      this.#departAudit(w2, ref.key);
       this.#workers.delete(ref.key);
       this.#pending.delete(ref.key);
       if (typeof w2.on !== 'function') {
@@ -3418,6 +3613,7 @@ export class ProcessHost {
       this.#onOutput(2, `gex: thread ${ref.key} failed: ${e?.message ?? String(e)}\n`, pid);
       crashed(`thread ${ref.key}: ${e?.message ?? String(e)}`);
       if (isHibMain) {
+        this.#departProcAudit(procStr);
         const pe = this.#liveProcs.get(procStr);
         this.#liveProcs.delete(procStr);
         this.#purgeHibernated(procStr);
@@ -3519,7 +3715,8 @@ export class ProcessHost {
     w[THREADS_RUN] = ran;
     const spareKey = `${proc}:spare${++this.#spareSeq}`;
     this.#workers.delete(key);
-    this.#workerAudit.delete(String(key));
+    const auditRec = this.#workerAudit.get(w);
+    if (auditRec) auditRec.key = spareKey;
     this.#workers.set(spareKey, w);
     workerRan(w, spareKey);
     const slice = this.#stackOf.get(key);
@@ -3575,8 +3772,8 @@ export class ProcessHost {
   }
 
   #releaseNow(key, w, reuse = false, procExiting = false) {
+    this.#departAudit(w, key);
     this.#workers.delete(key);
-    this.#workerAudit.delete(String(key));
     this.#snapWait?.parked.delete(String(key));
     // A spare that ended without a thread (let go, or its start failed).
     const at = this.#spares.findIndex((x) => x.w === w);
@@ -3599,6 +3796,7 @@ export class ProcessHost {
         this.#threadsOf.delete(proc);
         this.#startsOf.delete(proc);
         for (const sp of this.#spares.filter((x) => x.proc === proc)) {
+          this.#departAudit(sp.w, sp.ref.key);
           this.#workers.delete(sp.ref.key);
           this.#pending.delete(sp.ref.key);
           const s2 = this.#stackOf.get(sp.ref.key);
@@ -3611,6 +3809,7 @@ export class ProcessHost {
         this.#spares = this.#spares.filter((x) => x.proc !== proc);
         for (const fk of left.filter((k) => String(k).includes(':fjit'))) {
           const fw = this.#workers.get(fk);
+          this.#departAudit(fw, fk);
           this.#workers.delete(fk);
           this.#pending.delete(fk);
           const s2 = this.#stackOf.get(fk);
@@ -3654,6 +3853,7 @@ export class ProcessHost {
       }
     }
     if (procDead) {
+      this.#departProcAudit(proc);
       const deadProc = this.#liveProcs.get(proc);
       this.#liveProcs.delete(proc);
       this.#purgeHibernated(proc);
@@ -4037,6 +4237,7 @@ export class ProcessHost {
           }
           if (this.#unitModules.delete(k)) {
             this.#unitBytes -= Number(k.split(':')[1]);
+            this.#unitDropDeletes++;
             units.push(k);
           }
         }
@@ -4165,10 +4366,12 @@ export class ProcessHost {
           if (w) w[HAS_UNITS] = true;
           if (this.#extra?.unitCache) {
             if (this.#unitModules.has(m.key)) {
+              this.#unitReoffers++;
               const prev = this.#unitModules.get(m.key);
               this.#unitModules.delete(m.key);
               this.#unitModules.set(m.key, prev);
             } else {
+              this.#unitAdds++;
               this.#unitModules.set(m.key, m.mod);
               this.#unitBytes += Number(m.key.split(':')[1]);
               const evicted = [];
@@ -4176,6 +4379,7 @@ export class ProcessHost {
                 const oldest = this.#unitModules.keys().next().value;
                 this.#unitBytes -= Number(oldest.split(':')[1]);
                 this.#unitModules.delete(oldest);
+                this.#unitCapEvictions++;
                 evicted.push(oldest);
               }
               this.#evictPageKeys(evicted);
@@ -4267,6 +4471,8 @@ export class ProcessHost {
         // one with that flavour's runtime, as a posix_spawn child's exec
         // does, and ends there.
         const child = m.child;
+        this.#departAudit(w, pid, m.memAudit ?? null);
+        this.#departProcAudit(String(pid).split(':')[0]);
         this.#purgeHibernated(String(pid));
         this.#dropSpares(String(pid));
         this.#moduleCache.delete(String(pid));
@@ -4284,8 +4490,8 @@ export class ProcessHost {
         break;
       }
       case 'mem-audit': {
-        if (m.stats && typeof m.stats === 'object') {
-          this.#workerAudit.set(String(pid), m.stats);
+        if (this.#workers.get(pid) === w && m.stats && typeof m.stats === 'object') {
+          this.#recordAudit(pid, w, m.stats);
         }
         break;
       }
@@ -4330,6 +4536,8 @@ export class ProcessHost {
           m.thread.bulk?.close?.();
           this.#workers.delete(spare.key);
           this.#workers.set(key, spare.w);
+          const spareAudit = this.#workerAudit.get(spare.w);
+          if (spareAudit) spareAudit.key = String(key);
           workerRan(spare.w, key);
           const slice = this.#stackOf.get(spare.key);
           if (slice !== undefined) {
@@ -4434,6 +4642,7 @@ export class ProcessHost {
         break;
       }
       case 'exit':
+        this.#departAudit(w, pid, m.memAudit ?? null);
         if (m.threadGone) {
           // Not the process's end: it goes on in another Worker.
           const c = this.#carried.get(pid);
@@ -4450,6 +4659,7 @@ export class ProcessHost {
           // A thread Worker that took its process over by `execve`: its exit
           // is the process's, owed to whoever waits on the first Worker.
           const proc = Number(String(pid).split(':')[0]);
+          this.#departProcAudit(String(proc));
           this.#purgeHibernated(String(proc));
           const c = this.#carried.get(proc);
           this.#onExit(m, proc);
@@ -4622,6 +4832,7 @@ export class ProcessHost {
         const procStr = String(pid).split(':')[0];
         const exitingProc = procExiting ? this.#liveProcs.get(procStr) : null;
         if (procExiting) {
+          this.#departProcAudit(procStr);
           this.#liveProcs.delete(procStr);
           this.#purgeHibernated(procStr);
           this.#usdDrop(Number(procStr));
@@ -4638,6 +4849,7 @@ export class ProcessHost {
         }
         break;
       case 'threw': {
+        this.#departAudit(w, pid);
         const isMainKey = !String(pid).includes(':');
         if (isMainKey) {
           // A process that fell over has ended as surely as one that exited:
@@ -4645,6 +4857,7 @@ export class ProcessHost {
           // screen, drawn from a block nobody writes again. Before the
           // release, as for an exit.
           const procStr = String(pid);
+          this.#departProcAudit(procStr);
           const pe = this.#liveProcs.get(procStr);
           this.#liveProcs.delete(procStr);
           this.#purgeHibernated(procStr);
