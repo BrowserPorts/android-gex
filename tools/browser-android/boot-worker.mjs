@@ -269,6 +269,15 @@ self.onmessage = async (ev) => {
         return new Promise((resolve) => { stdinWaiters.push(resolve); });
       },
       onExit: (m, pid) => {
+        const prefix = `${pid ?? 0}:`;
+        for (const key of [...outCarries.keys()]) {
+          if (!key.startsWith(prefix)) continue;
+          const tail = outCarries.get(key);
+          const fd = Number(key.slice(prefix.length)) || 1;
+          if (tail) emit('console', { fd, pid, lines: [tail] });
+          outCarries.delete(key);
+          outDecoders.delete(key);
+        }
         if (pid === 1) emit('initExit', { status: m.status, threw: !!m.threw });
       },
     });

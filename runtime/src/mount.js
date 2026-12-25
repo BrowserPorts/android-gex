@@ -204,6 +204,12 @@ export class PageFsHost {
     }
   }
 
+  #openHandleFromResult(reqOp, result, out) {
+    if (reqOp !== OP.OPEN || result !== 0 || !out || out.byteLength < STAT_BYTES + 4) return 0;
+    const h = new DataView(out.buffer, out.byteOffset, out.byteLength).getInt32(STAT_BYTES, true);
+    return h > 0 ? h : 0;
+  }
+
   async #closeLeakedHandle(handle) {
     const entry = this.#handles.get(handle);
     if (!entry) return;
@@ -240,13 +246,17 @@ export class PageFsHost {
       result = errnoOf(e);
       out = null;
       if (timedOut && reqOp === OP.OPEN) {
-        callP.then(([h]) => { if (h > 0) this.#closeLeakedHandle(h); }, () => {});
+        callP.then(([r, o]) => {
+          const h = this.#openHandleFromResult(reqOp, r, o);
+          if (h > 0) this.#closeLeakedHandle(h);
+        }, () => {});
       }
     }
+    const openHandle = this.#openHandleFromResult(reqOp, result, out);
     const hasOwners = this.#i32.byteLength >= OWNER_BASE + SLOTS * 4;
     const ownerSlot = OWNER_BASE / 4 + s;
     if (hasOwners && Atomics.load(this.#i32, ownerSlot) < 0) {
-      if (reqOp === OP.OPEN && result > 0) await this.#closeLeakedHandle(result);
+      if (openHandle > 0) await this.#closeLeakedHandle(openHandle);
       Atomics.store(this.#i32, base, FREE);
       Atomics.store(this.#i32, ownerSlot, 0);
       Atomics.add(this.#i32, 1, 1);
@@ -259,14 +269,17 @@ export class PageFsHost {
     this.#i32[base + 3] = n;
     Atomics.store(this.#i32, base, DONE);
     Atomics.notify(this.#i32, base);
-    // Re-check tombstone in case recoverPageFsOwner raced with DONE.
+    // Re-check tombstone in case recoverPageFsOwner raced with DONE; always
+    // close an abandoned OPEN handle regardless of which side won DONE -> FREE.
     if (hasOwners) {
       const curOwner = Atomics.load(this.#i32, ownerSlot);
-      if (curOwner < 0 && Atomics.compareExchange(this.#i32, base, DONE, FREE) === DONE) {
-        Atomics.compareExchange(this.#i32, ownerSlot, curOwner, 0);
-        if (reqOp === OP.OPEN && result > 0) await this.#closeLeakedHandle(result);
-        Atomics.add(this.#i32, 1, 1);
-        Atomics.notify(this.#i32, 1);
+      if (curOwner < 0) {
+        if (openHandle > 0) await this.#closeLeakedHandle(openHandle);
+        if (Atomics.compareExchange(this.#i32, base, DONE, FREE) === DONE) {
+          Atomics.compareExchange(this.#i32, ownerSlot, curOwner, 0);
+          Atomics.add(this.#i32, 1, 1);
+          Atomics.notify(this.#i32, 1);
+        }
       }
     }
   }

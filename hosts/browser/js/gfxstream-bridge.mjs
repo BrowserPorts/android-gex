@@ -157,6 +157,7 @@ export function recoverGfxLock(channel, id) {
   const step = () => {
     if (Atomics.load(ctl, HOST) <= 0 || Atomics.load(ctl, LOCK) !== owner) return;
     if (Atomics.load(ctl, STATE) === REQUEST) {
+      Atomics.notify(ctl, STATE, 1);
       const t = setTimeout(step, 5);
       t.unref?.();
       return;

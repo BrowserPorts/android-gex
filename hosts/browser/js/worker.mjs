@@ -571,25 +571,29 @@ function closureModules(n) {
  * global kernel is instantiated for it here on the kernel spec's spare
  * memories, so this makes no memory of its own.
  */
-let heldOwnerLock = 0;
-function holdOwnerLock(id) {
-  const n = id | 0;
-  if (n <= 0 || heldOwnerLock === n || typeof navigator === 'undefined' || !navigator.locks?.request) {
+let heldOwnerLock = '';
+function holdOwnerLock(lockName, id) {
+  if (globalThis.process?.versions?.node) return Promise.resolve();
+  const key = lockName || ((id | 0) > 0 ? `gex-owner-${id | 0}` : '');
+  if (!key || heldOwnerLock === key || typeof navigator === 'undefined' || !navigator.locks?.request) {
     return Promise.resolve();
   }
-  heldOwnerLock = n;
-  return new Promise((acquired) => {
-    navigator.locks.request(`gex-owner-${n}`, () => {
+  heldOwnerLock = key;
+  return new Promise((acquired, reject) => {
+    navigator.locks.request(key, () => {
       acquired();
       return new Promise(() => {});
-    }).catch(() => acquired());
+    }).catch((err) => {
+      heldOwnerLock = '';
+      reject(err);
+    });
   });
 }
 
 async function endUnstarted(msg) {
   const spec = msg.kernel, pid = msg.child?.pid ?? msg.pid;
   if (!spec?.module || !spec.memory || !pid || !spec.spare) return;
-  if (msg.gfxOwnerId) await holdOwnerLock(msg.gfxOwnerId);
+  if (msg.gfxOwnerLock || msg.gfxOwnerId) await holdOwnerLock(msg.gfxOwnerLock, msg.gfxOwnerId);
   if (msg.pageFs) setPageFs(msg.gfxOwnerId ? { ...msg.pageFs, ownerId: msg.gfxOwnerId } : msg.pageFs);
   const mod = spec.module instanceof WebAssembly.Module ? spec.module : await WebAssembly.compile(spec.module);
   const inst = await WebAssembly.instantiate(mod, {
@@ -1154,7 +1158,7 @@ async function handle(msg) {
   // Hold this Worker's exclusive Web Lock before touching shared SAB channels
   // so host-side terminate recovery waits until the browser actually tears down
   // this thread.
-  if (msg.gfxOwnerId) await holdOwnerLock(msg.gfxOwnerId);
+  if (msg.gfxOwnerLock || msg.gfxOwnerId) await holdOwnerLock(msg.gfxOwnerLock, msg.gfxOwnerId);
   // The directories the page serves (runtime fs.mount, page-fs.mjs).
   if (msg.pageFs) setPageFs(msg.gfxOwnerId ? { ...msg.pageFs, ownerId: msg.gfxOwnerId } : msg.pageFs);
   // A rest bundle's files among the lazy ones (lazy-fetch.mjs `lazyReady`).

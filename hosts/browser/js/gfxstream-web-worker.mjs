@@ -78,6 +78,10 @@ function ensureScratch(need) {
   if (scratchPtr) wasm.gfx_free(scratchPtr, scratchCap);
   const cap = Math.max(64 * 1024, need);
   scratchPtr = wasm.gfx_alloc(cap) >>> 0;
+  if (!scratchPtr) {
+    scratchCap = 0;
+    throw new Error(`gfx_alloc(${cap}) returned null`);
+  }
   scratchCap = cap;
   return scratchPtr;
 }
@@ -224,9 +228,7 @@ function dispatchOne(slowMs, onContinue) {
     }
   } catch (e) {
     self.postMessage({ kind: 'log', text: `[gex-gfxstream-web] op ${op} threw: ${e?.stack ?? e}` });
-    if (e instanceof WebAssembly.RuntimeError) {
-      failFatal(`gfxstream wasm trapped in op ${op}: ${e?.message ?? e}`);
-    }
+    failFatal(`gfxstream op ${op} failed: ${e?.message ?? e}`);
     res = -5;
   }
   finishReply(res, t0, slowMs);

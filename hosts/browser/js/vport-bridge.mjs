@@ -87,6 +87,7 @@ export function recoverVportLock(channel, ownerId) {
     if (Atomics.load(ctl, HOST) <= 0 || Atomics.load(ctl, LOCK) !== owner) return;
     if (Atomics.load(ctl, STATE) === REQUEST) {
       Atomics.store(ctl, DEAD_OWNER, owner);
+      Atomics.notify(ctl, STATE, 1);
       const t = setTimeout(step, 5);
       t.unref?.();
       return;
@@ -266,6 +267,7 @@ function parseHostPort(spec) {
 }
 
 export function serveVports(config, channel, { createConnection } = {}) {
+  const injected = typeof createConnection === 'function';
   const connectFn = createConnection ?? globalThis.process?.getBuiltinModule?.('node:net')?.createConnection;
   if (typeof connectFn !== 'function') {
     throw new Error('serveVports requires node:net createConnection');
@@ -302,7 +304,7 @@ export function serveVports(config, channel, { createConnection } = {}) {
       if (name === 'modem' && config.modem) {
         sock = connectFn({ path: config.modem, vportName: 'modem' });
       } else if (name === 'bluetooth' && config.bluetooth) {
-        if (opts.createConnection && config.bluetooth === 'bluetooth') {
+        if (injected && config.bluetooth === 'bluetooth') {
           sock = connectFn({ vportName: 'bluetooth' });
         } else {
           const hp = parseHostPort(config.bluetooth);

@@ -33,6 +33,7 @@ import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
 import { recoverGfxLock } from './gfxstream-bridge.mjs';
 import { recoverVportLock } from './vport-bridge.mjs';
 import { recoverPageFsOwner } from './page-fs.mjs';
+import { MODULE_STORE_MAX } from './gex.mjs';
 import {
   COLD_STORE_DEFAULT_MAX_MB,
   coldStoreStats,
@@ -597,6 +598,7 @@ export class ProcessHost {
   #first = null;
   #forked = 0;
   #nextGfxOwner = 1;
+  #ownerLockPrefix = `gex-owner-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}-`;
   // Per-process compiled-module cache: `procPid -> Map<registry index,
   // WebAssembly.Module>`. A process's threads share one guest memory and so one
   // registry, so a module a sibling compiled is reusable by the rest. Relayed
@@ -1344,6 +1346,8 @@ export class ProcessHost {
         const hard = this.#mem64HardMax();
         const limit = !capped ? Infinity : (req.priority === 'wake' ? hard : soft);
         const spawnTimeoutMs = this.#mem64SpawnTimeoutMs();
+        const wakeTimeoutMs = this.#extra?.mem64WakeTimeoutMs ?? Math.max(spawnTimeoutMs * 2, 120000);
+        let wakeWarned = false;
         let blocked = false;
         let preempted = false;
         while (!this.#stopped && !req.isCancelled?.() && this.#mem64Logical >= limit) {
@@ -1368,7 +1372,18 @@ export class ProcessHost {
             await this.#waitAllocSlot(Math.min(100, rem));
             if (this.#snapping) req.snapPausedMs += performance.now() - tWait0;
           } else {
-            await this.#waitAllocSlot(100);
+            if (!this.#snapping && !wakeWarned && elapsed >= 30000) {
+              wakeWarned = true;
+              this.#onOutput(2, `gex: pid ${req.pid} wake blocked at memory64 cap (${this.#mem64Logical}/${limit} live; no evictable process)\n`, req.pid);
+            }
+            if (!this.#snapping && elapsed >= wakeTimeoutMs) {
+              blocked = true;
+              break;
+            }
+            const tWait0 = performance.now();
+            const rem = this.#snapping ? 100 : Math.max(1, wakeTimeoutMs - elapsed);
+            await this.#waitAllocSlot(Math.min(100, rem));
+            if (this.#snapping) req.snapPausedMs += performance.now() - tWait0;
           }
         }
         if (preempted) continue;
@@ -1786,6 +1801,7 @@ export class ProcessHost {
                     vportChannel: this.#extra?.vportChannel,
                     pageFs: this.#extra?.pageFs,
                     gfxOwnerId: w[GFX_OWNER],
+                    gfxOwnerLock: w[GFX_OWNER] ? `${this.#ownerLockPrefix}${w[GFX_OWNER]}` : undefined,
                   });
                 } else if (d?.kind === 'noMemoryDone') {
                   fin();
@@ -2695,6 +2711,17 @@ export class ProcessHost {
     // The wineserver's process first: its Worker publishes the door
     // (`Gex#snapThread`), which the others' start messages then carry.
     const order = [...byPid].sort(([a], [b]) => (b === meta.door?.pid) - (a === meta.door?.pid));
+    // Preflight resident memory64 count against hard cap before mutating host state.
+    if (this.#mem64Capped()) {
+      let residentM64 = 0;
+      for (const [pid, ts] of order) {
+        if (this.#mem64(pid) && !(ts.length > 0 && ts.every((t) => t.hibernated))) residentM64++;
+      }
+      const hard = this.#mem64HardMax();
+      if (residentM64 > hard) {
+        throw new RangeError(`snapshot requires ${residentM64} resident memory64 processes, exceeding hard cap (${hard})`);
+      }
+    }
     try {
       for (const [pid, ts] of order) {
         const bytes = memories.get(pid);
@@ -2707,7 +2734,7 @@ export class ProcessHost {
         const sb = stores.get(pid);
         if (sb) {
           const initBytes = Math.max(1 << 20, sb.length);
-          for (const max of [32, 16, 8, 4, 2, 1].map((g) => g * 1024 * 1024 * 1024)) {
+          for (const max of MODULE_STORE_MAX) {
             if (max < initBytes) continue;
             try {
               moduleStore = new SharedArrayBuffer(initBytes, { maxByteLength: max });
@@ -2973,7 +3000,9 @@ export class ProcessHost {
     const vpCh = this.#extra?.vportChannel;
     const pfs = this.#extra?.pageFs;
     if (gfxCh || vpCh || pfs) {
-      const id = this.#nextGfxOwner >= 0x7fffffff ? 2 : ++this.#nextGfxOwner;
+      if (this.#nextGfxOwner >= 0x7fffffff) this.#nextGfxOwner = 1;
+      const id = ++this.#nextGfxOwner;
+      const lockName = `${this.#ownerLockPrefix}${id}`;
       w[GFX_OWNER] = id;
       let recovered = false;
       const onDead = () => {
@@ -2993,7 +3022,7 @@ export class ProcessHost {
         w.terminate = () => {
           try { return origTerminate(); } finally {
             if (typeof navigator !== 'undefined' && navigator.locks?.request) {
-              navigator.locks.request(`gex-owner-${id}`, () => { onDead(); }).catch(() => { onDead(); });
+              navigator.locks.request(lockName, () => { onDead(); }).catch(() => { onDead(); });
             } else {
               onDead();
             }
@@ -3809,6 +3838,7 @@ export class ProcessHost {
                         vportChannel: this.#extra?.vportChannel,
                         pageFs: this.#extra?.pageFs,
                         gfxOwnerId: w[GFX_OWNER],
+                        gfxOwnerLock: w[GFX_OWNER] ? `${this.#ownerLockPrefix}${w[GFX_OWNER]}` : undefined,
                       });
                     } catch {
                       fin();
@@ -3835,6 +3865,7 @@ export class ProcessHost {
               ...extra,
               noCow: this.#mem64Capped() ? true : extra.noCow,
               gfxOwnerId: w[GFX_OWNER],
+              gfxOwnerLock: w[GFX_OWNER] ? `${this.#ownerLockPrefix}${w[GFX_OWNER]}` : undefined,
               // How many to wait for. The Worker installs them before it runs
               // the guest, so it has to know when it has them all.
               closureCount: (closure ?? []).length,

@@ -100,8 +100,8 @@ class ChunkCache {
           const rawBytes = new Uint8Array(ab);
           this.#stats.fetches++;
           this.#stats.bytesFetched += rawBytes.byteLength;
-          const slice = (resp.status === 200 && start > 0)
-            ? rawBytes.subarray(start, Math.min(rawBytes.length, endInclusive + 1))
+          const slice = resp.status === 200
+            ? rawBytes.slice(start, Math.min(rawBytes.length, endInclusive + 1))
             : rawBytes;
           if (slice.byteLength === expectedLen) return slice;
           // Short/truncated HTTP body must not be cached as EOF.
@@ -399,6 +399,8 @@ function makeMemDirProvider({
     ino: nextIno++,
     data: new Uint8Array(0),
     size: 0,
+    openCount: 0,
+    unlinked: false,
   });
   const makeLink = (target, uid, gid) => ({
     type: 'symlink',
@@ -487,6 +489,28 @@ function makeMemDirProvider({
     node.data = next;
   };
 
+  const releaseIfOrphaned = (node) => {
+    if (node?.type === 'file' && node.unlinked && node.openCount <= 0 && node.data.byteLength > 0) {
+      totalBytes = Math.max(0, totalBytes - node.data.byteLength);
+      node.data = new Uint8Array(0);
+      node.size = 0;
+    }
+  };
+
+  const resolveCreatePath = (p, hops = 0) => {
+    if (hops > 40) throw err('ELOOP');
+    const n = normRel(p);
+    let direct = null;
+    try { direct = lookup(n, false); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+    if (direct && direct.node.type === 'symlink') {
+      const [parentPath] = splitParent(n);
+      const target = direct.node.target;
+      const nextPath = target.startsWith('/') ? normRel(target) : normRel(`${parentPath}/${target}`);
+      return resolveCreatePath(nextPath, hops + 1);
+    }
+    return n;
+  };
+
   return {
     lstat(p) { return statOf(lookup(p, false).node); },
     stat(p) { return statOf(lookup(p, true).node); },
@@ -504,6 +528,12 @@ function makeMemDirProvider({
       return out;
     },
     open(p, opts) {
+      if (opts?.create && opts?.exclusive) {
+        // O_CREAT | O_EXCL must fail with EEXIST even for a dangling symlink.
+        let direct = null;
+        try { direct = lookup(p, false); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+        if (direct) throw err('EEXIST');
+      }
       let hit = null;
       try { hit = lookup(p, true); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
       if (hit) {
@@ -513,11 +543,14 @@ function makeMemDirProvider({
           hit.node.size = 0;
           hit.node.mtimeMs = nowMs();
         }
+        hit.node.openCount++;
         return { node: hit.node, path: normRel(p), append: !!opts?.append };
       }
       if (!opts?.create) throw err('ENOENT');
-      const { parent, name, norm } = resolveParent(p);
+      const createPath = resolveCreatePath(p);
+      const { parent, name, norm } = resolveParent(createPath);
       const file = makeFile(opts?.mode ?? 0o644, 0xffffffff, 0xffffffff);
+      file.openCount = 1;
       parent.children.set(name, file);
       parent.mtimeMs = nowMs();
       return { node: file, path: norm, append: !!opts?.append };
@@ -545,7 +578,12 @@ function makeMemDirProvider({
       if (onWrite) onWrite(h.path, data);
       return data.byteLength;
     },
-    close() {},
+    close(h) {
+      if (h?.node && h.node.type === 'file') {
+        h.node.openCount = Math.max(0, h.node.openCount - 1);
+        releaseIfOrphaned(h.node);
+      }
+    },
     mkdir(p, mode) {
       const { parent, name } = resolveParent(p);
       if (parent.children.has(name)) throw err('EEXIST');
@@ -559,7 +597,8 @@ function makeMemDirProvider({
       if (child.type === 'directory') throw err('EISDIR');
       parent.children.delete(name);
       if (child.type === 'file') {
-        totalBytes = Math.max(0, totalBytes - child.data.byteLength);
+        child.unlinked = true;
+        releaseIfOrphaned(child);
       }
       parent.mtimeMs = nowMs();
     },
@@ -585,7 +624,8 @@ function makeMemDirProvider({
         if (existing.type !== 'directory' && node.type === 'directory') throw err('ENOTDIR');
         if (existing.type === 'directory' && existing.children.size > 0) throw err('ENOTEMPTY');
         if (existing.type === 'file') {
-          totalBytes = Math.max(0, totalBytes - existing.data.byteLength);
+          existing.unlinked = true;
+          releaseIfOrphaned(existing);
         }
       }
       src.parent.children.delete(src.name);
@@ -629,7 +669,14 @@ self.onmessage = async (ev) => {
   if (msg?.kind === 'init') {
     try {
       const { ctl, baseUrl, manifestUrl, topSymlinks, overlays = {} } = msg;
-      const resp = await fetch(manifestUrl);
+      const ac = new AbortController();
+      const fetchTimer = setTimeout(() => ac.abort(), 30000);
+      let resp;
+      try {
+        resp = await fetch(manifestUrl, { signal: ac.signal });
+      } finally {
+        clearTimeout(fetchTimer);
+      }
       if (!resp.ok) throw new Error(`Failed to fetch sysroot manifest (${resp.status})`);
       const { partitions } = await resp.json();
 

@@ -415,9 +415,10 @@ function attachWsBridge(clientSock, head, backendSock) {
   const processBuffer = () => {
     while (!closed && buf.length >= 2) {
       const b0 = buf[0], b1 = buf[1];
+      const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
-      if (!masked) {
+      if (rsv !== 0 || !masked) {
         try { clientSock.write(encodeWsClose(1002)); } catch {}
         closeBoth(true);
         return;
@@ -457,11 +458,17 @@ function attachWsBridge(clientSock, head, backendSock) {
         return;
       } else if (opcode === 0x9) { // ping -> pong
         clientSock.write(encodeWsFrame(0xA, payload));
+      } else if (opcode === 0xA) { // pong
+        // ignore unsolicited pong
       } else if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
         if (payload.length) {
           const ok = backendSock.write(payload);
           if (!ok) clientSock.pause();
         }
+      } else {
+        try { clientSock.write(encodeWsClose(1002)); } catch {}
+        closeBoth(true);
+        return;
       }
     }
   };
@@ -577,6 +584,11 @@ function serveFileRange(req, res, absPath, contentType, cacheControl) {
 }
 
 const server = http.createServer((req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { ...COOP_HEADERS, Allow: 'GET, HEAD' });
+    res.end('method not allowed');
+    return;
+  }
   if (!isAllowedHost(req)) {
     res.writeHead(403, COOP_HEADERS);
     res.end('forbidden host');
@@ -700,8 +712,15 @@ const server = http.createServer((req, res) => {
 
 server.on('upgrade', (req, socket, head) => {
   if (!isAllowedHost(req)) {
-    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-    socket.destroy();
+    socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    return;
+  }
+  if (String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    return;
+  }
+  if (req.headers['sec-websocket-version'] !== '13') {
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n\r\n');
     return;
   }
   let pathname;
@@ -710,14 +729,12 @@ server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     pathname = url.pathname;
     if (!pathname.startsWith('/ws/vport/')) {
-      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-      socket.destroy();
+      socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
       return;
     }
     name = decodeURIComponent(pathname.slice('/ws/vport/'.length));
   } catch {
-    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-    socket.destroy();
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     return;
   }
   const origin = req.headers.origin;
@@ -727,20 +744,17 @@ server.on('upgrade', (req, socket, head) => {
     `http://localhost:${addr.port}`,
   ]);
   if (!origin || !allowedOrigins.has(origin)) {
-    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-    socket.destroy();
+    socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     return;
   }
   const target = configuredVports.get(name);
   if (!target) {
-    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-    socket.destroy();
+    socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
     return;
   }
   const key = req.headers['sec-websocket-key'];
   if (!key) {
-    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-    socket.destroy();
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     return;
   }
 
@@ -750,8 +764,7 @@ server.on('upgrade', (req, socket, head) => {
   const failBeforeUpgrade = () => {
     if (upgraded) return;
     upgraded = true;
-    try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
-    try { socket.destroy(); } catch {}
+    try { socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
     try { backend.destroy(); } catch {}
   };
   const cancelBeforeUpgrade = () => {

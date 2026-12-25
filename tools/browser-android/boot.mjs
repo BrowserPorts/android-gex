@@ -33,7 +33,14 @@ export async function startBrowserAndroid(canvas, {
 
   const root = baseUrl.replace(/\/+$/, '');
   onPhase?.('fetching_config', 'Fetching Android 17 boot configuration...');
-  const cfgResp = await fetch(`${root}/api/boot-config`);
+  const cfgAc = new AbortController();
+  const cfgTimer = setTimeout(() => cfgAc.abort(), 30000);
+  let cfgResp;
+  try {
+    cfgResp = await fetch(`${root}/api/boot-config`, { signal: cfgAc.signal });
+  } finally {
+    clearTimeout(cfgTimer);
+  }
   if (!cfgResp.ok) throw new Error(`GET /api/boot-config failed (${cfgResp.status})`);
   const bootConfig = await cfgResp.json();
 
@@ -109,7 +116,10 @@ export async function startBrowserAndroid(canvas, {
         stop();
       },
     });
-    await gfx.ready;
+    await Promise.race([
+      gfx.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('WebGL2 GPU Worker startup timed out')), 30000)),
+    ]);
     if (stopped) throw new Error('stopped');
 
     // 2. Start dedicated PageFs Worker and load immutable sysroot manifest.
@@ -118,20 +128,28 @@ export async function startBrowserAndroid(canvas, {
     pageFsWorker = new Worker(new URL('../../hosts/browser/js/pagefs-web-worker.mjs', import.meta.url), { type: 'module' });
     const pageFsMounts = await new Promise((resolve, reject) => {
       let settled = false;
+      const readyTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        rejectPageFs = null;
+        reject(new Error('PageFs Worker startup timed out'));
+      }, 45000);
       rejectPageFs = (e) => {
         if (settled) return;
         settled = true;
+        clearTimeout(readyTimer);
         reject(e);
       };
       pageFsWorker.onmessage = (ev) => {
         const m = ev.data;
         if (m?.kind === 'ready' && !settled) {
           settled = true;
+          clearTimeout(readyTimer);
           rejectPageFs = null;
           resolve(m.mounts);
         } else if (m?.kind === 'error') {
           const err = new Error(m.message || 'PageFs Worker error');
-          if (!settled) { settled = true; rejectPageFs = null; reject(err); }
+          if (!settled) { settled = true; clearTimeout(readyTimer); rejectPageFs = null; reject(err); }
           else { markPageFsDead(pageFsCtl); onError?.(err); stop(); }
         } else if (m?.kind === 'logcat' && Array.isArray(m.lines)) {
           onLogcat?.(m.lines);
@@ -139,7 +157,7 @@ export async function startBrowserAndroid(canvas, {
       };
       pageFsWorker.onerror = (ev) => {
         const err = new Error(ev?.message || 'PageFs Worker crashed');
-        if (!settled) { settled = true; rejectPageFs = null; reject(err); }
+        if (!settled) { settled = true; clearTimeout(readyTimer); rejectPageFs = null; reject(err); }
         else { markPageFsDead(pageFsCtl); onError?.(err); stop(); }
       };
       pageFsWorker.postMessage({
@@ -163,12 +181,13 @@ export async function startBrowserAndroid(canvas, {
       if (m.kind === 'phase') onPhase?.(m.phase, m.detail);
       else if (m.kind === 'console') onKmsg?.(m.lines, m.fd, m.pid);
       else if (m.kind === 'telemetry') onTelemetry?.({ ...m, frames });
-      else if (m.kind === 'error') onError?.(new Error(m.message));
+      else if (m.kind === 'error') { onError?.(new Error(m.message)); stop(); }
       else if (m.kind === 'exited' || m.kind === 'initExit') onExit?.(m);
     };
     bootWorker.onerror = (ev) => {
       resolveBootStopped?.();
       onError?.(new Error(ev?.message || 'Orchestrator Worker crashed'));
+      stop();
     };
 
     if (stopped) throw new Error('stopped');

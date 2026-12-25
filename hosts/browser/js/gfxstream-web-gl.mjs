@@ -593,6 +593,24 @@ export class WebGl2GfxBackend {
     return b.altBuf;
   }
 
+  #mirrorAltBuffer(entry, target, fn) {
+    if (!entry?.altBuf) return;
+    const gl = this.#gl;
+    const isElemTarget = target === gl.ELEMENT_ARRAY_BUFFER;
+    const boundIsAlt = (target === gl.COPY_READ_BUFFER || target === gl.COPY_WRITE_BUFFER)
+      ? false
+      : (entry.isElement !== null && entry.isElement !== isElemTarget);
+    const otherBuf = boundIsAlt ? entry.glBuf : entry.altBuf;
+    const otherIsElem = boundIsAlt ? (entry.isElement === true) : (entry.isElement !== true);
+    const altTarget = otherIsElem ? gl.ELEMENT_ARRAY_BUFFER : gl.COPY_WRITE_BUFFER;
+    const prev = gl.getParameter(
+      otherIsElem ? gl.ELEMENT_ARRAY_BUFFER_BINDING : gl.COPY_WRITE_BUFFER_BINDING,
+    );
+    gl.bindBuffer(altTarget, otherBuf);
+    fn(altTarget);
+    gl.bindBuffer(altTarget, prev);
+  }
+
   #boundBufEntry(ctx, target) {
     if (!ctx) return null;
     const gl = this.#gl;
@@ -1073,16 +1091,24 @@ export class WebGl2GfxBackend {
       },
       eglClientWaitSyncKHR: (_dpy, syncHandle, flags, _timeout) => {
         const sync = this.#syncs.get(syncHandle >>> 0);
-        if (!sync) return EGL_CONDITION_SATISFIED_KHR;
+        if (!sync) {
+          this.#eglError = 0x300C; // EGL_BAD_PARAMETER
+          return EGL_FALSE;
+        }
         const glFlags = (flags & 1) ? gl.SYNC_FLUSH_COMMANDS_BIT : 0;
         const r = gl.clientWaitSync(sync, glFlags, 0);
         if (r === gl.ALREADY_SIGNALED || r === gl.CONDITION_SATISFIED) return EGL_CONDITION_SATISFIED_KHR;
         if (r === gl.TIMEOUT_EXPIRED) return EGL_TIMEOUT_EXPIRED_KHR;
-        return EGL_CONDITION_SATISFIED_KHR;
+        this.#eglError = 0x3002; // EGL_BAD_ACCESS
+        return EGL_FALSE;
       },
       eglWaitSyncKHR: (_dpy, syncHandle, _flags) => {
         const sync = this.#syncs.get(syncHandle >>> 0);
-        if (sync) gl.waitSync(sync, 0, gl.TIMEOUT_IGNORED);
+        if (!sync) {
+          this.#eglError = 0x300C; // EGL_BAD_PARAMETER
+          return EGL_FALSE;
+        }
+        gl.waitSync(sync, 0, gl.TIMEOUT_IGNORED);
         return EGL_TRUE;
       },
       eglGetSyncAttribKHR: (_dpy, syncHandle, attr, valPtr) => {
@@ -1239,16 +1265,15 @@ export class WebGl2GfxBackend {
         gl.getBufferSubData(target >>> 0, offset | 0, dst);
       },
       gex_gl_buffer_sub_data: (target, offset, length, dataPtr) => {
+        const t = target >>> 0;
         const { u8 } = this.#views();
         const src = u8.subarray(dataPtr >>> 0, (dataPtr >>> 0) + (length >>> 0));
-        gl.bufferSubData(target >>> 0, offset | 0, src);
-        const entry = this.#boundBufEntry(this.#ctx(), target >>> 0);
+        gl.bufferSubData(t, offset | 0, src);
+        const entry = this.#boundBufEntry(this.#ctx(), t);
         if (entry?.altBuf) {
-          const altTarget = (target >>> 0) === gl.ELEMENT_ARRAY_BUFFER ? gl.COPY_WRITE_BUFFER : gl.ELEMENT_ARRAY_BUFFER;
-          const prev = gl.getParameter(altTarget === gl.ELEMENT_ARRAY_BUFFER ? gl.ELEMENT_ARRAY_BUFFER_BINDING : gl.COPY_WRITE_BUFFER_BINDING);
-          gl.bindBuffer(altTarget, entry.altBuf);
-          gl.bufferSubData(altTarget, offset | 0, src);
-          gl.bindBuffer(altTarget, prev);
+          this.#mirrorAltBuffer(entry, t, (altTarget) => {
+            gl.bufferSubData(altTarget, offset | 0, src);
+          });
         }
       },
       gex_gl_call: (opcode, argsPtr, argc, _retHiPtr) => {
@@ -2129,12 +2154,10 @@ export class WebGl2GfxBackend {
           entry.size = size;
           entry.usage = usage;
           if (entry.altBuf) {
-            const altTarget = target === gl.ELEMENT_ARRAY_BUFFER ? gl.COPY_WRITE_BUFFER : gl.ELEMENT_ARRAY_BUFFER;
-            const prev = gl.getParameter(altTarget === gl.ELEMENT_ARRAY_BUFFER ? gl.ELEMENT_ARRAY_BUFFER_BINDING : gl.COPY_WRITE_BUFFER_BINDING);
-            gl.bindBuffer(altTarget, entry.altBuf);
-            if (slice) gl.bufferData(altTarget, slice, usage);
-            else gl.bufferData(altTarget, size, usage);
-            gl.bindBuffer(altTarget, prev);
+            this.#mirrorAltBuffer(entry, target, (altTarget) => {
+              if (slice) gl.bufferData(altTarget, slice, usage);
+              else gl.bufferData(altTarget, size, usage);
+            });
           }
         }
       },
@@ -2145,15 +2168,23 @@ export class WebGl2GfxBackend {
         gl.bufferSubData(target, off, slice);
         const entry = this.#boundBufEntry(this.#ctx(), target);
         if (entry?.altBuf) {
-          const altTarget = target === gl.ELEMENT_ARRAY_BUFFER ? gl.COPY_WRITE_BUFFER : gl.ELEMENT_ARRAY_BUFFER;
-          const prev = gl.getParameter(altTarget === gl.ELEMENT_ARRAY_BUFFER ? gl.ELEMENT_ARRAY_BUFFER_BINDING : gl.COPY_WRITE_BUFFER_BINDING);
-          gl.bindBuffer(altTarget, entry.altBuf);
-          gl.bufferSubData(altTarget, off, slice);
-          gl.bindBuffer(altTarget, prev);
+          this.#mirrorAltBuffer(entry, target, (altTarget) => {
+            gl.bufferSubData(altTarget, off, slice);
+          });
         }
       },
       glCopyBufferSubData: (dv, b) => {
-        gl.copyBufferSubData(u32(dv, b, 0), u32(dv, b, 1), i32(dv, b, 2), i32(dv, b, 3), i32(dv, b, 4));
+        const readTarget = u32(dv, b, 0), writeTarget = u32(dv, b, 1);
+        const readOff = i32(dv, b, 2), writeOff = i32(dv, b, 3), size = i32(dv, b, 4);
+        gl.copyBufferSubData(readTarget, writeTarget, readOff, writeOff, size);
+        const writeEntry = this.#boundBufEntry(this.#ctx(), writeTarget);
+        if (writeEntry?.altBuf && size > 0) {
+          const tmp = new Uint8Array(size);
+          gl.getBufferSubData(readTarget, readOff, tmp);
+          this.#mirrorAltBuffer(writeEntry, writeTarget, (altTarget) => {
+            gl.bufferSubData(altTarget, writeOff, tmp);
+          });
+        }
       },
 
       // --- Framebuffers & Renderbuffers ---

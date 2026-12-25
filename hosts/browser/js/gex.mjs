@@ -420,7 +420,7 @@ function isShared(buf) {
 // 16 GiB per process exhausts the sandbox across ~30+ multi-threaded Android
 // processes even though actual module-store usage averages ~20 MiB/process.
 const IS_NODE_ENV = !!globalThis.process?.versions?.node;
-const MODULE_STORE_MAX = IS_NODE_ENV
+export const MODULE_STORE_MAX = IS_NODE_ENV
   ? [32, 16, 8, 4, 2, 1].map((g) => g * 1024 * 1024 * 1024)
   : [512, 256, 128].map((m) => m * 1024 * 1024);
 /** How many wasm32 modules a program installs before its first thread is

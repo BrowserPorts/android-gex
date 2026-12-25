@@ -83,6 +83,11 @@ export function recoverPageFsOwner(control, ownerId) {
     } else if (st === ASKED || st === TAKEN) {
       // Mark slot with negative tombstone so PageFsHost.#answer frees it on completion.
       Atomics.compareExchange(i32, ownerBaseI32 + s, id, -id);
+      // Wake the PageFs host in case the Worker died after publishing ASKED before notifying.
+      if (st === ASKED) {
+        Atomics.add(i32, 0, 1);
+        Atomics.notify(i32, 0);
+      }
       // Re-check in case #answer already transitioned to DONE concurrently.
       if (Atomics.load(i32, base) === DONE && Atomics.compareExchange(i32, base, DONE, FREE) === DONE) {
         Atomics.compareExchange(i32, ownerBaseI32 + s, -id, 0);

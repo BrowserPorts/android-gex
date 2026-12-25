@@ -37,7 +37,14 @@ export function startWebGfxstream(
   let nextDirectId = 1;
   const directWaiters = new Map();
 
-  const closeLane = () => {
+  const rejectDirectWaiters = (reason) => {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    for (const w of directWaiters.values()) w.reject(err);
+    directWaiters.clear();
+  };
+
+  const closeLane = (reason = 'gfxstream stopped') => {
+    rejectDirectWaiters(reason);
     if (!ctl) return;
     Atomics.store(ctl, GFX_HOST, -1);
     Atomics.store(ctl, GFX_STATE, GFX_STOPPED);
