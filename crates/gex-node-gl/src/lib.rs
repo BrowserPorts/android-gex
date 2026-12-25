@@ -435,13 +435,14 @@ unsafe extern "C" fn napi_gl_destroy(env: NapiEnv, info: NapiCallbackInfo) -> Na
 
 enum GfxMsg {
     Live(Vec<u8>),
+    Replay { buf: Vec<u8>, ends: Vec<usize> },
     Finish,
 }
 
 enum GfxPipe {
     OpenGles {
         to: Option<std::sync::mpsc::Sender<GfxMsg>>,
-        from: std::sync::mpsc::Receiver<(Vec<u8>, Option<String>)>,
+        from: std::sync::mpsc::Receiver<(Vec<u8>, Option<String>, bool)>,
         out: VecDeque<u8>,
         broken: Option<String>,
         join: Option<std::thread::JoinHandle<()>>,
@@ -1092,8 +1093,21 @@ fn make_gfx_pipe_with_stats(
                         }
                     };
                     while let Ok(msg) = input.recv() {
+                        let mut failed_after_break = false;
                         let answer = match msg {
                             GfxMsg::Live(buf) => thread.feed_with_stats(&buf, local_stats.as_mut()),
+                            GfxMsg::Replay { buf, ends } => {
+                                let mut prev = 0usize;
+                                for end in ends {
+                                    if thread.broken.is_some() {
+                                        failed_after_break = true;
+                                        break;
+                                    }
+                                    let _ = thread.feed_with_stats(&buf[prev..end], local_stats.as_mut());
+                                    prev = end;
+                                }
+                                Vec::new()
+                            }
                             GfxMsg::Finish => {
                                 thread.finish();
                                 flush_stats(&mut local_stats);
@@ -1101,7 +1115,7 @@ fn make_gfx_pipe_with_stats(
                             }
                         };
                         let broken = thread.broken.as_ref().map(|e| format!("{e:?}"));
-                        if answers.send((answer, broken)).is_err() {
+                        if answers.send((answer, broken, failed_after_break)).is_err() {
                             break;
                         }
                     }
@@ -1133,7 +1147,7 @@ fn pipe_write(pipe: &mut GfxPipe, data: &[u8], keep_reply: bool) -> i32 {
         GfxPipe::OpenGles { to, from, out, broken, .. } => {
             if broken.is_some() {
                 -5
-            } else if let Some((answer, err)) = to.as_ref().and_then(|t| t.send(GfxMsg::Live(data.to_vec())).ok()).and_then(|()| from.recv().ok()) {
+            } else if let Some((answer, err, _)) = to.as_ref().and_then(|t| t.send(GfxMsg::Live(data.to_vec())).ok()).and_then(|()| from.recv().ok()) {
                 if keep_reply {
                     out.extend(answer);
                 }
@@ -1340,9 +1354,67 @@ fn gfxstream_restore_from_file(file: std::fs::File) -> Result<(), String> {
     gfxstream_restore_from_reader(&mut reader, advise_fd.as_ref())
 }
 
+const REPLAY_BATCH_CAP: usize = 4 << 20;
+
+fn flush_replay_batch(
+    pending: &mut Option<(u32, Vec<u8>, Vec<usize>)>,
+    op_stats: &mut Option<ReplayOpStats>,
+) -> Result<(), String> {
+    let Some((handle, buf, ends)) = pending.take() else {
+        return Ok(());
+    };
+    let t0 = op_stats.is_some().then(std::time::Instant::now);
+    let total_bytes = buf.len();
+    let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+    let pipe = st
+        .pipes
+        .get_mut(&handle)
+        .ok_or_else(|| format!("gfxstream restore: write to missing pipe handle {handle}"))?;
+    let GfxPipe::OpenGles { to, from, broken, .. } = pipe else {
+        return Err(format!("gfxstream restore: replay batch targeted non-opengles handle {handle}"));
+    };
+    if let Some(msg) = broken.as_deref() {
+        return Err(format!(
+            "gfxstream restore: pipe_write failed on handle {handle} (wrote -5 of {total_bytes} bytes) ({msg})"
+        ));
+    }
+    let Some((_, err, failed_after_break)) = to
+        .as_ref()
+        .and_then(|t| t.send(GfxMsg::Replay { buf, ends }).ok())
+        .and_then(|()| from.recv().ok())
+    else {
+        *broken = Some("render thread ended".into());
+        return Err(format!(
+            "gfxstream restore: pipe_write failed on handle {handle} (wrote -5 of {total_bytes} bytes) (render thread ended)"
+        ));
+    };
+    if let Some(e) = err {
+        *broken = Some(e);
+    }
+    if failed_after_break {
+        let detail = broken.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
+        return Err(format!(
+            "gfxstream restore: pipe_write failed on handle {handle} (wrote -5 of {total_bytes} bytes){detail}"
+        ));
+    }
+    if let (Some(s), Some(t0)) = (op_stats.as_mut(), t0) {
+        s.ops[JOP_WRITE as usize].2 = s.ops[JOP_WRITE as usize].2.saturating_add(t0.elapsed().as_nanos() as u64);
+    }
+    Ok(())
+}
+
 fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
     reader: &mut R,
     advise_file: Option<&std::fs::File>,
+) -> Result<(), String> {
+    let batch_on = std::env::var("GEX_GFX_REPLAY_BATCH").as_deref() != Ok("0");
+    gfxstream_restore_from_reader_opts(reader, advise_file, batch_on)
+}
+
+fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    advise_file: Option<&std::fs::File>,
+    batch_on: bool,
 ) -> Result<(), String> {
     use std::io::SeekFrom;
     // Preflight: validate header, journal bounds, and the entire DMA/pipe tail
@@ -1438,9 +1510,13 @@ fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
         let mut rem = jlen;
         let mut advised_at = journal_start;
         let mut scratch: Vec<u8> = Vec::new();
+        let mut pending_batch: Option<(u32, Vec<u8>, Vec<usize>)> = None;
         while rem > 0 {
             let op_t0 = op_stats.is_some().then(std::time::Instant::now);
             let op = j_u8(reader, &mut rem)?;
+            if op != JOP_WRITE {
+                flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+            }
             match op {
                 JOP_INIT => {
                     let w = j_u32(reader, &mut rem)?;
@@ -1473,26 +1549,53 @@ fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
                 JOP_WRITE => {
                     let handle = j_u32(reader, &mut rem)?;
                     let dlen = j_u32(reader, &mut rem)? as usize;
-                    j_bytes_into(reader, &mut rem, &mut scratch, dlen)?;
-                    let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
-                    let pipe = st
-                        .pipes
-                        .get_mut(&handle)
-                        .ok_or_else(|| format!("gfxstream restore: write to missing pipe handle {handle}"))?;
-                    let r = pipe_write(pipe, &scratch, false);
-                    let refcount_noop = matches!(pipe, GfxPipe::Refcount { .. }) && scratch.len() > 4 && r == 0;
-                    if !refcount_noop && (r < 0 || (r as usize) != scratch.len()) {
-                        let detail = match pipe {
-                            GfxPipe::OpenGles { broken: Some(msg), .. } => format!(" ({msg})"),
-                            _ => String::new(),
-                        };
-                        return Err(format!(
-                            "gfxstream restore: pipe_write failed on handle {handle} (wrote {r} of {} bytes){detail}",
-                            scratch.len()
-                        ));
+                    let same_batch = batch_on && pending_batch.as_ref().is_some_and(|(h, _, _)| *h == handle);
+                    if !same_batch {
+                        flush_replay_batch(&mut pending_batch, &mut op_stats)?;
                     }
-                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
-                        s.note_op(op, Some(handle), dlen, t0.elapsed().as_nanos() as u64);
+                    let is_opengles = if same_batch {
+                        true
+                    } else if batch_on {
+                        let st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+                        matches!(st.pipes.get(&handle), Some(GfxPipe::OpenGles { .. }))
+                    } else {
+                        false
+                    };
+                    if is_opengles {
+                        j_take(&mut rem, dlen as u64)?;
+                        let (_, buf, ends) = pending_batch.get_or_insert_with(|| (handle, Vec::new(), Vec::new()));
+                        let start = buf.len();
+                        buf.resize(start + dlen, 0);
+                        r_exact(reader, &mut buf[start..start + dlen])?;
+                        ends.push(buf.len());
+                        if let Some(s) = op_stats.as_mut() {
+                            s.note_op(op, Some(handle), dlen, 0);
+                        }
+                        if buf.len() >= REPLAY_BATCH_CAP {
+                            flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+                        }
+                    } else {
+                        j_bytes_into(reader, &mut rem, &mut scratch, dlen)?;
+                        let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
+                        let pipe = st
+                            .pipes
+                            .get_mut(&handle)
+                            .ok_or_else(|| format!("gfxstream restore: write to missing pipe handle {handle}"))?;
+                        let r = pipe_write(pipe, &scratch, false);
+                        let refcount_noop = matches!(pipe, GfxPipe::Refcount { .. }) && scratch.len() > 4 && r == 0;
+                        if !refcount_noop && (r < 0 || (r as usize) != scratch.len()) {
+                            let detail = match pipe {
+                                GfxPipe::OpenGles { broken: Some(msg), .. } => format!(" ({msg})"),
+                                _ => String::new(),
+                            };
+                            return Err(format!(
+                                "gfxstream restore: pipe_write failed on handle {handle} (wrote {r} of {} bytes){detail}",
+                                scratch.len()
+                            ));
+                        }
+                        if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
+                            s.note_op(op, Some(handle), dlen, t0.elapsed().as_nanos() as u64);
+                        }
                     }
                 }
                 JOP_CLOSE => {
@@ -1547,6 +1650,7 @@ fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
                 }
             }
         }
+        flush_replay_batch(&mut pending_batch, &mut op_stats)?;
         if let Some(f) = advise_file {
             if journal_end > advised_at {
                 advise_dontneed(f, advised_at, journal_end - advised_at);
@@ -3638,6 +3742,160 @@ mod tests {
         let mut check2 = [0u8; 9];
         assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check2));
         assert_eq!(&check2, b"live-data");
+        clear_live_gfx_and_dma();
+    }
+
+    #[test]
+    #[ignore = "needs host EGL"]
+    fn replay_batched_vs_unbatched_digest_split_write_mid_batch_break_and_single_final_frame() {
+        let _guard = test_lock();
+        let frame_path = std::env::temp_dir().join(format!("gex-replay-frame-{}.ppm", std::process::id()));
+        let _ = std::fs::remove_file(&frame_path);
+        std::env::set_var("GEX_GFXSTREAM_FRAME", &frame_path);
+
+        // Helper to encode a renderControl call using gex-gfxstream's wire format:
+        // [opcode:u32][packet_len:u32][args...]
+        let rc_op = |name: &str| -> u32 {
+            let idx = gex_gfxstream::RENDER_CONTROL
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .expect(name);
+            gex_gfxstream::RENDER_CONTROL.base + idx as u32
+        };
+        let rc_create_cb_dma = |w: u32, h: u32, fmt: u32, fw: u32| -> Vec<u8> {
+            let mut b = Vec::new();
+            let op = rc_op("rcCreateColorBufferDMA");
+            b.extend_from_slice(&op.to_le_bytes());
+            b.extend_from_slice(&24u32.to_le_bytes());
+            b.extend_from_slice(&w.to_le_bytes());
+            b.extend_from_slice(&h.to_le_bytes());
+            b.extend_from_slice(&fmt.to_le_bytes());
+            b.extend_from_slice(&fw.to_le_bytes());
+            b
+        };
+        let rc_update_cb = |cb: u32, w: u32, h: u32, px: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            let op = rc_op("rcUpdateColorBuffer");
+            let len = 8 + 4 * 8 + px.len();
+            b.extend_from_slice(&op.to_le_bytes());
+            b.extend_from_slice(&(len as u32).to_le_bytes());
+            b.extend_from_slice(&cb.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&(w as i32).to_le_bytes());
+            b.extend_from_slice(&(h as i32).to_le_bytes());
+            b.extend_from_slice(&0x1908u32.to_le_bytes()); // GL_RGBA
+            b.extend_from_slice(&0x1401u32.to_le_bytes()); // GL_UNSIGNED_BYTE
+            b.extend_from_slice(&(px.len() as u32).to_le_bytes());
+            b.extend_from_slice(px);
+            b
+        };
+        let rc_fb_post = |cb: u32| -> Vec<u8> {
+            let mut b = Vec::new();
+            let op = rc_op("rcFBPost");
+            b.extend_from_slice(&op.to_le_bytes());
+            b.extend_from_slice(&12u32.to_le_bytes());
+            b.extend_from_slice(&cb.to_le_bytes());
+            b
+        };
+
+        // Record a live session with:
+        // - flags handshake + color buffer creation
+        // - a call split across two writes
+        // - two rapid rcFBPost calls
+        JOURNAL_ON.store(false, Ordering::SeqCst);
+        journal().lock().unwrap().clear_to_mem();
+        clear_live_gfx_and_dma();
+        journal_record_start(None).unwrap();
+        let r = ensure_gfx_renderer(8, 8, 160, None).expect("init EGL renderer");
+        let (mut pipe, _) = make_gfx_pipe(r, "opengles", None).expect("opengles pipe");
+        let h = 1u32;
+        PIPE_ID.store(2, Ordering::SeqCst);
+        j_record_open(h, 0, "opengles");
+
+        let mut init_stream = 0u32.to_le_bytes().to_vec();
+        init_stream.extend(rc_create_cb_dma(8, 8, 0x1908, 0));
+        assert_eq!(pipe_write(&mut pipe, &init_stream, true), init_stream.len() as i32);
+        j_record_write(h, &init_stream);
+        let cb = match &mut pipe {
+            GfxPipe::OpenGles { out, .. } => {
+                let mut b = [0u8; 4];
+                for x in &mut b { *x = out.pop_front().unwrap(); }
+                u32::from_le_bytes(b)
+            }
+            _ => unreachable!(),
+        };
+
+        let px1: Vec<u8> = (0..64u8).flat_map(|i| [i, 10, 20, 255]).collect();
+        let upd = rc_update_cb(cb, 8, 8, &px1);
+        // Split update call across two consecutive JOP_WRITEs!
+        let mid = upd.len() / 2;
+        assert_eq!(pipe_write(&mut pipe, &upd[..mid], false), mid as i32);
+        j_record_write(h, &upd[..mid]);
+        assert_eq!(pipe_write(&mut pipe, &upd[mid..], false), (upd.len() - mid) as i32);
+        j_record_write(h, &upd[mid..]);
+        let post = rc_fb_post(cb);
+        assert_eq!(pipe_write(&mut pipe, &post, false), post.len() as i32);
+        j_record_write(h, &post);
+        assert_eq!(pipe_write(&mut pipe, &post, false), post.len() as i32);
+        j_record_write(h, &post);
+
+        gfx_state().lock().unwrap().pipes.insert(h, pipe);
+        let snap = gfxstream_snapshot_bytes();
+        let _ = std::fs::remove_file(&frame_path);
+
+        // Unbatched replay
+        {
+            let mut c = std::io::Cursor::new(snap.as_slice());
+            gfxstream_restore_from_reader_opts(&mut c, None, false).expect("unbatched replay");
+        }
+        assert!(frame_path.exists(), "replay must emit final shown frame once");
+        let ppm_unbatched = std::fs::read(&frame_path).unwrap();
+        let d_unbatched = gfx_state().lock().unwrap().renderer.as_ref().unwrap().lock().unwrap().state_digest();
+        let _ = std::fs::remove_file(&frame_path);
+
+        // Batched replay
+        {
+            let mut c = std::io::Cursor::new(snap.as_slice());
+            gfxstream_restore_from_reader_opts(&mut c, None, true).expect("batched replay");
+        }
+        assert!(frame_path.exists(), "batched replay must emit final shown frame once");
+        let ppm_batched = std::fs::read(&frame_path).unwrap();
+        let d_batched = gfx_state().lock().unwrap().renderer.as_ref().unwrap().lock().unwrap().state_digest();
+        assert_eq!(d_batched, d_unbatched, "batched and unbatched replays must produce identical state digest");
+        assert_eq!(ppm_batched, ppm_unbatched, "batched and unbatched final frames must match");
+
+        // Mid-batch stream break followed by another write in the same batch must fail in BOTH modes
+        JOURNAL_ON.store(false, Ordering::SeqCst);
+        journal().lock().unwrap().clear_to_mem();
+        clear_live_gfx_and_dma();
+        journal_record_start(None).unwrap();
+        j_record_init(8, 8, 160);
+        j_record_open(1, 0, "opengles");
+        j_record_write(1, &0u32.to_le_bytes());
+        // Bogus opcode 0xdeadbeef with len=8 breaks GfxThread::feed, followed by another write
+        let mut bogus = Vec::new();
+        bogus.extend_from_slice(&0xdeadbeefu32.to_le_bytes());
+        bogus.extend_from_slice(&8u32.to_le_bytes());
+        j_record_write(1, &bogus);
+        j_record_write(1, &post);
+        j_record_close(1);
+        let bad_snap = gfxstream_snapshot_bytes();
+
+        let err_unbatched = {
+            let mut c = std::io::Cursor::new(bad_snap.as_slice());
+            gfxstream_restore_from_reader_opts(&mut c, None, false).unwrap_err()
+        };
+        let err_batched = {
+            let mut c = std::io::Cursor::new(bad_snap.as_slice());
+            gfxstream_restore_from_reader_opts(&mut c, None, true).unwrap_err()
+        };
+        assert!(err_unbatched.contains("pipe_write failed"), "unexpected unbatched err: {err_unbatched}");
+        assert!(err_batched.contains("pipe_write failed"), "unexpected batched err: {err_batched}");
+
+        std::env::remove_var("GEX_GFXSTREAM_FRAME");
+        let _ = std::fs::remove_file(&frame_path);
         clear_live_gfx_and_dma();
     }
 
