@@ -14639,6 +14639,7 @@ pub extern "C" fn gex_hibernate_detach() -> i32 {
     });
     #[cfg(feature = "shared-memory")]
     PROMISED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    cgroup_set_quiescent(true);
     waitq::detach_for_hibernate();
     CURRENT.with(|c| c.set(0));
     MY_CTX.with(|c| c.set(0));
@@ -14676,6 +14677,7 @@ pub extern "C" fn gex_hibernate_detach() -> i32 {
 pub extern "C" fn gex_resume_thread(tid: i32, exec_gen: u32) -> i64 {
     phase(9);
     usage::worker_start();
+    cgroup_set_quiescent(false);
     if exited() || gex_exec_gen() != exec_gen {
         return 0;
     }

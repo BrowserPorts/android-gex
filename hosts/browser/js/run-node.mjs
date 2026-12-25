@@ -590,6 +590,12 @@ async function snapTake() {
           streamedBytes += snapWriteBuffer(join(stageDir, `mem-${pid}`), buffer, length, spans, null);
           writeMs += performance.now() - w0;
         },
+        onEvictedMemory(pid, img) {
+          prepareDir();
+          const w0 = performance.now();
+          streamedBytes += snapWriteRuns(join(stageDir, `mem-${pid}`), img.length, img.runs);
+          writeMs += performance.now() - w0;
+        },
         onStore(pid, sab, used) {
           prepareDir();
           const w0 = performance.now();
@@ -724,6 +730,25 @@ function snapWriteRaw(filePath, buffer, len) {
   } finally {
     closeSync(fd);
   }
+}
+function snapWriteRuns(name, length, runs) {
+  const fd = openSync(`${name}.bin`, 'w');
+  let n = 0;
+  try {
+    for (const [, bytes] of runs) {
+      if (bytes.byteLength) {
+        writeDirect(fd, bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        n += bytes.byteLength;
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  writeFileSync(`${name}.map`, JSON.stringify({
+    length: Number(length),
+    runs: runs.map(([at, bytes]) => [Number(at), bytes.byteLength]),
+  }));
+  return n;
 }
 function snapWriteBuffer(name, buffer, length, spans, zeroRanges) {
   const fd = openSync(`${name}.bin`, 'w');

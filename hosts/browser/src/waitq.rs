@@ -863,7 +863,7 @@ pub extern "C" fn gex_hibernate_deadline_ms() -> f64 {
     if PARK_REPORT_NS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         return -1.0;
     }
-    if crate::frames_stay() || crate::vfork::active() || crate::cgen::provider_callout_open() || crate::cgroup_self_freezing() {
+    if crate::frames_stay() || crate::vfork::active() || crate::cgen::provider_callout_open() {
         return -1.0;
     }
     let ok = WAIT.with(|w| {

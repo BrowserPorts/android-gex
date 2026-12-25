@@ -642,6 +642,14 @@ async function handle(msg) {
     workerGex?.fjitHelperRefused();
     return;
   }
+  // Main-thread allocator failed to allocate a process memory64 at the cap:
+  // record the child's death in the global kernel (`k_proc_no_memory`) using
+  // this Worker's stack slice so the parent's `wait4` never hangs.
+  if (msg?.kind === 'noMemory') {
+    await endUnstarted(msg).catch((err) => console.error(`[gex] pid ${msg.child?.pid ?? msg.pid ?? '?'}: its end was not recorded: ${err?.message ?? err}`));
+    port.post({ kind: 'noMemoryDone' });
+    return;
+  }
   // While this Worker waits in the pool: the kernel, shim and guest
   // instances on a fresh memory, which `attach` would otherwise make after
   // the process arrived (3.3 ms of an exec'd child's 10.6 ms start).
@@ -1160,7 +1168,7 @@ async function handle(msg) {
       // A fork child may arrive with a COW-mapped memory (`child.cowMemory`) or
       // an exited process's memory, zeroed (`recycledMemory`, host.mjs).
       memory: msg.memory ?? cowMem ?? msg.recycledMemory ?? null,
-      ownsMemory: msg.hibMain ? !!msg.ownsMemory : (!msg.memory && !msg.recycledMemory),
+      ownsMemory: msg.hostAllocMem ? false : (msg.hibMain ? !!msg.ownsMemory : (!msg.memory && !msg.recycledMemory)),
       memoryId: msg.hibMain ? msg.memoryId : cowMemId,
       moduleStore: msg.moduleStore ?? null,
       sharedColdStore: msg.sharedColdStore ?? null,
@@ -1178,7 +1186,7 @@ async function handle(msg) {
     // No memory for the process (`wasmMemory`: the tab holds as many as it
     // can): it ends as a crash, said plainly (handle's caller), and the
     // kernel hears of it here, since there is no runtime to say it.
-    if (!msg.memory) await endUnstarted(msg).catch((err) => console.error(`[gex] pid ${msg.child?.pid ?? msg.pid ?? '?'}: its end was not recorded: ${err?.message ?? err}`));
+    if (msg.kind !== 'thread') await endUnstarted(msg).catch((err) => console.error(`[gex] pid ${msg.child?.pid ?? msg.pid ?? '?'}: its end was not recorded: ${err?.message ?? err}`));
     throw e;
   }
   if (gex === pre?.gex) {
@@ -1752,7 +1760,7 @@ async function handle(msg) {
       gex.onModuleStore = reportStore;
       if (!asThread && !msg.hibernateResume && msg.moduleStore) reportStore(msg.moduleStore);
     }
-    if (!asThread && !msg.hibernateResume && addon?.memBase && gex.memory) {
+    if (((!asThread && !msg.hibernateResume) || msg.memoryRestored) && addon?.memBase && gex.memory) {
       try {
         const lo = addon.memBase(new Uint8Array(gex.memory.buffer));
         if (lo > 0n) {
@@ -1763,6 +1771,29 @@ async function handle(msg) {
         }
       } catch {}
     }
+    const finishHibernate = (hib, wasMain) => {
+      const gfxLive = ex.gex_gfx_live?.() ?? 0;
+      gex.close?.();
+      const dirtyRuns = msg.mem64 ? (gex.scanDirtyRuns64?.() ?? null) : null;
+      gex.releaseWorker?.(false, false, true);
+      port.post({
+        kind: 'hibernate',
+        hib: {
+          ...hib,
+          wasMain,
+          memory: gex.memory,
+          ownsMemory: gex.ownsMemory,
+          memoryId: gex.memoryId,
+          moduleStore: gex.moduleStore ?? msg.moduleStore,
+          compat: msg.compat,
+          mem64: msg.mem64,
+          park: msg.park,
+          parkReport: msg.parkReport,
+          gfxLive,
+          dirtyRuns,
+        },
+      });
+    };
     // Resumed hibernated main whose thread slot was replaced (`execve` by a
     // sibling) or whose process exited while hibernated: never call
     // `gex_process_gone(134)` on a live sibling's program.
@@ -1781,23 +1812,7 @@ async function handle(msg) {
     }
     let status = gone ? 0 : await gex.run(entry, ctx, { blocked: startBlocked });
     if (status && typeof status === 'object' && status.hibernate) {
-      const gfxLive = ex.gex_gfx_live?.() ?? 0;
-      gex.close?.();
-      gex.releaseWorker?.(false, false, true);
-      port.post({
-        kind: 'hibernate',
-        hib: {
-          ...status.hibernate,
-          wasMain: !asThread,
-          memory: gex.memory,
-          moduleStore: gex.moduleStore ?? msg.moduleStore,
-          compat: msg.compat,
-          mem64: msg.mem64,
-          park: msg.park,
-          parkReport: msg.parkReport,
-          gfxLive,
-        },
-      });
+      finishHibernate(status.hibernate, !asThread);
       return;
     }
     // A thread that ended while its process runs on as the same program:
@@ -1829,20 +1844,7 @@ async function handle(msg) {
       }
       status = await gex.run(entry, ctx);
       if (status && typeof status === 'object' && status.hibernate) {
-        gex.close?.();
-        gex.releaseWorker?.(false, false);
-        port.post({
-          kind: 'hibernate',
-          hib: {
-            ...status.hibernate,
-            memory: gex.memory,
-            moduleStore: msg.moduleStore,
-            compat: msg.compat,
-            mem64: msg.mem64,
-            park: msg.park,
-            parkReport: msg.parkReport,
-          },
-        });
+        finishHibernate(status.hibernate, false);
         return;
       }
     }

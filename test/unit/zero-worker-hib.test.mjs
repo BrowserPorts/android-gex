@@ -401,7 +401,18 @@ test('5. Default GEX_HIBERNATE_MAIN off keeps main thread resident', { skip: !HA
   let stdout = '';
   const shimWasm = readFileSync(SHIM64);
   const guestWasm = readFileSync(SEED64);
+  const stdinQueue = [];
   let pendingStdinResolve = null;
+  const pushStdin = (str) => {
+    const bytes = new TextEncoder().encode(str);
+    if (pendingStdinResolve) {
+      const r = pendingStdinResolve;
+      pendingStdinResolve = null;
+      r(bytes);
+    } else {
+      stdinQueue.push(bytes);
+    }
+  };
   const host = new ProcessHost({
     makeWorker: () => new Worker(new URL('../../hosts/browser/js/worker.mjs', import.meta.url)),
     shim: shimWasm,
@@ -409,14 +420,15 @@ test('5. Default GEX_HIBERNATE_MAIN off keeps main thread resident', { skip: !HA
     kernel: makeKernelSpec(),
     extra: { shared: true, mem64: true, rawOutput: true, hibernateMs: 200, hibernateMain: 0, opts: { dense: 1, hibernateMs: 200, hibernateMain: 0 } },
     onOutput: (fd, text, pid, m) => { if (fd === 1) stdout += m?.bytes ? Buffer.from(m.bytes).toString('utf8') : String(text); },
-    readStdin: () => new Promise((r) => { pendingStdinResolve = r; }),
+    readStdin: () => (stdinQueue.length ? Promise.resolve(stdinQueue.shift()) : new Promise((r) => { pendingStdinResolve = r; })),
   });
   try {
     const done = host.start({ elf, args: ['/pipe-fork'], env: [], opts: { dense: 1, hibernateMs: 200, hibernateMain: 0 } });
+    await waitFor(() => host.workerStats.total === 2, 10000);
     await new Promise((r) => setTimeout(r, 700));
     assert.equal(host.workerStats.quiescentProcs, 0);
     assert.equal(host.workerStats.total, 2);
-    pendingStdinResolve(new TextEncoder().encode('W'));
+    pushStdin('W');
     assert.equal(await done, 0);
     assert.ok(stdout.includes('CHILD:OK!\n'));
   } finally {

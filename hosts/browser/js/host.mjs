@@ -27,7 +27,7 @@ import { single } from './single.mjs';
 import { SP_CODE } from './mode.mjs';
 import { forkTransfer } from './fork-transfer.mjs';
 import { UsdClock } from './usd-clock.mjs';
-import { HELPER_STACK_COUNT, wasmMemory } from './lazy-fetch.mjs';
+import { HELPER_STACK_COUNT, wasmMemory, wasmMemoryGone } from './lazy-fetch.mjs';
 import { logNamed, logOn, logQuiet, logRoutine } from './log.mjs';
 import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
 import { recoverGfxLock } from './gfxstream-bridge.mjs';
@@ -734,6 +734,7 @@ export class ProcessHost {
    */
   #preattach(w) {
     if (!this.#kernel || !this.#stacks || !this.#extra?.shared || w[STACK_KEY]) return;
+    if (this.#mem64Capped() && !!this.#extra?.mem64) return;
     const key = `pool:${++this.#poolSeq}`;
     let stack;
     try {
@@ -1099,30 +1100,343 @@ export class ProcessHost {
   /** How many threads its processes have started in Workers of their own. */
   get threads() { return this.#threads; }
 
-  /** Every live process, by pid (including zero-Worker quiescent ones). Pid 1 is the one `start` was given. */
+  /** Every live process, by pid (including quiescent, evicted, and restoring ones). Pid 1 is the one `start` was given. */
   get pids() {
     const out = new Set(this.#workers.keys());
     for (const p of this.#liveProcs.values()) {
-      if (p.state === 'quiescent') out.add(p.pid);
+      if (p.state === 'quiescent' || p.state === 'evicted' || p.state === 'restoring') out.add(p.pid);
     }
     return [...out];
   }
 
   /** Persistent guest process liveness table keyed by `String(pid)` so a
-   *  process can drop to zero live Workers while remaining alive. */
+   *  process can drop to zero live Workers (or evict its memory64) while
+   *  remaining alive. */
   #liveProcs = new Map();
+  #stopped = false;
+  #mem64Logical = 0;
+  #mem64PendingReclaim = 0;
+  #mem64Finalizer = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry(() => {
+      this.#mem64PendingReclaim = Math.max(0, this.#mem64PendingReclaim - 1);
+      this.#notifyAllocSlot();
+    })
+    : null;
+  #evictions = 0;
+  #restores = 0;
+  #allocWakeQ = [];
+  #allocSpawnQ = [];
+  #allocRunning = false;
+  #allocWaiters = new Set();
+  #noMemWaiters = new Map();
+
+  #mem64SoftMax() {
+    const raw = this.#extra?.mem64LiveMax ?? globalThis.GEX_MEM64_LIVE_MAX ?? globalThis.process?.env?.GEX_MEM64_LIVE_MAX;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  }
+
+  #mem64HardMax() {
+    const soft = this.#mem64SoftMax();
+    if (soft <= 0) return 0;
+    const raw = this.#extra?.mem64HardMax ?? globalThis.GEX_MEM64_HARD_MAX ?? globalThis.process?.env?.GEX_MEM64_HARD_MAX;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= soft) return Math.floor(n);
+    return soft >= 8 ? Math.min(56, soft + 4) : soft + 1;
+  }
+
+  #mem64Capped() {
+    return this.#mem64SoftMax() > 0;
+  }
+
+  #mem64CooldownMs() {
+    const raw = this.#extra?.mem64CooldownMs ?? globalThis.GEX_MEM64_COOLDOWN_MS ?? globalThis.process?.env?.GEX_MEM64_COOLDOWN_MS;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : 2000;
+  }
+
+  #mem64SpawnTimeoutMs() {
+    const raw = this.#extra?.mem64SpawnTimeoutMs ?? globalThis.GEX_MEM64_SPAWN_TIMEOUT_MS ?? globalThis.process?.env?.GEX_MEM64_SPAWN_TIMEOUT_MS;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 5000;
+  }
+
+  #mem64DefaultMaxPages() {
+    return (globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1') ? 1048576 : 262144;
+  }
+
+  #notifyAllocSlot() {
+    if (!this.#allocWaiters.size) return;
+    const list = [...this.#allocWaiters];
+    this.#allocWaiters.clear();
+    for (const wake of list) wake();
+  }
+
+  #waitAllocSlot(ms) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        this.#allocWaiters.delete(finish);
+        resolve();
+      };
+      const t = setTimeout(finish, Math.max(1, ms));
+      t.unref?.();
+      this.#allocWaiters.add(finish);
+    });
+  }
+
+  #releaseHostMem(p) {
+    if (!p) return;
+    if (p.hostCountsMem) {
+      p.hostCountsMem = false;
+      wasmMemoryGone(p.mem64 ? 'a process memory64' : 'a process memory', this.#kernel?.spare);
+    }
+    if (p.mem64Counted) {
+      p.mem64Counted = false;
+      this.#mem64Logical = Math.max(0, this.#mem64Logical - 1);
+      this.#notifyAllocSlot();
+    }
+  }
+
+  #mergeDirtyRuns(existing, incoming) {
+    if (!Array.isArray(incoming)) return null;
+    const P = 4096;
+    const all = [];
+    if (Array.isArray(existing)) {
+      for (const r of existing) all.push([Number(r[0]), Number(r[0]) + Number(r[1])]);
+    }
+    for (const r of incoming) {
+      const a = Math.max(0, Math.floor(Number(r[0]) / P) * P);
+      const b = Math.ceil((Number(r[0]) + Number(r[1])) / P) * P;
+      if (a < b) all.push([a, b]);
+    }
+    if (!all.length) return [];
+    all.sort((x, y) => x[0] - y[0]);
+    const out = [];
+    for (const [a, b] of all) {
+      const last = out.at(-1);
+      if (last && a <= last[0] + last[1]) {
+        last[1] = Math.max(last[0] + last[1], b) - last[0];
+      } else {
+        out.push([a, b - a]);
+      }
+    }
+    return out;
+  }
+
+  #hasAnyWorkerOrPending(procStr) {
+    for (const k of this.#workers.keys()) {
+      if (String(k).split(':')[0] === procStr) return true;
+    }
+    for (const k of this.#pending.keys()) {
+      if (String(k).split(':')[0] === procStr) return true;
+    }
+    return false;
+  }
+
+  #isEvictable(p, bypassCooldown = false) {
+    if (!p || !p.mem64 || p.state !== 'quiescent' || p.pinned || p.hasWayland || this.#snapping) return false;
+    if (p.dirtyRuns === null || p.dirtyTainted) return false;
+    if (this.#hasAnyWorkerOrPending(p.proc)) return false;
+    if (this.#usdPids.has(p.pid) || this.#door?.pid === p.pid) return false;
+    if (!bypassCooldown) {
+      const cd = this.#mem64CooldownMs();
+      if (cd > 0 && p.lastWokeAt && (performance.now() - p.lastWokeAt) < cd) return false;
+    }
+    for (const r of this.#hibernated.values()) {
+      if (r.proc === p.proc && r.memory instanceof WebAssembly.Memory) return true;
+    }
+    return false;
+  }
+
+  #evictOne(bypassCooldown = false) {
+    let victim = null;
+    for (const p of this.#liveProcs.values()) {
+      if (!this.#isEvictable(p, bypassCooldown)) continue;
+      if (!victim || (p.quiescentAt ?? 0) < (victim.quiescentAt ?? 0)) victim = p;
+    }
+    if (!victim) return false;
+    let mem = null;
+    for (const r of this.#hibernated.values()) {
+      if (r.proc === victim.proc && r.memory instanceof WebAssembly.Memory) {
+        mem = r.memory;
+        break;
+      }
+    }
+    if (!mem) return false;
+    try { mem.grow(0n); } catch {}
+    const img = snapTake(mem.buffer, null, victim.dirtyRuns);
+    let evictedBytes = 0;
+    for (const [, bytes] of img.runs) evictedBytes += bytes.byteLength;
+    victim.evictedImage = {
+      length: img.length,
+      runs: img.runs,
+      maxPages: victim.maxPages || this.#mem64DefaultMaxPages(),
+    };
+    victim.evictedBytes = evictedBytes;
+    victim.state = 'evicted';
+    victim.dirtyRuns = null;
+    victim.dirtyTainted = false;
+    victim.evictedAt = performance.now();
+    for (const r of this.#hibernated.values()) {
+      if (r.proc !== victim.proc) continue;
+      r.memory = null;
+      r.memoryId = undefined;
+      r.ownsMemory = false;
+    }
+    this.#spareRec.delete(victim.proc);
+    const mr = this.#memRanges.get(victim.pid);
+    if (mr) {
+      this.#memRanges.delete(victim.pid);
+      try { this.#onMemGone?.(mr.lo, mr.hi - mr.lo, mr.memId ?? 0n, null); } catch {}
+    }
+    if (MEMORIES) globalThis.__gexMemories?.delete(victim.pid);
+    if (this.#mem64Finalizer) {
+      this.#mem64PendingReclaim++;
+      this.#mem64Finalizer.register(mem, victim.pid);
+    }
+    mem = null;
+    this.#evictions++;
+    this.#releaseHostMem(victim);
+    return true;
+  }
+
+  #maybeEvictSoft() {
+    if (!this.#mem64Capped() || this.#snapping) return;
+    const soft = this.#mem64SoftMax();
+    while (this.#mem64Logical >= soft) {
+      if (this.#evictOne(false)) continue;
+      if (this.#mem64Logical > soft && this.#evictOne(true)) continue;
+      break;
+    }
+  }
+
+  #requestMem64({ pid, initPages, maxPages, priority = 'spawn', isCancelled = null }) {
+    return new Promise((resolve, reject) => {
+      const req = { pid, initPages, maxPages, priority, isCancelled, resolve, reject, enqueuedAt: performance.now(), snapPausedMs: 0 };
+      if (priority === 'wake') this.#allocWakeQ.push(req);
+      else this.#allocSpawnQ.push(req);
+      if (!this.#allocRunning) this.#pumpAllocQueue();
+    });
+  }
+
+  async #pumpAllocQueue() {
+    if (this.#allocRunning) return;
+    this.#allocRunning = true;
+    try {
+      while (this.#allocWakeQ.length || this.#allocSpawnQ.length) {
+        const req = this.#allocWakeQ.length ? this.#allocWakeQ.shift() : this.#allocSpawnQ.shift();
+        if (this.#stopped) {
+          req.reject(new Error('ProcessHost stopped'));
+          continue;
+        }
+        if (req.isCancelled?.()) {
+          req.reject(new Error(`pid ${req.pid}: cancelled before memory allocation`));
+          continue;
+        }
+        const capped = this.#mem64Capped();
+        const soft = this.#mem64SoftMax();
+        const hard = this.#mem64HardMax();
+        const limit = !capped ? Infinity : (req.priority === 'wake' ? hard : soft);
+        const spawnTimeoutMs = this.#mem64SpawnTimeoutMs();
+        let blocked = false;
+        let preempted = false;
+        while (!this.#stopped && !req.isCancelled?.() && this.#mem64Logical >= limit) {
+          if (req.priority === 'spawn' && this.#allocWakeQ.length > 0) {
+            // Never stall a wake behind a blocked spawn: requeue spawn at the
+            // front preserving its `enqueuedAt` and serve the wake first.
+            this.#allocSpawnQ.unshift(req);
+            preempted = true;
+            break;
+          }
+          if (this.#evictOne(false)) continue;
+          const elapsed = (performance.now() - req.enqueuedAt) - req.snapPausedMs;
+          const pastHalf = req.priority === 'spawn' && elapsed >= spawnTimeoutMs * 0.5;
+          if ((req.priority === 'wake' || this.#mem64Logical >= hard || pastHalf) && this.#evictOne(true)) continue;
+          if (req.priority === 'spawn') {
+            if (!this.#snapping && elapsed >= spawnTimeoutMs) {
+              blocked = true;
+              break;
+            }
+            const tWait0 = performance.now();
+            const rem = this.#snapping ? 100 : Math.max(1, spawnTimeoutMs - elapsed);
+            await this.#waitAllocSlot(Math.min(100, rem));
+            if (this.#snapping) req.snapPausedMs += performance.now() - tWait0;
+          } else {
+            await this.#waitAllocSlot(100);
+          }
+        }
+        if (preempted) continue;
+        if (this.#stopped) {
+          req.reject(new Error('ProcessHost stopped'));
+          continue;
+        }
+        if (req.isCancelled?.()) {
+          req.reject(new Error(`pid ${req.pid}: cancelled before memory allocation`));
+          continue;
+        }
+        if (blocked) {
+          req.reject(new RangeError(`memory64 cap reached (${this.#mem64Logical}/${limit} live; no evictable process)`));
+          continue;
+        }
+        // Proactive trim if pending-reclaim memories push occupied near hardMax.
+        if (capped && (this.#mem64Logical + this.#mem64PendingReclaim) >= hard) {
+          this.#evictOne(false);
+          globalThis.gc?.();
+        }
+        // Reserve slot synchronously before any async retry or yield.
+        this.#mem64Logical++;
+        let mem = null;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          try {
+            mem = wasmMemory(
+              { address: 'i64', initial: BigInt(req.initPages), maximum: BigInt(req.maxPages), shared: true },
+              'a process memory64',
+              this.#kernel?.spare,
+            );
+            break;
+          } catch (e) {
+            lastErr = e;
+            const isOom = e instanceof RangeError || e?.cause instanceof RangeError;
+            if (!isOom || attempt === 4) break;
+            this.#evictOne(true);
+            globalThis.gc?.();
+            await new Promise((r) => { const t = setTimeout(r, 15); t.unref?.(); });
+          }
+        }
+        if (!mem) {
+          this.#mem64Logical = Math.max(0, this.#mem64Logical - 1);
+          this.#notifyAllocSlot();
+          req.reject(lastErr ?? new RangeError('WebAssembly.Memory(): could not allocate memory'));
+          continue;
+        }
+        req.resolve({ memory: mem, maxPages: req.maxPages });
+      }
+    } finally {
+      this.#allocRunning = false;
+      if (!this.#stopped && (this.#allocWakeQ.length || this.#allocSpawnQ.length)) {
+        queueMicrotask(() => this.#pumpAllocQueue());
+      }
+    }
+  }
 
   #allowZeroWorker(procStr) {
     if (procStr === '1') return false;
     const raw = this.#extra?.hibernateMain ?? globalThis.GEX_HIBERNATE_MAIN ?? globalThis.process?.env?.GEX_HIBERNATE_MAIN;
-    if (!(raw === 1 || raw === true || raw === '1')) return false;
+    const on = (raw === 1 || raw === true || raw === '1')
+      || (this.#mem64Capped() && raw !== 0 && raw !== false && raw !== '0');
+    if (!on) return false;
     const p = this.#liveProcs.get(procStr);
     return !p?.pinned;
   }
 
   #isAuxWorker(k) {
     const s = String(k);
-    return s.includes(':fjit') || this.#spares.some((sp) => sp.ref.key === k);
+    return s.includes(':fjit') || s.includes(':spare') || this.#spares.some((sp) => sp.ref.key === k);
   }
 
   /** Hibernated thread Workers keyed by `pid` (Number, for main) or `pid:tid`. */
@@ -1171,6 +1485,7 @@ export class ProcessHost {
       if (procStr !== null && rec.proc !== procStr) continue;
       this.#hibernated.delete(key);
       if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+      rec.memory = null;
       const slice = this.#stackOf.get(key);
       if (slice !== undefined) {
         if (rec.slot === slice) this.#clearHibQueues(rec);
@@ -1180,8 +1495,296 @@ export class ProcessHost {
     }
   }
 
-  /** Respawn a hibernated thread Worker onto its preserved kernel stack. */
+  /** Handle a wait/timer wakeup for a hibernated record looked up strictly by
+   *  primitive key/waitWord/seq so no closure retains `rec` or `rec.memory`. */
+  #onHibWake(hibKey, waitWord, seq, cause) {
+    const rec = this.#hibernated.get(hibKey);
+    if (!rec || rec.waitWord !== waitWord || rec.seq !== seq) return;
+    if (this.#snapping) {
+      rec.woken = true;
+      rec.wokenCause ??= cause;
+      return;
+    }
+    this.#wakeHibernated(hibKey, rec, cause);
+  }
+
+  /** Arm `Atomics.waitAsync` + optional deadline timer for a hibernated record
+   *  using ONLY primitive arguments so V8 closures cannot retain `rec` or its
+   *  `WebAssembly.Memory`. */
+  #armHibWake(hibKey, waitWord, seq, deadlineMs, deadlineAt, detachAt = null, waitKind = null) {
+    const words = new Int32Array(this.#kernel.memory.buffer);
+    const wa = Atomics.waitAsync(words, waitWord >>> 2, seq);
+    if (!wa.async) {
+      if (detachAt !== null) {
+        const curSeq = Atomics.load(words, waitWord >>> 2);
+        const dt = typeof detachAt === 'number' ? Math.max(0, Date.now() - detachAt) : 0;
+        const wk = String(waitKind || '?');
+        this.#hibImm.count++;
+        this.#hibImm.sumDt += dt;
+        if (dt > this.#hibImm.maxDt) this.#hibImm.maxDt = dt;
+        this.#hibImm.sumDelta += ((curSeq - seq) | 0);
+        this.#hibImm.byKind.set(wk, (this.#hibImm.byKind.get(wk) ?? 0) + 1);
+      }
+      this.#onHibWake(hibKey, waitWord, seq, 'immediate');
+      return;
+    }
+    wa.value.then(() => this.#onHibWake(hibKey, waitWord, seq, 'notify'));
+    const rec = this.#hibernated.get(hibKey);
+    if (deadlineMs > 0 && rec && rec.waitWord === waitWord && rec.seq === seq && !rec.woken) {
+      const now = Date.now();
+      const remMs = deadlineAt > 0
+        ? Math.min(deadlineMs, Math.max(0, Math.round(deadlineAt - now)))
+        : Math.max(1, Math.ceil(deadlineMs));
+      if (remMs <= 0) {
+        this.#onHibWake(hibKey, waitWord, seq, 'timer');
+      } else {
+        rec.deadlineAt = now + remMs;
+        rec.timer = setTimeout(() => this.#onHibWake(hibKey, waitWord, seq, 'timer'), Math.min(remMs, 0x7fffffff));
+        rec.timer.unref?.();
+      }
+    }
+  }
+
+  /** Handle a Worker's `hibernate` message in a dedicated method so `#onMessage`'s
+   *  shared closure context cannot retain `m.hib.memory`. */
+  #handleHibernate(pid, w, hib) {
+    this.#workerAudit.delete(String(pid));
+    const proc = String(pid).split(':')[0];
+    const hibKey = hib.wasMain ? Number(proc) : pid;
+    const slice = this.#stackOf.get(pid);
+    this.#workers.delete(pid);
+    this.#snapWait?.parked.delete(String(pid));
+    const hasOtherLive = [...this.#workers.keys()].some(
+      (k) => String(k).split(':')[0] === proc && !this.#isAuxWorker(k),
+    );
+    const allowZero = !hasOtherLive
+      && !this.#snapping
+      && this.#allowZeroWorker(proc)
+      && (hib.gfxLive ?? 0) === 0;
+    const backoff = hib.backoff ?? 1;
+    const st = this.#stacks;
+    const canHib = !!(st && this.#kernel?.memory && slice !== undefined && hib.slot === slice
+      && (hasOtherLive || allowZero));
+    const waitWord = canHib ? (st.wsAddr + 4 * slice) : 0;
+    const procEntry = this.#liveProcs.get(proc);
+    let recOwnsMem = !!hib.ownsMemory;
+    if (procEntry && recOwnsMem && !procEntry.hostCountsMem) {
+      // Transfer `wasmMemoryGone` accounting to `ProcessHost` once main
+      // hibernates so death while hibernated, eviction, or sibling `execve`
+      // never leaks or double-decrements the tab memory counter.
+      procEntry.hostCountsMem = true;
+      recOwnsMem = false;
+    }
+    if (procEntry && procEntry.mem64) {
+      if (Array.isArray(hib.dirtyRuns)) {
+        procEntry.dirtyRuns = this.#mergeDirtyRuns(procEntry.dirtyRuns, hib.dirtyRuns);
+        // If this is the last real Worker of `proc` hibernating with a complete
+        // authoritative scan, clear any earlier thread-exit taint.
+        if (!hasOtherLive) procEntry.dirtyTainted = false;
+      } else {
+        procEntry.dirtyTainted = true;
+      }
+    }
+    const rec = {
+      key: hibKey,
+      pid: Number(proc),
+      proc,
+      tid: hib.tid,
+      wasMain: !!hib.wasMain,
+      ctx: hib.ctx,
+      pc: hib.pc,
+      slot: slice ?? hib.slot,
+      waitWord,
+      seq: hib.seq,
+      queues: hib.queues,
+      deadlineMs: hib.deadlineMs,
+      deadlineAt: 0,
+      execGen: hib.execGen,
+      cloneAt: hib.cloneAt,
+      procOpts: hib.procOpts,
+      memory: hib.memory,
+      ownsMemory: recOwnsMem,
+      memoryId: hib.memoryId,
+      moduleStore: hib.moduleStore,
+      lazyInherited: hib.lazyInherited,
+      inheritedDenseRefs: hib.inheritedDenseRefs,
+      compat: hib.compat,
+      mem64: hib.mem64,
+      park: hib.park,
+      parkReport: hib.parkReport,
+      backoff,
+      hibAt: performance.now(),
+      timer: null,
+      woken: false,
+      wokenCause: null,
+      wokenForce: false,
+      wokenSuppress: false,
+      memoryRestored: false,
+      resetClock: false,
+    };
+    const hibSeq = hib.seq;
+    const hibDeadlineMs = hib.deadlineMs;
+    const hibDeadlineAt = hib.deadlineAt ?? 0;
+    const hibDetachAt = hib.detachAt ?? null;
+    const hibWaitKind = hib.waitKind ?? null;
+    this.#hibernated.set(hibKey, rec);
+    if (this.#snapping) this.#snapWait?.check();
+    if (!canHib) {
+      w.terminate();
+      this.#wakeHibernated(hibKey, rec, 'cantHib', true, !hasOtherLive && !this.#snapping);
+      return;
+    }
+    if (!hasOtherLive) {
+      this.#dropSpares(proc);
+      if (procEntry) {
+        procEntry.state = 'quiescent';
+        procEntry.quiescentAt = performance.now();
+      }
+    }
+    w.terminate();
+    this.#armHibWake(hibKey, waitWord, hibSeq, hibDeadlineMs, hibDeadlineAt, hibDetachAt, hibWaitKind);
+    if (!hasOtherLive) {
+      this.#notifyAllocSlot();
+      this.#maybeEvictSoft();
+    }
+  }
+
+  /** Coalesced async restoration of an evicted `memory64` process onto a fresh
+   *  main-thread-allocated `WebAssembly.Memory`. */
+  #restoreEvicted(procEntry) {
+    if (procEntry.state === 'restoring' && procEntry.restorePromise) return procEntry.restorePromise;
+    if (procEntry.state !== 'evicted' || !procEntry.evictedImage) return Promise.resolve();
+    procEntry.state = 'restoring';
+    const img = procEntry.evictedImage;
+    const initPages = Math.max(1, Math.ceil(snapLength(img) / 65536));
+    const maxPages = Math.max(initPages, img.maxPages || this.#mem64DefaultMaxPages());
+    const promise = (async () => {
+      const { memory, maxPages: allocatedMax } = await this.#requestMem64({
+        pid: procEntry.pid,
+        initPages,
+        maxPages,
+        priority: 'wake',
+        isCancelled: () => this.#stopped || this.#liveProcs.get(procEntry.proc) !== procEntry,
+      });
+      if (this.#stopped || this.#liveProcs.get(procEntry.proc) !== procEntry) {
+        wasmMemoryGone('a process memory64', this.#kernel?.spare);
+        this.#mem64Logical = Math.max(0, this.#mem64Logical - 1);
+        this.#notifyAllocSlot();
+        return;
+      }
+      // Mark accounting flags BEFORE `snapFill` so any fill failure releases
+      // both the tab-memory count and `#mem64Logical` cleanly in `.catch`.
+      procEntry.hostCountsMem = true;
+      procEntry.mem64Counted = true;
+      procEntry.maxPages = allocatedMax;
+      snapFill(memory, img);
+      procEntry.evictedImage = null;
+      procEntry.evictedBytes = 0;
+      procEntry.dirtyRuns = null;
+      procEntry.dirtyTainted = false;
+      procEntry.lastWokeAt = performance.now();
+      this.#restores++;
+      if (MEMORIES) (globalThis.__gexMemories ??= new Map()).set(procEntry.pid, memory);
+      for (const r of this.#hibernated.values()) {
+        if (r.proc !== procEntry.proc) continue;
+        r.memory = memory;
+        r.ownsMemory = false;
+        r.memoryId = undefined;
+        r.memoryRestored = true;
+      }
+      if (this.#snapping) {
+        procEntry.state = 'quiescent';
+        procEntry.quiescentAt = performance.now();
+        return;
+      }
+      procEntry.state = 'resident';
+      for (const [hk, r] of [...this.#hibernated]) {
+        if (r.proc !== procEntry.proc || !r.woken) continue;
+        if (this.#hibernated.get(hk) !== r) continue;
+        this.#wakeHibernatedNow(hk, r, r.wokenCause ?? 'notify', !!r.wokenForce, !!r.wokenSuppress);
+      }
+    })().catch(async (err) => {
+      if (this.#liveProcs.get(procEntry.proc) === procEntry) {
+        this.#onOutput(2, `gex: pid ${procEntry.pid} failed to restore evicted memory: ${err?.message ?? err}\n`, procEntry.pid);
+        this.#liveProcs.delete(procEntry.proc);
+        this.#purgeHibernated(procEntry.proc);
+        this.#releaseHostMem(procEntry);
+        this.#usdDrop(procEntry.pid);
+        // Notify the global kernel that this process died so parent `wait4`
+        // does not hang.
+        if (!this.#stopped && this.#kernel?.memory && this.#stacks) {
+          let stackSlice;
+          try {
+            const stack = this.#nextKernelStack(`oom:${procEntry.pid}`);
+            stackSlice = this.#stackOf.get(`oom:${procEntry.pid}`);
+            const w = this.#newWorker();
+            const rt = await this.#runtimeFor(procEntry.pid);
+            await new Promise((done) => {
+              let sent = false;
+              const fin = () => {
+                clearTimeout(t);
+                w.terminate();
+                done();
+              };
+              const t = setTimeout(fin, 2000);
+              t.unref?.();
+              const onMsg = (m) => {
+                const d = m?.data ?? m;
+                if (d?.kind === 'ready' && !sent) {
+                  sent = true;
+                  w.postMessage({
+                    kind: 'noMemory',
+                    kernel: rt.kernel,
+                    kernelStack: stack,
+                    pid: procEntry.pid,
+                    vportChannel: this.#extra?.vportChannel,
+                  });
+                } else if (d?.kind === 'noMemoryDone') {
+                  fin();
+                }
+              };
+              w.addEventListener?.('message', onMsg);
+              w.on?.('message', onMsg);
+              w.addEventListener?.('error', fin);
+              w.on?.('error', fin);
+            });
+          } catch {} finally {
+            if (stackSlice !== undefined) {
+              this.#stackOf.delete(`oom:${procEntry.pid}`);
+              this.#stacksFree.push(stackSlice);
+            }
+          }
+        }
+        if (!procEntry.settled) {
+          procEntry.settled = true;
+          procEntry.reject?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    }).finally(() => {
+      if (procEntry.restorePromise === promise) procEntry.restorePromise = null;
+    });
+    procEntry.restorePromise = promise;
+    return promise;
+  }
+
+  /** Respawn a hibernated thread Worker onto its preserved kernel stack (or
+   *  trigger coalesced async restoration if its process's memory64 was evicted). */
   #wakeHibernated(key, rec, cause = 'notify', force = false, suppressHib = false) {
+    if (this.#hibernated.get(key) !== rec) return;
+    const procEntry = this.#liveProcs.get(rec.proc);
+    if (procEntry && (procEntry.state === 'evicted' || procEntry.state === 'restoring')) {
+      if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
+      rec.woken = true;
+      rec.wokenCause ??= cause;
+      rec.wokenForce = rec.wokenForce || force;
+      rec.wokenSuppress = rec.wokenSuppress || suppressHib;
+      if (procEntry.state === 'evicted') this.#restoreEvicted(procEntry);
+      return;
+    }
+    this.#wakeHibernatedNow(key, rec, cause, force, suppressHib);
+  }
+
+  #wakeHibernatedNow(key, rec, cause = 'notify', force = false, suppressHib = false) {
     if (this.#hibernated.get(key) !== rec) return;
     this.#hibernated.delete(key);
     if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
@@ -1194,6 +1797,7 @@ export class ProcessHost {
       || [...this.#workers.keys()].some((k) => String(k).split(':')[0] === rec.proc)
       || [...this.#pending.keys()].some((k) => String(k).split(':')[0] === rec.proc);
     if (!alive) {
+      rec.memory = null;
       const slice = this.#stackOf.get(key);
       if (slice !== undefined) {
         if (rec.slot === slice) this.#clearHibQueues(rec);
@@ -1202,7 +1806,12 @@ export class ProcessHost {
       }
       return;
     }
-    if (procEntry) procEntry.state = 'resident';
+    if (procEntry) {
+      procEntry.state = 'resident';
+      procEntry.dirtyRuns = null;
+      procEntry.dirtyTainted = false;
+      procEntry.lastWokeAt = performance.now();
+    }
     this.#hibRespawns[cause] = (this.#hibRespawns[cause] ?? 0) + 1;
     const sleptMs = rec.hibAt ? performance.now() - rec.hibAt : Infinity;
     const nextBackoff = (cause === 'notify' || cause === 'immediate')
@@ -1212,10 +1821,20 @@ export class ProcessHost {
     const lazyInherited = (lazyEntry && lazyEntry.gen === rec.execGen ? lazyEntry.list : undefined) ?? rec.lazyInherited;
     const inheritedDenseRefs = (lazyEntry && lazyEntry.gen === rec.execGen ? lazyEntry.denseRefs : undefined) ?? rec.inheritedDenseRefs;
     const wakeKey = rec.wasMain ? Number(rec.pid) : key;
+    const memRestored = !!rec.memoryRestored;
+    const resetClock = !!rec.resetClock;
+    rec.memoryRestored = false;
+    rec.resetClock = false;
+    const mem = rec.memory;
+    const ms = rec.moduleStore;
+    rec.memory = null;
+    rec.moduleStore = null;
     this.#threadWorker(rec.pid, wakeKey, {
       kind: 'thread',
       hibernateResume: true,
       hibMain: rec.wasMain || undefined,
+      memoryRestored: memRestored || undefined,
+      resetClock: resetClock || undefined,
       tid: rec.tid,
       ctx: rec.ctx,
       pc: rec.pc,
@@ -1224,10 +1843,10 @@ export class ProcessHost {
       execGen: rec.execGen,
       backoff: nextBackoff,
       noHibernateUntilRun: suppressHib,
-      memory: rec.memory,
+      memory: mem,
       ownsMemory: rec.ownsMemory,
       memoryId: rec.memoryId,
-      moduleStore: rec.moduleStore,
+      moduleStore: ms,
       compat: rec.compat,
       mem64: rec.mem64,
       park: rec.park,
@@ -1247,9 +1866,11 @@ export class ProcessHost {
       if (String(k).includes(':')) threadLive++;
       else mainLive++;
     }
-    let quiescentProcs = 0;
+    let quiescentProcs = 0, evictedProcs = 0, restoringProcs = 0, evictedBytes = 0;
     for (const p of this.#liveProcs.values()) {
       if (p.state === 'quiescent') quiescentProcs++;
+      else if (p.state === 'evicted') { evictedProcs++; evictedBytes += p.evictedBytes ?? 0; }
+      else if (p.state === 'restoring') restoringProcs++;
     }
     const hibByBackoff = {};
     for (const rec of this.#hibernated.values()) {
@@ -1261,6 +1882,14 @@ export class ProcessHost {
       hib: this.#hibernated.size,
       liveProcs: this.#liveProcs.size,
       quiescentProcs,
+      evictedProcs,
+      restoringProcs,
+      evictions: this.#evictions,
+      restores: this.#restores,
+      evictedBytes,
+      mem64Logical: this.#mem64Logical,
+      mem64PendingReclaim: this.#mem64PendingReclaim,
+      mem64Occupied: this.#mem64Logical + this.#mem64PendingReclaim,
       spares: this.#spares.length,
       warm: this.#warm.length,
       hibRespawns: { ...this.#hibRespawns },
@@ -1430,6 +2059,7 @@ export class ProcessHost {
    * when it exits -- a page done with a program is done with its daemons.
    */
   async start({ elf, files = {}, args = [], opts = {}, transfer = [] }) {
+    this.#stopped = false;
     watchLibraries();
     // One of the few default lines: what pid 1 runs. Its execs say their own
     // (the shim's `do_exec`).
@@ -1480,8 +2110,32 @@ export class ProcessHost {
     if (!this.#kernel?.memory || (st && !st.snapWord)) throw new Error('snapshot: no global kernel with a snapshot word');
     if (!st) return { refused: 'kernel not ready', stopMs: 0 };
     if (this.#snapping) return { refused: 'snapshot already in progress', stopMs: 0 };
+    if (this.#snapping) return { refused: 'snapshot already in progress', stopMs: 0 };
+    // Set `#snapping = true` synchronously first so concurrent snapshots are
+    // rejected and no new evicted restores can begin while draining in-flight ones.
     this.#snapping = true;
     try {
+      const restoreDeadline = performance.now() + timeout;
+      for (;;) {
+        const inflightRestores = [];
+        for (const p of this.#liveProcs.values()) {
+          if (p.state === 'restoring' && p.restorePromise) inflightRestores.push(p.restorePromise);
+        }
+        if (!inflightRestores.length) break;
+        const rem = restoreDeadline - performance.now();
+        if (rem <= 0) {
+          return { refused: 'timed out waiting for in-flight evicted process restore', stopMs: performance.now() - t0 };
+        }
+        let timer;
+        const done = await Promise.race([
+          Promise.allSettled(inflightRestores).then(() => true),
+          new Promise((res) => { timer = setTimeout(() => res(false), rem); timer.unref?.(); }),
+        ]);
+        clearTimeout(timer);
+        if (!done) {
+          return { refused: 'timed out waiting for in-flight evicted process restore', stopMs: performance.now() - t0 };
+        }
+      }
       // Spares hold no thread: let go rather than stopped (one waits for its
       // thread in JS, not at the snapshot word). Their processes start new
       // ones as their next threads come, restored ones too (`atThread`).
@@ -1516,13 +2170,14 @@ export class ProcessHost {
       });
       Atomics.store(words, st.snapWord >>> 2, 1);
       wake();
-      // Pre-wake every hibernated main thread (so it is elected primary rather
-      // than a sibling colliding with main's key on restore) and one thread of
-      // any zero-Worker quiescent process so Phase 2 can scan its memory.
-      // Because `snapWord === 1`, each woken Worker attaches and parks directly
-      // into the snapshot barrier without setting permanent hibernation suppression.
+      // Pre-wake every resident hibernated main thread (so it is elected primary
+      // rather than a sibling colliding with main's key on restore) and one
+      // thread of any resident zero-Worker quiescent process so Phase 2 can scan
+      // its memory. Evicted processes already have their captured sparse image
+      // and are emitted directly without allocating a `WebAssembly.Memory`.
       const preWakePids = new Set();
       for (const [hk, rec] of [...this.#hibernated]) {
+        if (this.#liveProcs.get(rec.proc)?.state === 'evicted') continue;
         if (rec.wasMain) {
           preWakePids.add(rec.proc);
           this.#wakeHibernated(hk, rec, 'snap', true, false);
@@ -1530,6 +2185,7 @@ export class ProcessHost {
       }
       for (const [hk, rec] of [...this.#hibernated]) {
         if (preWakePids.has(rec.proc)) continue;
+        if (this.#liveProcs.get(rec.proc)?.state === 'evicted') continue;
         const hasLiveOrPend = [...this.#workers.keys()].some((k) => String(k).split(':')[0] === rec.proc && !this.#isAuxWorker(k))
           || [...this.#pending.keys()].some((k) => String(k).split(':')[0] === rec.proc && !this.#isAuxWorker(k));
         if (!hasLiveOrPend) {
@@ -1595,11 +2251,12 @@ export class ProcessHost {
             scannerKeyOfPid.set(pid, key);
           }
         }
-        // Refuse if any hibernated thread belongs to a process with no live
-        // parked Worker (which would drop the process's memory image) or lacks
-        // a valid kernel wait slot/word.
+        // Refuse if any hibernated thread belongs to a non-evicted process with
+        // no live parked Worker (which would drop the process's memory image) or
+        // lacks a valid kernel wait slot/word.
         for (const r of this.#hibernated.values()) {
-          if (!electedMain.has(r.pid)) {
+          const isEvicted = this.#liveProcs.get(r.proc)?.state === 'evicted' && !!this.#liveProcs.get(r.proc)?.evictedImage;
+          if (!electedMain.has(r.pid) && !isEvicted) {
             settled = true;
             release();
             return { refused: `hibernated thread ${r.key} has no live parked worker for pid ${r.pid}`, stopMs };
@@ -1709,8 +2366,39 @@ export class ProcessHost {
             main: key === electedMain.get(pid),
           });
         }
+        // Emit evicted processes directly from their captured sparse images
+        // without allocating a `WebAssembly.Memory`.
+        for (const p of this.#liveProcs.values()) {
+          if (p.state !== 'evicted' || !p.evictedImage || seenPids.has(p.pid)) continue;
+          seenPids.add(p.pid);
+          const img = p.evictedImage;
+          if (stream) {
+            if (typeof stream.onEvictedMemory !== 'function') {
+              throw new Error(`snapshot: stream lacks onEvictedMemory for evicted pid ${p.pid}`);
+            }
+            await stream.onEvictedMemory(p.pid, img);
+          } else {
+            memories.set(p.pid, {
+              length: img.length,
+              runs: img.runs.map(([at, bytes]) => [at, bytes.slice()]),
+            });
+          }
+          maxPages[p.pid] = img.maxPages ?? p.maxPages ?? this.#mem64DefaultMaxPages();
+          procMem64[p.pid] = !!p.mem64;
+          let ms = null;
+          for (const r of this.#hibernated.values()) {
+            if (r.proc === p.proc && r.moduleStore) { ms = r.moduleStore; break; }
+          }
+          if (ms) {
+            const rawUsed = Number(Atomics.load(new BigInt64Array(ms, 0, 1), 0));
+            const used = Math.max(0, Math.min(rawUsed, ms.byteLength));
+            if (stream) await stream.onStore(p.pid, ms, used);
+            else stores.set(p.pid, new Uint8Array(ms, 0, used).slice());
+          }
+        }
         for (const r of this.#hibernated.values()) {
           if (!seenPids.has(r.pid)) continue;
+          const isEvicted = this.#liveProcs.get(r.proc)?.state === 'evicted';
           const remDeadlineMs = r.deadlineAt > 0
             ? Math.max(1, Math.ceil(r.deadlineAt - snapAtMs))
             : (r.deadlineMs > 0 ? Math.ceil(r.deadlineMs) : 0);
@@ -1723,6 +2411,8 @@ export class ProcessHost {
             ctx: BigInt(r.ctx),
             mode: 'blocked',
             main: false,
+            wasMain: !!r.wasMain || undefined,
+            evicted: isEvicted || undefined,
             hibernated: true,
             slot: r.slot,
             seq: r.seq,
@@ -1807,8 +2497,55 @@ export class ProcessHost {
    *  no snapshot control then. */
   get snapshotAllowed() { return !this.#restored; }
   #restored = false;
+  #spawnRestoredThread(pid, t, memory, moduleStore, tsLen, reset, door, attachTimeoutMs) {
+    const key = String(t.main ? pid : t.key);
+    const tidNum = t.tid;
+    let entry;
+    const attached = new Promise((resolve, reject) => {
+      const fail = (err) => {
+        if (this.#snapUp.get(key) !== entry) return;
+        this.#snapUp.delete(key);
+        clearTimeout(entry.timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      const timer = setTimeout(
+        () => fail(new Error(`restore: ${key} (pid ${pid} tid ${tidNum}) timed out waiting for snap-attached after ${attachTimeoutMs} ms`)),
+        attachTimeoutMs,
+      );
+      timer.unref?.();
+      entry = {
+        resolve: () => {
+          if (this.#snapUp.get(key) !== entry) return;
+          this.#snapUp.delete(key);
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: fail,
+        timer,
+      };
+      this.#snapUp.set(key, entry);
+    });
+    attached.catch(() => {});
+    const done = this.#spawn(t.main ? pid : t.key, {
+      kind: 'thread', tid: tidNum, memory, moduleStore, hostAllocMem: true,
+      ctx: BigInt(t.ctx ?? 0n), pc: BigInt(t.pc ?? 0n),
+      snap: { pc: t.pc ?? 0n, sp: t.sp ?? 0n, ctx: t.ctx ?? 0n, mode: t.mode ?? 'wasmprog', door },
+      snapMain: t.main || undefined, snapThreads: tsLen, snapReset: reset || undefined,
+    });
+    // Release local strong refs before attaching `.then` callbacks so no
+    // long-lived closure retains `memory` or `moduleStore`.
+    memory = null;
+    moduleStore = null;
+    done.then(
+      (code) => entry.reject(new Error(`restore: ${key} (pid ${pid} tid ${tidNum}) exited (${code}) before snap-attached`)),
+      (err) => entry.reject(new Error(`restore: ${key} (pid ${pid} tid ${tidNum}) failed before snap-attached: ${err?.message ?? err}`)),
+    );
+    return { attached, done };
+  }
+
   async restore({ kernel, memories, stores = new Map(), meta }, { onRunning, sources = null } = {}) {
     const t0 = performance.now();
+    this.#stopped = false;
     this.#restored = true;
     watchLibraries();
     if (!this.#kernel?.memory) throw new Error('restore: no global kernel');
@@ -1866,7 +2603,10 @@ export class ProcessHost {
       }
       if (maxReservedSlot > this.#stacksTaken) this.#stacksTaken = maxReservedSlot;
       for (const t of meta.threads) {
-        if (t.hibernated) this.#stackOf.set(String(t.key), t.slot);
+        if (t.hibernated) {
+          const hk = t.wasMain ? Number(t.pid) : String(t.key);
+          this.#stackOf.set(hk, t.slot);
+        }
       }
     }
     const hostMem64 = !!this.#extra?.mem64;
@@ -1911,27 +2651,10 @@ export class ProcessHost {
       for (const [pid, ts] of order) {
         const bytes = memories.get(pid);
         const is64 = this.#mem64(pid);
-        const initPages = Math.ceil(snapLength(bytes) / 65536);
+        const initPages = Math.max(1, Math.ceil(snapLength(bytes) / 65536));
         const rawMax = meta.maxPages?.[pid];
-        const defaultM64Pages = (globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1') ? 1048576 : 262144;
+        const defaultM64Pages = this.#mem64DefaultMaxPages();
         const maxPages = Math.max(initPages, rawMax !== undefined ? Number(rawMax) : (is64 ? defaultM64Pages : 65536));
-        const memory = wasmMemory(
-          is64
-            ? { address: 'i64', initial: BigInt(initPages), maximum: BigInt(maxPages), shared: true }
-            : { initial: initPages, maximum: maxPages, shared: true },
-          is64 ? 'a restored process memory64' : 'a restored process memory',
-          this.#kernel?.spare,
-        );
-        this.#liveProcs.set(String(pid), {
-          pid: Number(pid),
-          proc: String(pid),
-          state: 'resident',
-          resolve: () => {},
-          reject: () => {},
-          pinned: Number(pid) === 1,
-          mem64: is64,
-        });
-        snapFill(memory, bytes);
         let moduleStore;
         const sb = stores.get(pid);
         if (sb) {
@@ -1947,64 +2670,120 @@ export class ProcessHost {
           if (typeof sb.fillInto === 'function') sb.fillInto(moduleStore);
           else new Uint8Array(moduleStore).set(sb);
         }
+        const allHib = is64 && ts.length > 0 && ts.every((t) => t.hibernated);
+        if (allHib) {
+          // Lazily restore evicted / zero-Worker processes without allocating a
+          // `WebAssembly.Memory` up front; `#wakeHibernated` materializes on demand.
+          const img = typeof bytes?.fillInto === 'function'
+            ? { length: snapLength(bytes), maxPages, fillInto: (m, s) => bytes.fillInto(m, s) }
+            : (bytes?.runs
+              ? { length: bytes.length, runs: bytes.runs, maxPages }
+              : { length: bytes.byteLength, runs: [[0, bytes]], maxPages });
+          let evictedBytes = 0;
+          if (img.runs) for (const [, b] of img.runs) evictedBytes += b.byteLength;
+          this.#liveProcs.set(String(pid), {
+            pid: Number(pid),
+            proc: String(pid),
+            state: 'evicted',
+            resolve: () => {},
+            reject: () => {},
+            pinned: Number(pid) === 1,
+            mem64: is64,
+            maxPages,
+            hostCountsMem: false,
+            mem64Counted: false,
+            dirtyRuns: null,
+            dirtyTainted: false,
+            evictedImage: img,
+            evictedBytes,
+            evictedAt: performance.now(),
+          });
+          for (const t of ts) {
+            const key = t.wasMain ? Number(pid) : String(t.key);
+            const rec = {
+              key,
+              pid: Number(pid),
+              proc: String(pid),
+              tid: t.tid,
+              wasMain: !!t.wasMain,
+              ctx: Number(t.ctx ?? 0n),
+              pc: BigInt(t.pc ?? 0n),
+              slot: t.slot,
+              waitWord: wsAddr + 4 * t.slot,
+              seq: t.seq | 0,
+              queues: Uint32Array.from(t.queues),
+              deadlineMs: Number(t.deadlineMs ?? 0),
+              deadlineAt: 0,
+              execGen: t.execGen ?? 0,
+              cloneAt: t.cloneAt,
+              procOpts: undefined,
+              memory: null,
+              ownsMemory: false,
+              memoryId: undefined,
+              moduleStore,
+              compat: t.compat,
+              mem64: t.mem64 ?? is64,
+              park: t.park,
+              parkReport: t.parkReport,
+              backoff: t.backoff ?? 1,
+              hibAt: performance.now(),
+              timer: null,
+              woken: !!t.woken,
+              wokenCause: t.wokenCause ?? null,
+              wokenForce: false,
+              wokenSuppress: false,
+              fromSnap: false,
+              resetClock: true,
+              memoryRestored: false,
+            };
+            this.#hibernated.set(key, rec);
+            restoredHib.push(rec);
+          }
+          continue;
+        }
+        const memory = wasmMemory(
+          is64
+            ? { address: 'i64', initial: BigInt(initPages), maximum: BigInt(maxPages), shared: true }
+            : { initial: initPages, maximum: maxPages, shared: true },
+          is64 ? 'a restored process memory64' : 'a restored process memory',
+          this.#kernel?.spare,
+        );
+        if (is64) {
+          this.#mem64Logical++;
+        }
+        this.#liveProcs.set(String(pid), {
+          pid: Number(pid),
+          proc: String(pid),
+          state: 'resident',
+          resolve: () => {},
+          reject: () => {},
+          pinned: Number(pid) === 1,
+          mem64: is64,
+          maxPages,
+          hostCountsMem: true,
+          mem64Counted: is64,
+          dirtyRuns: null,
+          dirtyTainted: false,
+          lastWokeAt: performance.now(),
+        });
+        snapFill(memory, bytes);
         if (MEMORIES) (globalThis.__gexMemories ??= new Map()).set(pid, memory);
         const main = ts.find((t) => t.main);
         if (!main) throw new Error(`restore: pid ${pid} has no first thread`);
-        const one = (t, reset, door) => {
-          const key = String(t.main ? pid : t.key);
-          let entry;
-          const attached = new Promise((resolve, reject) => {
-            const fail = (err) => {
-              if (this.#snapUp.get(key) !== entry) return;
-              this.#snapUp.delete(key);
-              clearTimeout(entry.timer);
-              reject(err instanceof Error ? err : new Error(String(err)));
-            };
-            const timer = setTimeout(
-              () => fail(new Error(`restore: ${key} (pid ${pid} tid ${t.tid}) timed out waiting for snap-attached after ${attachTimeoutMs} ms`)),
-              attachTimeoutMs,
-            );
-            timer.unref?.();
-            entry = {
-              resolve: () => {
-                if (this.#snapUp.get(key) !== entry) return;
-                this.#snapUp.delete(key);
-                clearTimeout(timer);
-                resolve();
-              },
-              reject: fail,
-              timer,
-            };
-            this.#snapUp.set(key, entry);
-          });
-          // Suppress unhandledRejection if an earlier `await m.attached` throws
-          // and `#end()` rejects remaining queued promises in `ups`.
-          attached.catch(() => {});
-          const done = this.#spawn(t.main ? pid : t.key, {
-            kind: 'thread', tid: t.tid, memory, moduleStore,
-            ctx: BigInt(t.ctx ?? 0n), pc: BigInt(t.pc ?? 0n),
-            snap: { pc: t.pc ?? 0n, sp: t.sp ?? 0n, ctx: t.ctx ?? 0n, mode: t.mode ?? 'wasmprog', door },
-            snapMain: t.main || undefined, snapThreads: ts.length, snapReset: reset || undefined,
-          });
-          done.then(
-            (code) => entry.reject(new Error(`restore: ${key} (pid ${pid} tid ${t.tid}) exited (${code}) before snap-attached`)),
-            (err) => entry.reject(new Error(`restore: ${key} (pid ${pid} tid ${t.tid}) failed before snap-attached: ${err?.message ?? err}`)),
-          );
-          return { attached, done };
-        };
-        const m = one(main, true, pid === meta.door?.pid ? meta.door.area : undefined);
+        const m = this.#spawnRestoredThread(pid, main, memory, moduleStore, ts.length, true, pid === meta.door?.pid ? meta.door.area : undefined, attachTimeoutMs);
         if (pid === 1) first = m.done;
         else m.done.catch((e) => console.error(`[gex] restore: pid ${pid}: ${e?.message ?? e}`));
         await m.attached;
         for (const t of ts) {
           if (t === main) continue;
           if (t.hibernated) {
-            const key = String(t.key);
+            const key = t.wasMain ? Number(pid) : String(t.key);
             const rec = {
               key,
               pid: Number(pid),
               proc: String(pid),
               tid: t.tid,
+              wasMain: !!t.wasMain,
               ctx: Number(t.ctx ?? 0n),
               pc: BigInt(t.pc ?? 0n),
               slot: t.slot,
@@ -2017,6 +2796,8 @@ export class ProcessHost {
               cloneAt: t.cloneAt,
               procOpts: undefined,
               memory,
+              ownsMemory: false,
+              memoryId: undefined,
               moduleStore,
               compat: t.compat,
               mem64: t.mem64 ?? is64,
@@ -2027,12 +2808,16 @@ export class ProcessHost {
               timer: null,
               woken: !!t.woken,
               wokenCause: t.wokenCause ?? null,
+              wokenForce: false,
+              wokenSuppress: false,
               fromSnap: true,
+              resetClock: false,
+              memoryRestored: false,
             };
             this.#hibernated.set(key, rec);
             restoredHib.push(rec);
           } else {
-            ups.push(one(t, false).attached);
+            ups.push(this.#spawnRestoredThread(pid, t, memory, moduleStore, ts.length, false, undefined, attachTimeoutMs).attached);
           }
         }
       }
@@ -2055,28 +2840,9 @@ export class ProcessHost {
         this.#wakeHibernated(rec.key, rec, rec.wokenCause ?? 'immediate');
         continue;
       }
-      const onWake = (cause) => {
-        if (this.#hibernated.get(rec.key) !== rec) return;
-        if (this.#snapping) {
-          rec.woken = true;
-          rec.wokenCause ??= cause;
-          return;
-        }
-        this.#wakeHibernated(rec.key, rec, cause);
-      };
-      const wa = Atomics.waitAsync(words, rec.waitWord >>> 2, rec.seq);
-      if (!wa.async) {
-        onWake('immediate');
-      } else {
-        wa.value.then(() => onWake('notify'));
-      }
-      if (rec.deadlineMs > 0 && this.#hibernated.get(rec.key) === rec && !rec.woken) {
-        const remMs = Math.max(1, Math.ceil(rec.deadlineMs));
-        rec.deadlineAt = Date.now() + remMs;
-        rec.timer = setTimeout(() => onWake('timer'), Math.min(remMs, 0x7fffffff));
-        rec.timer.unref?.();
-      }
+      this.#armHibWake(rec.key, rec.waitWord, rec.seq, rec.deadlineMs, 0);
     }
+    restoredHib.length = 0;
     onRunning?.(performance.now() - t0);
     const status = await first;
     await this.stop();
@@ -2107,15 +2873,28 @@ export class ProcessHost {
   #saveGate;
 
   #end() {
+    this.#stopped = true;
     clearTimeout(this.#recycleTimer);
     this.#recycled.length = 0;
     clearTimeout(this.#evictTimer);
     this.#evictTimer = null;
     this.#pendingEvict.clear();
+    for (const req of [...this.#allocWakeQ, ...this.#allocSpawnQ]) {
+      req.reject(new Error('ProcessHost stopped'));
+    }
+    this.#allocWakeQ.length = 0;
+    this.#allocSpawnQ.length = 0;
+    this.#notifyAllocSlot();
+    for (const done of this.#noMemWaiters.values()) done();
+    this.#noMemWaiters.clear();
     for (const [k, entry] of [...this.#snapUp]) {
       this.#snapUp.delete(k);
       clearTimeout(entry.timer);
       entry.reject(new Error(`restore: stopped while waiting for ${k} to attach`));
+    }
+    for (const p of this.#liveProcs.values()) {
+      this.#releaseHostMem(p);
+      p.evictedImage = null;
     }
     this.#liveProcs.clear();
     this.#purgeHibernated(null);
@@ -2164,15 +2943,37 @@ export class ProcessHost {
       // the other flavour starts in a Worker of its own.
       const w = this.#foreign(pid) ? this.#newWorker() : this.#takeWorker(msg.kind === 'adopt' && !!msg.child?.exec);
       this.#workers.set(pid, w);
-      this.#liveProcs.set(String(pid), {
-        pid: Number(pid),
-        proc: String(pid),
-        state: 'resident',
-        resolve,
-        reject,
-        pinned: Number(pid) === 1,
-        mem64: !!msg.mem64,
-      });
+      const isMainKey = !String(pid).includes(':');
+      if (isMainKey) {
+        const procStr = String(pid);
+        const existing = this.#liveProcs.get(procStr);
+        if (existing) {
+          existing.state = 'resident';
+          existing.resolve = resolve;
+          existing.reject = reject;
+          existing.settled = false;
+          existing.dirtyRuns = null;
+          existing.dirtyTainted = false;
+          existing.lastWokeAt = performance.now();
+        } else {
+          this.#liveProcs.set(procStr, {
+            pid: Number(pid),
+            proc: procStr,
+            state: 'resident',
+            resolve,
+            reject,
+            settled: false,
+            pinned: Number(pid) === 1,
+            mem64: this.#mem64(Number(pid)),
+            maxPages: this.#mem64(Number(pid)) ? this.#mem64DefaultMaxPages() : 65536,
+            hostCountsMem: false,
+            mem64Counted: false,
+            dirtyRuns: null,
+            dirtyTainted: false,
+            lastWokeAt: performance.now(),
+          });
+        }
+      }
       workerRan(w, pid);
       if (pid === 1) this.#first = w;
       const onEvent = (e) => this.#onMessage(pid, w, e.data, resolve, reject);
@@ -2182,6 +2983,15 @@ export class ProcessHost {
       const fail = (e) => {
         workerFailed(pid, 'process', e);
         this.#workers.delete(pid);
+        this.#pending.delete(pid);
+        if (isMainKey) {
+          const procStr = String(pid);
+          const pe = this.#liveProcs.get(procStr);
+          this.#liveProcs.delete(procStr);
+          this.#purgeHibernated(procStr);
+          this.#releaseHostMem(pe);
+          this.#usdDrop(Number(procStr));
+        }
         reject(e instanceof Error ? e : new Error(e?.message ?? String(e)));
       };
       w.addEventListener?.('error', fail);
@@ -2303,6 +3113,7 @@ export class ProcessHost {
    * run `REUSE_MAX` processes), and then it is ended as before.
    */
   #giveBack(w) {
+    if (this.#mem64Capped() && !!this.#extra?.mem64) return false;
     const n = (w[REUSES] ?? 0) + 1;
     const l = w[LISTENING];
     if (!l || n > REUSE_MAX || this.#warm.length >= this.#warmWanted + GIVEN_BACK_MAX) return false;
@@ -2476,23 +3287,34 @@ export class ProcessHost {
     // right kernel stack.
     const ref = { key };
     this.#refOf.set(w2, ref);
-    const procEntry = rec.hibMain ? this.#liveProcs.get(String(pid)) : null;
-    const onRes = procEntry ? procEntry.resolve : () => {};
-    const onRej = procEntry ? procEntry.reject : () => {};
+    const isHibMain = !!rec.hibMain;
+    const procStr = String(pid);
+    const procEntry = this.#liveProcs.get(procStr);
+    if (procEntry && !String(key).includes(':spare') && !String(key).includes(':fjit')) {
+      procEntry.dirtyRuns = null;
+      procEntry.dirtyTainted = false;
+      procEntry.lastWokeAt = performance.now();
+    }
+    const onRes = isHibMain && procEntry ? procEntry.resolve : () => {};
+    const onRej = isHibMain && procEntry ? procEntry.reject : () => {};
     const deliver = (mm) => this.#onMessage(ref.key, w2, mm, onRes, onRej);
     w2.addEventListener?.('message', (e) => deliver(e.data));
     w2.on?.('message', deliver);
     // A thread that throws, said out loud: a thread Worker had no `error`
     // listener, so an exception was swallowed and read as a hang.
+    // Captures only primitives (`isHibMain`, `procStr`), never `rec` or `rec.memory`.
     const threadFailed = (e) => {
       workerFailed(pid, `thread ${ref.key}`, e);
       this.#workers.delete(ref.key);
       this.#pending.delete(ref.key);
       this.#onOutput(2, `gex: thread ${ref.key} failed: ${e?.message ?? String(e)}\n`, pid);
       crashed(`thread ${ref.key}: ${e?.message ?? String(e)}`);
-      if (rec.hibMain) {
-        this.#liveProcs.delete(String(pid));
-        this.#purgeHibernated(String(pid));
+      if (isHibMain) {
+        const pe = this.#liveProcs.get(procStr);
+        this.#liveProcs.delete(procStr);
+        this.#purgeHibernated(procStr);
+        this.#releaseHostMem(pe);
+        this.#usdDrop(Number(procStr));
         onRej(e instanceof Error ? e : new Error(e?.message ?? String(e)));
       }
     };
@@ -2694,11 +3516,21 @@ export class ProcessHost {
       }
     }
     const nonAuxLeft = left.filter((k) => !this.#isAuxWorker(k));
+    const wasAux = this.#isAuxWorker(key);
     let procDead = !nonAuxLeft.length;
+    if (!wasAux && !procExiting) {
+      // A real guest Worker exited without hibernating: any earlier thread's
+      // `dirtyRuns` may now be stale until a future Worker hibernates and scans.
+      const pe = this.#liveProcs.get(proc);
+      if (pe) pe.dirtyTainted = true;
+    }
     if (procDead && !procExiting && hasHib) {
       if (this.#allowZeroWorker(proc)) {
         const p = this.#liveProcs.get(proc);
-        if (p) p.state = 'quiescent';
+        if (p && p.state !== 'evicted' && p.state !== 'restoring') {
+          p.state = 'quiescent';
+          p.quiescentAt = performance.now();
+        }
         procDead = false;
       } else {
         // Main thread exited (`pthread_exit` / `threadGone`) while sibling
@@ -2714,8 +3546,11 @@ export class ProcessHost {
       }
     }
     if (procDead) {
+      const deadProc = this.#liveProcs.get(proc);
       this.#liveProcs.delete(proc);
       this.#purgeHibernated(proc);
+      this.#usdDrop(Number(proc));
+      this.#releaseHostMem(deadProc);
       const mr = this.#memRanges.get(Number(proc));
       if (mr) {
         this.#memRanges.delete(Number(proc));
@@ -2740,10 +3575,14 @@ export class ProcessHost {
       this.#stacksFree.push(slice);
     }
     // Not the other flavour's: the pool is the page flavour's (`#other`).
-    const reused = reuse && !this.#foreign(key) && this.#giveBack(w);
+    const reused = reuse && !this.#foreign(key) && !(this.#mem64Capped() && this.#mem64(Number(proc))) && this.#giveBack(w);
     if (procDead) this.#flavourOf.delete(Number(proc));
     if (!reused) w.terminate();
     this.#snapWait?.check();
+    if (!procDead && !nonAuxLeft.length && hasHib) {
+      this.#notifyAllocSlot();
+      this.#maybeEvictSoft();
+    }
     // Periodically collect on the main thread so dead WebAssembly.Memorys and
     // NativeModules dropped above are reclaimed promptly.
     if (procDead && (++this.#endedCount & 7) === 0) globalThis.gc?.();
@@ -2755,6 +3594,7 @@ export class ProcessHost {
    *  oldest past RECYCLE_COUNT or RECYCLE_BYTES, and all of them once
    *  RECYCLE_KEEP_MS passes with no exit. */
   #keepMemory(mem) {
+    if (this.#mem64Capped()) return;
     this.#recycled.push(mem);
     clearTimeout(this.#recycleTimer);
     this.#recycleTimer = setTimeout(() => {
@@ -2778,6 +3618,7 @@ export class ProcessHost {
    *  extends. A memory never shrinks, so one more than twice the child's is
    *  left for a bigger child. */
   #takeMemory(need) {
+    if (this.#mem64Capped()) return undefined;
     let best = -1;
     let bestN = 0;
     for (let i = 0; i < this.#recycled.length; i++) {
@@ -2813,21 +3654,6 @@ export class ProcessHost {
     this.#usdPids.add(proc);
     this.#usdClock.postMessage({ kind: 'usdClock', op: 'add', pid: proc, memory: m.memory, at: m.at, clock: m.clock });
   }
-  /** The Worker `pid` ended (no other Worker carries its process on): the
-   *  process has ended when that was its own Worker, or a thread's with
-   *  none of the process's other threads left (its first thread had gone
-   *  before it). A thread that ends while its process runs leaves the page. */
-  #usdEnded(pid) {
-    const key = String(pid), proc = key.split(':')[0];
-    if (this.#liveProcs.has(proc)) return;
-    if (key !== proc) {
-      for (const k of this.#workers.keys()) {
-        const o = String(k);
-        if (o !== key && o.split(':')[0] === proc && !o.includes(':spare')) return;
-      }
-    }
-    this.#usdDrop(Number(proc));
-  }
   /** Process proc ended: its page is no longer written (nor its memory held). */
   #usdDrop(proc) {
     if (!this.#usdPids.delete(proc)) return;
@@ -2847,80 +3673,166 @@ export class ProcessHost {
         this.#snapWait?.check();
         narrate(`[host] pid ${pid}: ready, ${msg ? `sending ${msg.kind}` : 'NOTHING HELD'}`);
         if (msg) {
-          // Awaited: compiling the shim cannot be synchronous in a browser.
-          this.#runtimeFor(pid).then((rt) => {
-          // The closure goes after, one library per message: all at once does
-          // not cross (Chromium `DataCloneError, out of memory`). The guest
-          // runs while they arrive -- the miss path forgives a module not yet
-          // landed and asks again when it shows up.
-          const { closure, ...extra } = this.#extra;
-          const tPost = logNamed('unitstall') ? performance.now() : -1;
-          w.postMessage({
-            ...extra,
-            gfxOwnerId: w[GFX_OWNER],
-            // How many to wait for. The Worker installs them before it runs
-            // the guest, so it has to know when it has them all.
-            closureCount: (closure ?? []).length,
-            ...msg,
-            outputAck: this.#outputAck(w),
-            outputSeq: this.#outputSeqBuf(),
-            kernelStack: msg.hibernateResume ? this.#reuseStack(pid) : this.#stackFor(w, pid),
-            // Compiled once here, not from bytes in every Worker.
-            shim: rt.shim,
-            guest: rt.guest,
-            kernel: rt.kernel,
-            mem64: rt.mem64,
-            pageFlavours: this.#pageFlavours(),
-            otherGate: this.#otherGate?.buffer,
-            otherLoad: this.#otherLoadFn(),
-            saveGate: this.#saveGate,
-            // A thread joins its process: every module the process's Workers
-            // have compiled so far, so it does not fetch and compile them all
-            // again (each thread of a game spent ~3 s doing that, one after the
-            // other, at start-up). The `start` closure above meant to send
-            // these, but this is the path that runs. A fork has its own memory
-            // and registry, so only threads (pid `proc:tid`).
-            sharedModules: this.#sharedFor(pid, msg.kind === 'thread', w),
-            unitFiles: this.#unitFilePack(),
-            // the wineserver's door, if one is up (`doorPublish`)
-            door: this.#door ?? undefined,
-            doorWord: this.#doorWord ?? undefined,
-            snapScanTable: this.#snapScanTable?.buffer,
-            sharedColdStore: this.#sharedColdStore ?? undefined,
-            memories: MEMORIES || undefined,
-            // A fork child's memory: an exited process's, zeroed, if one fits.
-            recycledMemory: msg.kind === 'adopt' && msg.child && !msg.child.exec && !msg.child.cowMemory && !this.#foreign(pid)
-              ? this.#takeMemory(imageExtent(msg.child))
-              : undefined,
-          // `transfer`: buffers the caller gives up (the page's bundle), moved
-          // rather than copied, and freed by the Worker once loaded.
-          }, [...forkTransfer(msg.child), ...(msg.child?.bulk ? [msg.child.bulk] : []), ...(msg.bulk ? [msg.bulk] : []), ...(msg.transfer ?? [])]);
-          this.#cowPending.delete(pid);
-          if (msg.child) {
-            msg.child.cowMemory = null;
-            msg.child.cowMemoryId = null;
-          }
-          if (tPost >= 0) console.warn(`[host-post] ${pid} ${msg.kind}: ${(performance.now() - tPost).toFixed(1)} ms`);
-          // Timed separately: the fork-to-adopt gap is 549ms and unaccounted --
-          // this `postMessage` (the 15.4 MiB image copy) or the closure below.
-          const tSent = performance.now();
-          if (TEST_FORK_RECORDS) this.#checkForkRecord(pid);
-          this.#streamClosure(w, closure);
-          if (this.#extra?.debugExit) {
-            this.#onOutput(
-              2,
-              `[gex] pid ${pid}: sent ${(closure ?? []).length} closure modules in `
-                + `${Math.round(performance.now() - tSent)}ms\n`,
-              pid,
-            );
-          }
-          },
-          ).catch((e) => {
-            // Its runtime could not be had: the process ends, not waits.
+          // Awaited: compiling the shim cannot be synchronous in a browser, and
+          // in capped memory64 mode the main thread is the sole memory64 allocator.
+          this.#runtimeFor(pid).then(async (rt) => {
+            const needHostMem = this.#mem64Capped()
+              && rt.mem64
+              && (msg.kind === 'run' || msg.kind === 'adopt')
+              && !msg.memory
+              && !msg.recycledMemory
+              && !msg.child?.cowMemory;
+            let hostMem = undefined;
+            let hostAllocMem = undefined;
+            if (needHostMem) {
+              const procStr = String(pid);
+              const maxPages = this.#mem64DefaultMaxPages();
+              try {
+                const got = await this.#requestMem64({
+                  pid: Number(pid),
+                  initPages: 1792,
+                  maxPages,
+                  priority: 'spawn',
+                  isCancelled: () => this.#stopped || !this.#workers.has(pid),
+                });
+                hostMem = got.memory;
+                hostAllocMem = true;
+                const pe = this.#liveProcs.get(procStr);
+                if (pe) {
+                  pe.hostCountsMem = true;
+                  pe.mem64Counted = true;
+                  pe.maxPages = got.maxPages;
+                } else {
+                  wasmMemoryGone('a process memory64', this.#kernel?.spare);
+                  this.#mem64Logical = Math.max(0, this.#mem64Logical - 1);
+                  this.#notifyAllocSlot();
+                  return;
+                }
+              } catch (allocErr) {
+                if (!this.#stopped && this.#workers.has(pid)) {
+                  const stack = this.#stackFor(w, pid);
+                  await new Promise((done) => {
+                    const fin = () => {
+                      clearTimeout(t);
+                      this.#noMemWaiters.delete(pid);
+                      done();
+                    };
+                    const t = setTimeout(fin, 2000);
+                    t.unref?.();
+                    this.#noMemWaiters.set(pid, fin);
+                    try {
+                      w.postMessage({
+                        kind: 'noMemory',
+                        kernel: rt.kernel,
+                        kernelStack: stack,
+                        child: msg.child,
+                        pid: Number(pid),
+                        vportChannel: this.#extra?.vportChannel,
+                      });
+                    } catch {
+                      fin();
+                    }
+                  });
+                }
+                throw allocErr;
+              }
+            }
+            if (this.#stopped || !this.#workers.has(pid)) {
+              if (hostAllocMem) {
+                const pe = this.#liveProcs.get(String(pid));
+                this.#releaseHostMem(pe);
+              }
+              return;
+            }
+            // The closure goes after, one library per message: all at once does
+            // not cross (Chromium `DataCloneError, out of memory`). The guest
+            // runs while they arrive -- the miss path forgives a module not yet
+            // landed and asks again when it shows up.
+            const { closure, ...extra } = this.#extra;
+            const tPost = logNamed('unitstall') ? performance.now() : -1;
+            w.postMessage({
+              ...extra,
+              noCow: this.#mem64Capped() ? true : extra.noCow,
+              gfxOwnerId: w[GFX_OWNER],
+              // How many to wait for. The Worker installs them before it runs
+              // the guest, so it has to know when it has them all.
+              closureCount: (closure ?? []).length,
+              ...msg,
+              memory: hostMem ?? msg.memory,
+              hostAllocMem: hostAllocMem ?? msg.hostAllocMem,
+              outputAck: this.#outputAck(w),
+              outputSeq: this.#outputSeqBuf(),
+              kernelStack: msg.hibernateResume ? this.#reuseStack(pid) : this.#stackFor(w, pid),
+              // Compiled once here, not from bytes in every Worker.
+              shim: rt.shim,
+              guest: rt.guest,
+              kernel: rt.kernel,
+              mem64: rt.mem64,
+              pageFlavours: this.#pageFlavours(),
+              otherGate: this.#otherGate?.buffer,
+              otherLoad: this.#otherLoadFn(),
+              saveGate: this.#saveGate,
+              // A thread joins its process: every module the process's Workers
+              // have compiled so far, so it does not fetch and compile them all
+              // again (each thread of a game spent ~3 s doing that, one after the
+              // other, at start-up). The `start` closure above meant to send
+              // these, but this is the path that runs. A fork has its own memory
+              // and registry, so only threads (pid `proc:tid`).
+              sharedModules: this.#sharedFor(pid, msg.kind === 'thread', w),
+              unitFiles: this.#unitFilePack(),
+              // the wineserver's door, if one is up (`doorPublish`)
+              door: this.#door ?? undefined,
+              doorWord: this.#doorWord ?? undefined,
+              snapScanTable: this.#snapScanTable?.buffer,
+              sharedColdStore: this.#sharedColdStore ?? undefined,
+              memories: MEMORIES || undefined,
+              // A fork child's memory: an exited process's, zeroed, if one fits.
+              recycledMemory: !hostMem && msg.kind === 'adopt' && msg.child && !msg.child.exec && !msg.child.cowMemory && !this.#foreign(pid)
+                ? this.#takeMemory(imageExtent(msg.child))
+                : undefined,
+            // `transfer`: buffers the caller gives up (the page's bundle), moved
+            // rather than copied, and freed by the Worker once loaded.
+            }, [...forkTransfer(msg.child), ...(msg.child?.bulk ? [msg.child.bulk] : []), ...(msg.bulk ? [msg.bulk] : []), ...(msg.transfer ?? [])]);
+            hostMem = null;
+            this.#cowPending.delete(pid);
+            if (msg.child) {
+              msg.child.cowMemory = null;
+              msg.child.cowMemoryId = null;
+            }
+            if (tPost >= 0) console.warn(`[host-post] ${pid} ${msg.kind}: ${(performance.now() - tPost).toFixed(1)} ms`);
+            // Timed separately: the fork-to-adopt gap is 549ms and unaccounted --
+            // this `postMessage` (the 15.4 MiB image copy) or the closure below.
+            const tSent = performance.now();
+            if (TEST_FORK_RECORDS) this.#checkForkRecord(pid);
+            this.#streamClosure(w, closure);
+            if (this.#extra?.debugExit) {
+              this.#onOutput(
+                2,
+                `[gex] pid ${pid}: sent ${(closure ?? []).length} closure modules in `
+                  + `${Math.round(performance.now() - tSent)}ms\n`,
+                pid,
+              );
+            }
+          }).catch((e) => {
+            // Its runtime or memory could not be had: clean up and end the process.
+            const isMainKey = !String(pid).includes(':');
+            if (isMainKey) {
+              const procStr = String(pid);
+              const pe = this.#liveProcs.get(procStr);
+              this.#liveProcs.delete(procStr);
+              this.#purgeHibernated(procStr);
+              this.#releaseHostMem(pe);
+              this.#usdDrop(Number(procStr));
+            }
+            this.#releaseNow(pid, w, false, isMainKey);
             this.#onOutput(2, `gex: process ${pid} could not start: ${e?.message ?? e}\n`, pid);
             reject(e);
           });
         }
+        break;
+      }
+      case 'noMemoryDone': {
+        this.#noMemWaiters.get(pid)?.();
         break;
       }
       case 'note':
@@ -3264,110 +4176,9 @@ export class ProcessHost {
         break;
       }
       case 'hibernate': {
-        this.#workerAudit.delete(String(pid));
         const hib = m.hib;
-        const proc = String(pid).split(':')[0];
-        const hibKey = hib.wasMain ? Number(proc) : pid;
-        const slice = this.#stackOf.get(pid);
-        this.#workers.delete(pid);
-        this.#snapWait?.parked.delete(String(pid));
-        const hasOtherLive = [...this.#workers.keys()].some(
-          (k) => String(k).split(':')[0] === proc && !this.#isAuxWorker(k),
-        );
-        const allowZero = !hasOtherLive
-          && !this.#snapping
-          && this.#allowZeroWorker(proc)
-          && (hib.gfxLive ?? 0) === 0;
-        const backoff = hib.backoff ?? 1;
-        const st = this.#stacks;
-        const canHib = !!(st && this.#kernel?.memory && slice !== undefined && hib.slot === slice
-          && (hasOtherLive || allowZero || (this.#snapping && hasOtherLive)));
-        const waitWord = canHib ? (st.wsAddr + 4 * slice) : 0;
-        const rec = {
-          key: hibKey,
-          pid: Number(proc),
-          proc,
-          tid: hib.tid,
-          wasMain: !!hib.wasMain,
-          ctx: hib.ctx,
-          pc: hib.pc,
-          slot: slice ?? hib.slot,
-          waitWord,
-          seq: hib.seq,
-          queues: hib.queues,
-          deadlineMs: hib.deadlineMs,
-          deadlineAt: 0,
-          execGen: hib.execGen,
-          cloneAt: hib.cloneAt,
-          procOpts: hib.procOpts,
-          memory: hib.memory,
-          ownsMemory: !!hib.ownsMemory,
-          memoryId: hib.memoryId,
-          moduleStore: hib.moduleStore,
-          lazyInherited: hib.lazyInherited,
-          inheritedDenseRefs: hib.inheritedDenseRefs,
-          compat: hib.compat,
-          mem64: hib.mem64,
-          park: hib.park,
-          parkReport: hib.parkReport,
-          backoff,
-          hibAt: performance.now(),
-          timer: null,
-          woken: false,
-          wokenCause: null,
-        };
-        this.#hibernated.set(hibKey, rec);
-        if (this.#snapping) this.#snapWait?.check();
-        if (!canHib) {
-          w.terminate();
-          this.#wakeHibernated(hibKey, rec, 'cantHib', true, !hasOtherLive && !this.#snapping);
-          break;
-        }
-        if (!hasOtherLive) {
-          // Last real Worker of `proc` hibernated: let idle spares go cleanly
-          // and mark the process quiescent (0 active guest Workers).
-          this.#dropSpares(proc);
-          const p = this.#liveProcs.get(proc);
-          if (p) p.state = 'quiescent';
-        }
-        const words = new Int32Array(this.#kernel.memory.buffer);
-        const onWake = (cause) => {
-          if (this.#hibernated.get(hibKey) !== rec) return;
-          if (this.#snapping) {
-            rec.woken = true;
-            rec.wokenCause ??= cause;
-            return;
-          }
-          this.#wakeHibernated(hibKey, rec, cause);
-        };
-        const wa = Atomics.waitAsync(words, waitWord >>> 2, hib.seq);
-        w.terminate();
-        if (!wa.async) {
-          const curSeq = Atomics.load(words, waitWord >>> 2);
-          const dt = typeof hib.detachAt === 'number' ? Math.max(0, Date.now() - hib.detachAt) : 0;
-          const wk = String(hib.waitKind || '?');
-          this.#hibImm.count++;
-          this.#hibImm.sumDt += dt;
-          if (dt > this.#hibImm.maxDt) this.#hibImm.maxDt = dt;
-          this.#hibImm.sumDelta += ((curSeq - hib.seq) | 0);
-          this.#hibImm.byKind.set(wk, (this.#hibImm.byKind.get(wk) ?? 0) + 1);
-          onWake('immediate');
-        } else {
-          wa.value.then(() => onWake('notify'));
-        }
-        if (hib.deadlineMs > 0 && this.#hibernated.get(hibKey) === rec && !rec.woken) {
-          const now = Date.now();
-          const remMs = hib.deadlineAt > 0
-            ? Math.min(hib.deadlineMs, Math.max(0, Math.round(hib.deadlineAt - now)))
-            : hib.deadlineMs;
-          if (remMs <= 0) {
-            onWake('timer');
-          } else {
-            rec.deadlineAt = now + remMs;
-            rec.timer = setTimeout(() => onWake('timer'), Math.min(remMs, 0x7fffffff));
-            rec.timer.unref?.();
-          }
-        }
+        m.hib = null;
+        this.#handleHibernate(pid, w, hib);
         break;
       }
       case 'thread': {
@@ -3432,8 +4243,12 @@ export class ProcessHost {
       }
       case 'park': {
         // A thread has ended and its process runs on (`Gex#parkThread`): its
-        // Worker waits for the process's next thread, or is let go.
+        // Worker waits for the process's next thread, or is let go. Because
+        // this thread exited without scanning `dirtyRuns`, taint the process
+        // until a future Worker hibernates and scans.
         const proc = String(pid).split(':')[0];
+        const pe = this.#liveProcs.get(proc);
+        if (pe) pe.dirtyTainted = true;
         if (!this.#park(proc, pid, w, m.gen)) w.postMessage({ kind: 'spareGo', thread: null });
         break;
       }
@@ -3543,7 +4358,6 @@ export class ProcessHost {
           for (const [, other] of this.#workers) other.postMessage({ kind: 'door', door: null });
           this.#usdClock?.postMessage({ kind: 'usdClock', op: 'door', door: null });
         }
-        this.#usdEnded(pid);
         // Kept for the page flavour's fork children only.
         if (m.recycle instanceof WebAssembly.Memory && !this.#foreign(pid)) this.#keepMemory(m.recycle);
         if (this.#extra?.exitTrace) {
@@ -3681,14 +4495,23 @@ export class ProcessHost {
         // its process's: the process's memory stays where a harness reads it.
         const mainExit = !String(pid).includes(':') && !m.threadGone;
         const procExiting = mainExit || !!m.procExited;
+        const procStr = String(pid).split(':')[0];
+        const exitingProc = procExiting ? this.#liveProcs.get(procStr) : null;
         if (procExiting) {
-          const procStr = String(pid).split(':')[0];
           this.#liveProcs.delete(procStr);
           this.#purgeHibernated(procStr);
+          this.#usdDrop(Number(procStr));
+          this.#releaseHostMem(exitingProc);
           forgetMemory(Number(procStr));
         }
         this.#release(pid, w, !!m.giveBack, procExiting);
-        if (mainExit) resolve(m.status);
+        if (mainExit) {
+          if (exitingProc) exitingProc.settled = true;
+          resolve(m.status);
+        } else if (procExiting && exitingProc && !exitingProc.settled) {
+          exitingProc.settled = true;
+          exitingProc.resolve?.(m.status);
+        }
         break;
       case 'threw': {
         const isMainKey = !String(pid).includes(':');
@@ -3697,8 +4520,12 @@ export class ProcessHost {
           // its host lets go of it the same way, or its windows stay on the
           // screen, drawn from a block nobody writes again. Before the
           // release, as for an exit.
-          this.#liveProcs.delete(String(pid));
-          this.#purgeHibernated(String(pid));
+          const procStr = String(pid);
+          const pe = this.#liveProcs.get(procStr);
+          this.#liveProcs.delete(procStr);
+          this.#purgeHibernated(procStr);
+          this.#usdDrop(Number(procStr));
+          this.#releaseHostMem(pe);
           this.#onExit({ threw: true, message: m.message }, pid);
           forgetMemory(pid);
         }
@@ -3713,6 +4540,12 @@ export class ProcessHost {
         reject(
           Object.assign(new Error(`pid ${pid}: ${m.message}`), { guestStack: m.stack }),
         );
+        break;
+      }
+      case 'wl': {
+        const pe = this.#liveProcs.get(String(pid).split(':')[0]);
+        if (pe) pe.hasWayland = true;
+        this.#onOther(m, pid, w);
         break;
       }
       default:

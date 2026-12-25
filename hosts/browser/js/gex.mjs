@@ -5084,13 +5084,15 @@ export class Gex {
     this.#cloneAt = thread.cloneAt;
     // Restored hibernated threads wake after main's `snapReset` cleared
     // `PROMISED` (`gex_worker_slots_reset`), so they must not decrement it.
+    // Lazily restored evicted processes keep `PROMISED` intact (`fromSnap: false`)
+    // while still resetting their monotonic clock (`resetClock: true`).
     this.#promise = !thread.fromSnap;
     this.#ranGuestSinceResume = false;
     this.#hibernateBackoff = thread.backoff ?? 1;
     this.#hibernateSuppressed = !!thread.noHibernateUntilRun;
     await this.attach(shimWasm, guestWasm, { devices: false });
     const e = this.#shim.exports;
-    if (thread.fromSnap) {
+    if (thread.fromSnap || thread.resetClock) {
       this.#monoHeldNs = null;
       e.gex_snap_clock?.();
     }
@@ -8005,6 +8007,13 @@ export class Gex {
    *  `runsAt`) are freed BEFORE reading `finalTop = gex_arena_top()` and
    *  appending `[0, finalTop)` last, so `snapTake` always sees consistent
    *  post-`gex_free` `talc` heap metadata. */
+  /** Public wrapper for `#scanDirtyRuns64()` used on hibernation so the host
+   *  can safely evict a quiescent `memory64` process without touching clean
+   *  `PROT_NONE` high-arena pages. */
+  scanDirtyRuns64() {
+    return this.#scanDirtyRuns64();
+  }
+
   #scanDirtyRuns64() {
     const e = this.#shim.exports;
     if (!this.#wide || !e.gex_image_runs64) return null;
