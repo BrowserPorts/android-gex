@@ -5390,9 +5390,8 @@ export class Gex {
     return pid ? this.#startFork(pid) : null;
   }
 
-  async #startFork(pid) {
-    const e = this.#shim.exports;
-    this.#dropPreExecModules();
+  /** Record fork state and restore any stashed cold dense slots before cloning. */
+  #prepareForkEvict() {
     this.#hasForked = true;
     this.#lastForkAt = performance.now();
     this.#markOwed = false;
@@ -5411,6 +5410,12 @@ export class Gex {
       this.#stashBases = null;
       this.#stashDueAt = Infinity;
     }
+  }
+
+  async #startFork(pid) {
+    const e = this.#shim.exports;
+    this.#dropPreExecModules();
+    this.#prepareForkEvict();
     let wasm32Link = null;
     let forkSlots = 0;
     let forkPages = null;
@@ -13340,7 +13345,8 @@ export class Gex {
   #evictStash = new Map();
   /** Sorted numeric dense bases of `#evictStash` for O(log N) lookup (never retains entries). */
   #stashBases = null;
-  /** Earliest `dueAt` across `#evictStash` (`Infinity` when empty). */
+  /** Conservative lower bound on `dueAt` across `#evictStash` (`Infinity` when empty);
+   *  `#sweepColdDense` recomputes it if the earliest entry is restored or reaped. */
   #stashDueAt = Infinity;
   /** Timestamp of the last Pass 1 mark that stashed >= 1 module (`-Infinity` initially). */
   #lastEvictMarkAt = -Infinity;
@@ -14028,21 +14034,8 @@ export class Gex {
             g.#reapDead();
           },
           simulateForkStart() {
-            g.#hasForked = true;
-            g.#lastForkAt = performance.now();
-            g.#markOwed = false;
-            if (g.#threadTid === 0 && g.#evictStash.size) {
-              g.#reapDead();
-              for (const [base, st] of g.#evictStash) {
-                if (base + st.fns.length <= blocks.length) {
-                  for (let k = 0; k < st.fns.length; k++) blocks.set(base + k, st.fns[k]);
-                  g.#denseRestored++;
-                }
-              }
-              g.#evictStash.clear();
-              g.#stashBases = null;
-              g.#stashDueAt = Infinity;
-            }
+            g.#dropPreExecModules();
+            g.#prepareForkEvict();
           },
           simulateExec() {
             execEpoch++;

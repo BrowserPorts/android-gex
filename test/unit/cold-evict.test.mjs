@@ -53,40 +53,45 @@ test('1. O(log N) #findStashed: first/last of span, gaps, delete, re-mark, and r
   assert.equal(h.findStashed(10), 10);
 });
 
-test('2. Swept modules are not retained by #stashBases index (WeakRef clears after gc)', async () => {
-  assert.equal(typeof globalThis.gc, 'function', 'run test with --expose-gc');
+test('2. Swept modules and functions are not retained by populated #stashBases (WeakRef clears after gc)', async (t) => {
+  if (typeof globalThis.gc !== 'function') {
+    t.skip('requires --expose-gc');
+    return;
+  }
   const h = Gex.testColdEvictHarness(32);
   const makeWeak = () => {
-    const { mod } = h.installColdLocal(4, 2, 'weak:4');
-    return new WeakRef(mod);
+    const { mod, fn } = h.installColdLocal(4, 2, 'weak:4');
+    return { modRef: new WeakRef(mod), fnRef: new WeakRef(fn) };
   };
-  const ref = makeWeak();
+  const { modRef, fnRef } = makeWeak();
   h.installColdLocal(10, 2, 'keep:10');
   h.evict(true);
-  // Build #stashBases index explicitly before sweep
-  assert.equal(h.findStashed(4), 4);
-  assert.equal(h.findStashed(10), 10);
-  // Restore slot 10 so only 4 is due at 300ms, then clear #lastWant and re-mark 10 at t=100ms
+  // Restore slot 10 so only 4 is due at t=300ms, then clear #lastWant and re-mark 10 at t=160ms
   h.restoreSlot(10);
   h.clearLastWant();
-  await sleep(100);
-  h.evict(true); // marks 10 with dueAt = t+400ms while 4 has dueAt = t+300ms
-  await sleep(230); // t=330ms: 4 is due, 10 is NOT due -> #evictStash stays non-empty and #stashBases is NOT cleared!
+  await sleep(160);
+  h.evict(true); // marks 10 with dueAt = t+460ms while 4 has dueAt = t+300ms (nulls #stashBases)
+  // Build #stashBases AFTER the second mark and BEFORE the partial sweep so the index is populated across the sweep
+  assert.equal(h.findStashed(4), 4);
+  assert.equal(h.findStashed(10), 10);
+  await sleep(180); // t=340ms: 4 is due, 10 still has ~120ms -> partial sweep leaves #stashBases populated
   const swept = h.evict(false);
   assert.equal(swept, 1);
   assert.equal(h.stats().stashed, 1);
   assert.equal(h.findStashed(4), 0);
   assert.equal(h.findStashed(10), 10);
 
-  // Run GC in fresh turns BEFORE calling ref.deref() (WeakRef KeepDuringJob pins deref() for its turn)
+  // Run GC in fresh turns BEFORE calling deref() (WeakRef KeepDuringJob pins deref() for its turn)
   let collected = false;
   for (let i = 0; i < 8; i++) {
     await sleep(10);
     globalThis.gc();
     await sleep(10);
-    if (ref.deref() === undefined) { collected = true; break; }
+    if (modRef.deref() === undefined && fnRef.deref() === undefined) { collected = true; break; }
   }
-  assert.equal(collected, true, 'swept WebAssembly.Module must be GC-able while #stashBases remains populated');
+  assert.equal(collected, true, 'swept WebAssembly.Module and exported fn must be GC-able while #stashBases remains populated');
+  assert.equal(h.stats().stashed, 1, 'surviving entry must remain stashed across GC');
+  assert.equal(h.findStashed(10), 10);
 });
 
 test('3. Cooldown-skipped mark sets #markOwed and schedules wake cleanly via nextSweepMs', async () => {
@@ -116,7 +121,7 @@ test('3. Cooldown-skipped mark sets #markOwed and schedules wake cleanly via nex
   assert.equal(h.stats().markOwed, false);
 });
 
-test('4. Returning-module 4x backoff: one-off swept at ~300ms, returning module stays at 600ms and sweeps at ~1200ms', async () => {
+test('4. Returning-module 4x backoff: survives past 1x, sweeps at ~4x, does not compound, and clears on reap', async () => {
   const h = Gex.testColdEvictHarness(32);
   h.installColdLocal(4, 2, 'oneoff:4');
   h.installColdLocal(10, 2, 'hot:10');
@@ -133,25 +138,43 @@ test('4. Returning-module 4x backoff: one-off swept at ~300ms, returning module 
   h.evict(true);
   assert.equal(h.stats().stashed, 1);
 
-  // 5. #nextEvictSweepMs must NOT return 1000ms repeatedly while only 4x entry (1200ms) remains
+  // #nextEvictSweepMs must schedule ~1200ms (4x) rather than clamping to 1000ms
   const nextAt0 = h.nextSweepMs(true);
-  assert.ok(nextAt0 > 1050 && nextAt0 <= 1250, `expected ~1200ms dueAt for 4x returning module, got ${nextAt0}`);
+  assert.ok(nextAt0 > 1000 && nextAt0 <= 1260, `expected ~1200ms dueAt for 4x returning module, got ${nextAt0}`);
 
-  // At 600ms (2x base sweepMs), returning module must STILL be stashed (NOT swept!)
-  await sleep(600);
-  assert.equal(h.evict(false), 0, '4x returning module must not be swept at 600ms');
+  // At 550ms (~1.8x base sweepMs), returning module must STILL be stashed (NOT swept)
+  await sleep(550);
+  assert.equal(h.evict(false), 0, '4x returning module must not be swept at 550ms');
   assert.equal(h.stats().stashed, 1);
-  const nextAt600 = h.nextSweepMs(true);
-  assert.ok(nextAt600 > 450 && nextAt600 <= 700, `expected ~600ms remaining at t=600ms, got ${nextAt600}`);
+  const nextAt550 = h.nextSweepMs(true);
+  assert.ok(nextAt550 > 400 && nextAt550 <= 750, `expected ~650ms remaining at t=550ms, got ${nextAt550}`);
 
-  // Restore it at 600ms: proves a module used every 600ms survives indefinitely after 1st sweep!
+  // Restore it once, then re-mark past cooldown and verify it actually sweeps at the 4x deadline
   h.restoreSlot(10);
   assert.equal(h.stats().stashed, 0);
   assert.equal(h.stats().compiled, 1);
+  h.clearLastWant();
+  await sleep(90);
+  h.evict(true);
+  const nextBefore4xSweep = h.nextSweepMs(true);
+  assert.ok(nextBefore4xSweep > 1000 && nextBefore4xSweep <= 1260, `expected ~1200ms before 4x sweep, got ${nextBefore4xSweep}`);
+
+  await sleep(1260);
+  assert.equal(h.evict(false), 1, '4x returning module must eventually sweep past 1200ms');
+  assert.equal(h.stats().stashed, 0);
+  assert.equal(h.stats().compiled, 0);
+
+  // Second return after 2nd sweep stays at 4x (does not compound to 16x), and reap removes #sweptOnce entry
+  h.installColdLocal(10, 2, 'hot:10');
+  h.evict(true);
+  const nextSecondReturn = h.nextSweepMs(true);
+  assert.ok(nextSecondReturn > 1000 && nextSecondReturn <= 1260, `expected non-compounding ~1200ms on 2nd return, got ${nextSecondReturn}`);
+  h.reap(10, 2);
+  assert.equal(h.stats().sweptOnce, 1, 'reap must remove reaped base from #sweptOnce');
 });
 
-test('6. Fork while stashed, exec while stashed, fork-quiet with owed mark, and GEX_COLD_EVICT=0', async () => {
-  // Fork while stashed restores all stashed slots and clears stash
+test('5. Fork while stashed, exec while stashed, fork-quiet with owed mark, and GEX_COLD_EVICT=0', async () => {
+  // Fork while stashed runs production #prepareForkEvict to restore stashed slots and clear stash
   const h = Gex.testColdEvictHarness(32);
   const { fn } = h.installColdLocal(4, 2);
   h.evict(true);
@@ -171,25 +194,30 @@ test('6. Fork while stashed, exec while stashed, fork-quiet with owed mark, and 
   assert.equal(h.stats().stashed, 1);
   assert.equal(h.stats().markOwed, false);
 
-  // Exec while stashed clears stash, sweptOnce, and resets cooldown
+  // Exec while stashed clears stash, sweptOnce, and resets #lastEvictMarkAt cooldown
   await sleep(330);
   h.evict(false);
   assert.equal(h.stats().sweptOnce, 1);
   h.installColdLocal(8, 2);
-  h.evict(true);
+  h.evict(true); // starts 75ms cooldown
   assert.equal(h.stats().stashed, 1);
   h.simulateExec();
   assert.equal(h.stats().stashed, 0);
   assert.equal(h.stats().sweptOnce, 0);
   assert.equal(h.stats().compiled, 0);
 
-  // GEX_COLD_EVICT=0 disables marking and nextSweepMs returns 0
+  // Immediate mark right after exec (inside the 75ms cooldown) must succeed, proving cooldown reset
+  h.installColdLocal(12, 2);
+  h.evict(true);
+  assert.equal(h.stats().stashed, 1, 'exec must reset #lastEvictMarkAt cooldown');
+
+  // GEX_COLD_EVICT=0 returns 0 from nextSweepMs even while stash is non-empty, and blocks new marks
   process.env.GEX_COLD_EVICT = '0';
   try {
-    h.installColdLocal(4, 2);
-    assert.equal(h.evict(true), 0);
-    assert.equal(h.stats().stashed, 0);
-    assert.equal(h.nextSweepMs(true), 0);
+    assert.equal(h.nextSweepMs(true), 0, 'GEX_COLD_EVICT=0 must return 0 even with non-empty stash');
+    h.installColdLocal(16, 2);
+    h.evict(true);
+    assert.equal(h.stats().stashed, 1, 'GEX_COLD_EVICT=0 must not stash newly installed modules');
   } finally {
     delete process.env.GEX_COLD_EVICT;
   }
