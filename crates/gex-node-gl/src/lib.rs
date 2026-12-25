@@ -989,6 +989,12 @@ fn ensure_gfx_renderer_opts(width: u32, height: u32, dpi: u32, frame_path: Optio
 
 type CallStatsMap = HashMap<&'static str, (u64, u64)>;
 
+#[derive(Clone, Copy, Debug)]
+struct ReplayOpts {
+    batch: bool,
+    fast: bool,
+}
+
 #[derive(Default)]
 struct ReplayOpStats {
     ops: [(u64, u64, u64); 8], // indexed by JOP_* (1..=7): (count, bytes, ns)
@@ -997,8 +1003,12 @@ struct ReplayOpStats {
     max_write_run: u64,
     cur_write_handle: Option<u32>,
     cur_write_run: u64,
+    prescan_ns: u64,
+    io_ns: u64,
     drain_ns: u64,
     tail_ns: u64,
+    fallbacks: u32,
+    fast_summary: Option<gex_gfxstream::host::ReplayFastSummary>,
 }
 
 impl ReplayOpStats {
@@ -1038,15 +1048,43 @@ impl ReplayOpStats {
     fn print(&mut self, total_ns: u64, posts: u64, cbs: usize, calls: &CallStatsMap) {
         self.end_write_run();
         const NAMES: [&str; 8] = ["?", "init", "open", "write", "close", "dma_alloc", "dma_free", "dma_write"];
+        let all_calls_ns: u64 = calls.values().map(|&(_, ns)| ns).fold(0u64, u64::saturating_add);
+        let all_calls_cnt: u64 = calls.values().map(|&(c, _)| c).fold(0u64, u64::saturating_add);
+        let accounted_ns = self
+            .prescan_ns
+            .saturating_add(self.io_ns)
+            .saturating_add(all_calls_ns)
+            .saturating_add(self.tail_ns)
+            .saturating_add(self.drain_ns);
+        let overhead_ns = total_ns.saturating_sub(accounted_ns);
         eprintln!(
-            "[gex] gfxstream replay stats: total={:.1}ms tail={:.1}ms drain={:.1}ms posts={posts} cbs={cbs} write_runs={} (ge2={}, max={})",
+            "[gex] gfxstream replay stats: total={:.1}ms prescan={:.1}ms io={:.1}ms calls={:.1}ms({}) overhead={:.1}ms tail={:.1}ms drain={:.1}ms posts={posts} cbs={cbs} write_runs={} (ge2={}, max={}) fallbacks={}",
             total_ns as f64 / 1e6,
+            self.prescan_ns as f64 / 1e6,
+            self.io_ns as f64 / 1e6,
+            all_calls_ns as f64 / 1e6,
+            all_calls_cnt,
+            overhead_ns as f64 / 1e6,
             self.tail_ns as f64 / 1e6,
             self.drain_ns as f64 / 1e6,
             self.write_runs,
             self.write_runs_ge2,
             self.max_write_run,
+            self.fallbacks,
         );
+        if let Some(fs) = &self.fast_summary {
+            eprintln!(
+                "  fast-path: compose_skip={}/{} flush_skip={}/{} finish_elide={}/{} sticky_ctx={} imaged_cbs={}",
+                fs.skipped_compose,
+                fs.total_compose,
+                fs.skipped_flush,
+                fs.total_flush,
+                fs.elided_finish,
+                fs.total_finish,
+                fs.sticky_contexts,
+                fs.imaged_cbs,
+            );
+        }
         for op in 1..=7 {
             let (cnt, bytes, ns) = self.ops[op];
             if cnt > 0 {
@@ -1061,8 +1099,20 @@ impl ReplayOpStats {
         }
         let mut ranked: Vec<(&'static str, u64, u64)> = calls.iter().map(|(&k, &(c, ns))| (k, c, ns)).collect();
         ranked.sort_by(|a, b| b.2.cmp(&a.2));
-        for (name, cnt, ns) in ranked.into_iter().take(15) {
-            eprintln!("  call {:<38} count={:<8} time={:.1}ms", name, cnt, ns as f64 / 1e6);
+        let mut top_ns = 0u64;
+        let mut top_cnt = 0u64;
+        for (name, cnt, ns) in ranked.iter().take(15) {
+            top_ns = top_ns.saturating_add(*ns);
+            top_cnt = top_cnt.saturating_add(*cnt);
+            eprintln!("  call {:<38} count={:<8} time={:.1}ms", name, cnt, *ns as f64 / 1e6);
+        }
+        if ranked.len() > 15 {
+            eprintln!(
+                "  call {:<38} count={:<8} time={:.1}ms",
+                format!("(other {} distinct calls)", ranked.len() - 15),
+                all_calls_cnt.saturating_sub(top_cnt),
+                all_calls_ns.saturating_sub(top_ns) as f64 / 1e6,
+            );
         }
     }
 }
@@ -1411,18 +1461,323 @@ fn flush_replay_batch(
     Ok(())
 }
 
+struct ScanOpcodes {
+    set_win_cb: u32,
+    destroy_win: u32,
+    flush_sync: u32,
+    flush_async: u32,
+    flush_async_fn: u32,
+    compose: u32,
+    compose_no_post: u32,
+    compose_async: u32,
+    compose_async_no_post: u32,
+    bind_tex: u32,
+    bind_rb: u32,
+    read_cb: u32,
+    read_cb_dma: u32,
+    update_cb: u32,
+    update_cb_dma: u32,
+}
+
+fn scan_opcodes() -> &'static ScanOpcodes {
+    static OPS: OnceLock<ScanOpcodes> = OnceLock::new();
+    OPS.get_or_init(|| {
+        let rc = |name: &str| -> u32 {
+            gex_gfxstream::RENDER_CONTROL
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .map(|i| gex_gfxstream::RENDER_CONTROL.base + i as u32)
+                .unwrap_or(u32::MAX)
+        };
+        ScanOpcodes {
+            set_win_cb: rc("rcSetWindowColorBuffer"),
+            destroy_win: rc("rcDestroyWindowSurface"),
+            flush_sync: rc("rcFlushWindowColorBuffer"),
+            flush_async: rc("rcFlushWindowColorBufferAsync"),
+            flush_async_fn: rc("rcFlushWindowColorBufferAsyncWithFrameNumber"),
+            compose: rc("rcCompose"),
+            compose_no_post: rc("rcComposeWithoutPost"),
+            compose_async: rc("rcComposeAsync"),
+            compose_async_no_post: rc("rcComposeAsyncWithoutPost"),
+            bind_tex: rc("rcBindTexture"),
+            bind_rb: rc("rcBindRenderbuffer"),
+            read_cb: rc("rcReadColorBuffer"),
+            read_cb_dma: rc("rcReadColorBufferDMA"),
+            update_cb: rc("rcUpdateColorBuffer"),
+            update_cb_dma: rc("rcUpdateColorBufferDMA"),
+        }
+    })
+}
+
+enum ScanEvent {
+    Compose {
+        seq: usize,
+        valid_display0: bool,
+        target: u32,
+        layers: Vec<u32>,
+    },
+    Flush {
+        seq: usize,
+        cb: u32,
+    },
+    ReadCb(u32),
+}
+
+fn parse_compose_target_and_layers(buf: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let u32_at = |o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(o..o + 4)?.try_into().ok()?))
+    };
+    let version = u32_at(0)?;
+    let (display, target, count, at) = match version {
+        1 => (0, u32_at(4)?, u32_at(8)?, 12usize),
+        2 => (u32_at(4)?, u32_at(8)?, u32_at(12)?, 16usize),
+        _ => return None,
+    };
+    let mut layers = Vec::new();
+    for i in 0..count as usize {
+        let base = at.checked_add(i.checked_mul(56)?)?;
+        let l = buf.get(base..base + 56)?;
+        let cb = u32::from_le_bytes(l[0..4].try_into().ok()?);
+        let mode = u32::from_le_bytes(l[4..8].try_into().ok()?);
+        if mode == 2 {
+            // HWC2_COMPOSITION_DEVICE
+            layers.push(cb);
+        }
+    }
+    Some((display, target, layers))
+}
+
+/// Fast header-only pre-scan over `journal_start..journal_end` producing
+/// conservative dead-frame skip hints. Returns `None` on any malformed stream
+/// or unexpected EOF so existing replay error paths stay unchanged.
+fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    journal_start: u64,
+    jlen: u64,
+    advise_file: Option<&std::fs::File>,
+) -> Option<gex_gfxstream::host::ReplayFastPlan> {
+    use std::collections::HashSet;
+    use std::io::SeekFrom;
+    if jlen == 0 {
+        return Some(gex_gfxstream::host::ReplayFastPlan::default());
+    }
+    reader.seek(SeekFrom::Start(journal_start)).ok()?;
+    let ops = scan_opcodes();
+    let mut pipes: HashMap<u32, (usize, Vec<u8>)> = HashMap::new();
+    let mut win_cb: HashMap<u32, u32> = HashMap::new();
+    let mut pinned_cbs: HashSet<u32> = HashSet::new();
+    let mut events: Vec<ScanEvent> = Vec::new();
+    let mut compose_seq = 0usize;
+    let mut flush_seq = 0usize;
+    let mut rem = jlen;
+    let journal_end = journal_start.checked_add(jlen)?;
+    let mut advised_at = journal_start;
+    let mut scratch: Vec<u8> = Vec::new();
+
+    while rem > 0 {
+        let op = j_u8(reader, &mut rem).ok()?;
+        match op {
+            JOP_INIT => {
+                j_take(&mut rem, 12).ok()?;
+                r_skip(reader, journal_end, 12).ok()?;
+            }
+            JOP_OPEN => {
+                let handle = j_u32(reader, &mut rem).ok()?;
+                let _pid = j_u64(reader, &mut rem).ok()?;
+                let nlen = j_u32(reader, &mut rem).ok()? as usize;
+                j_bytes_into(reader, &mut rem, &mut scratch, nlen).ok()?;
+                if scratch.as_slice() == b"opengles" {
+                    pipes.insert(handle, (4, Vec::new()));
+                } else {
+                    pipes.remove(&handle);
+                }
+            }
+            JOP_WRITE => {
+                let handle = j_u32(reader, &mut rem).ok()?;
+                let dlen = j_u32(reader, &mut rem).ok()? as usize;
+                if let Some((flags_left, pending)) = pipes.get_mut(&handle) {
+                    j_bytes_into(reader, &mut rem, &mut scratch, dlen).ok()?;
+                    let mut slice = scratch.as_slice();
+                    if *flags_left > 0 {
+                        let n = (*flags_left).min(slice.len());
+                        *flags_left -= n;
+                        slice = &slice[n..];
+                    }
+                    pending.extend_from_slice(slice);
+                    let mut at = 0usize;
+                    while pending.len().saturating_sub(at) >= 8 {
+                        let opcode = u32::from_le_bytes(pending[at..at + 4].try_into().ok()?);
+                        let pkt_len = u32::from_le_bytes(pending[at + 4..at + 8].try_into().ok()?) as usize;
+                        if pkt_len < 8 {
+                            return None;
+                        }
+                        if pending.len().saturating_sub(at) < pkt_len {
+                            break;
+                        }
+                        let pkt = &pending[at..at + pkt_len];
+                        if opcode == ops.set_win_cb {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            if let (Some(gex_gfxstream::Arg::Value(win)), Some(gex_gfxstream::Arg::Value(cb))) = (call.args.first(), call.args.get(1)) {
+                                win_cb.insert(*win as u32, *cb as u32);
+                            }
+                        } else if opcode == ops.destroy_win {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            if let Some(gex_gfxstream::Arg::Value(win)) = call.args.first() {
+                                win_cb.remove(&(*win as u32));
+                            }
+                        } else if opcode == ops.bind_tex || opcode == ops.bind_rb {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            if let Some(gex_gfxstream::Arg::Value(cb)) = call.args.first() {
+                                pinned_cbs.insert(*cb as u32);
+                            }
+                        } else if opcode == ops.read_cb || opcode == ops.read_cb_dma || opcode == ops.update_cb || opcode == ops.update_cb_dma {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            if let Some(gex_gfxstream::Arg::Value(cb)) = call.args.first() {
+                                events.push(ScanEvent::ReadCb(*cb as u32));
+                            }
+                        } else if opcode == ops.compose || opcode == ops.compose_no_post || opcode == ops.compose_async || opcode == ops.compose_async_no_post {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            let seq = compose_seq;
+                            compose_seq += 1;
+                            let buf = match call.args.get(1) {
+                                Some(gex_gfxstream::Arg::In(d)) => *d,
+                                _ => &[],
+                            };
+                            if let Some((display, target, layers)) = parse_compose_target_and_layers(buf) {
+                                events.push(ScanEvent::Compose {
+                                    seq,
+                                    valid_display0: display == 0,
+                                    target,
+                                    layers,
+                                });
+                            } else {
+                                events.push(ScanEvent::Compose {
+                                    seq,
+                                    valid_display0: false,
+                                    target: 0,
+                                    layers: Vec::new(),
+                                });
+                            }
+                        } else if opcode == ops.flush_sync || opcode == ops.flush_async || opcode == ops.flush_async_fn {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            let seq = flush_seq;
+                            flush_seq += 1;
+                            let cb = match call.args.first() {
+                                Some(gex_gfxstream::Arg::Value(win)) => win_cb.get(&(*win as u32)).copied().unwrap_or(0),
+                                _ => 0,
+                            };
+                            events.push(ScanEvent::Flush { seq, cb });
+                        } else if gex_gfxstream::entry(opcode).is_none() {
+                            return None;
+                        }
+                        at += pkt_len;
+                    }
+                    if at == pending.len() {
+                        pending.clear();
+                    } else if at > 0 {
+                        pending.drain(..at);
+                    }
+                } else {
+                    j_take(&mut rem, dlen as u64).ok()?;
+                    r_skip(reader, journal_end, dlen as u64).ok()?;
+                }
+            }
+            JOP_CLOSE => {
+                let handle = j_u32(reader, &mut rem).ok()?;
+                pipes.remove(&handle);
+            }
+            JOP_DMA_ALLOC => {
+                j_take(&mut rem, 16).ok()?;
+                r_skip(reader, journal_end, 16).ok()?;
+            }
+            JOP_DMA_FREE => {
+                j_take(&mut rem, 8).ok()?;
+                r_skip(reader, journal_end, 8).ok()?;
+            }
+            JOP_DMA_WRITE => {
+                let _off = j_u64(reader, &mut rem).ok()?;
+                let dlen = j_u32(reader, &mut rem).ok()? as u64;
+                j_take(&mut rem, dlen).ok()?;
+                r_skip(reader, journal_end, dlen).ok()?;
+            }
+            _ => return None,
+        }
+        if let Some(f) = advise_file {
+            let pos = journal_end - rem;
+            if pos.saturating_sub(advised_at) >= JOURNAL_ADVISE_CHUNK {
+                advise_dontneed(f, advised_at, pos - advised_at);
+                advised_at = pos;
+            }
+        }
+    }
+    if let Some(f) = advise_file {
+        if journal_end > advised_at {
+            advise_dontneed(f, advised_at, journal_end - advised_at);
+        }
+    }
+
+    // Backward liveness pass: every color buffer is conservatively live at end
+    // of journal (`overwritten_cbs` starts empty).
+    let mut overwritten_cbs: HashSet<u32> = HashSet::new();
+    let mut skip_compose = vec![false; compose_seq];
+    let mut skip_flush = vec![false; flush_seq];
+    for ev in events.iter().rev() {
+        match ev {
+            ScanEvent::ReadCb(cb) => {
+                overwritten_cbs.remove(cb);
+            }
+            ScanEvent::Compose { seq, valid_display0, target, layers } => {
+                if !*valid_display0 || *target == 0 || pinned_cbs.contains(target) {
+                    for l in layers {
+                        overwritten_cbs.remove(l);
+                    }
+                } else if overwritten_cbs.contains(target) {
+                    skip_compose[*seq] = true;
+                } else {
+                    overwritten_cbs.insert(*target);
+                    for l in layers {
+                        overwritten_cbs.remove(l);
+                    }
+                }
+            }
+            ScanEvent::Flush { seq, cb } => {
+                if *cb == 0 || pinned_cbs.contains(cb) {
+                    continue;
+                }
+                if overwritten_cbs.contains(cb) {
+                    skip_flush[*seq] = true;
+                } else {
+                    overwritten_cbs.insert(*cb);
+                }
+            }
+        }
+    }
+    Some(gex_gfxstream::host::ReplayFastPlan { skip_compose, skip_flush })
+}
+
 fn gfxstream_restore_from_reader<R: std::io::BufRead + std::io::Seek>(
     reader: &mut R,
     advise_file: Option<&std::fs::File>,
 ) -> Result<(), String> {
-    let batch_on = std::env::var("GEX_GFX_REPLAY_BATCH").as_deref() != Ok("0");
-    gfxstream_restore_from_reader_opts(reader, advise_file, batch_on)
+    let batch = std::env::var("GEX_GFX_REPLAY_BATCH").as_deref() != Ok("0");
+    let fast = std::env::var("GEX_GFX_REPLAY_FAST").as_deref() == Ok("1");
+    gfxstream_restore_from_reader_opts(reader, advise_file, ReplayOpts { batch, fast })
 }
 
 fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
     reader: &mut R,
     advise_file: Option<&std::fs::File>,
-    batch_on: bool,
+    opts: ReplayOpts,
+) -> Result<(), String> {
+    gfxstream_restore_from_reader_inner(reader, advise_file, opts, None)
+}
+
+fn gfxstream_restore_from_reader_inner<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    advise_file: Option<&std::fs::File>,
+    opts: ReplayOpts,
+    plan_override: Option<gex_gfxstream::host::ReplayFastPlan>,
 ) -> Result<(), String> {
     use std::io::SeekFrom;
     // Preflight: validate header, journal bounds, and the entire DMA/pipe tail
@@ -1518,9 +1873,43 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
     let mut op_stats = stats_on.then(ReplayOpStats::default);
     let call_stats: Option<Arc<Mutex<CallStatsMap>>> = stats_on.then(|| Arc::new(Mutex::new(HashMap::new())));
 
-    let res = (|| -> Result<(), String> {
+    let fast_plan = if opts.fast {
+        if let Some(p) = plan_override {
+            Some(p)
+        } else {
+            let ps_t0 = op_stats.is_some().then(std::time::Instant::now);
+            let p = prescan_replay_fast_plan(reader, journal_start, jlen, advise_file);
+            if let (Some(s), Some(t0)) = (op_stats.as_mut(), ps_t0) {
+                s.prescan_ns = t0.elapsed().as_nanos() as u64;
+            }
+            p
+        }
+    } else {
+        None
+    };
+
+    let run_pass = |reader: &mut R,
+                    batch_on: bool,
+                    plan: Option<gex_gfxstream::host::ReplayFastPlan>,
+                    op_stats: &mut Option<ReplayOpStats>,
+                    call_stats: &Option<Arc<Mutex<CallStatsMap>>>|
+     -> Result<(Option<gex_gfxstream::host::ReplayFastSummary>, u64, usize), String> {
+        reader
+            .seek(SeekFrom::Start(journal_start))
+            .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+        let mut plan_cell = plan;
+        let mut installed_plan = false;
+        let install_plan = |r: &Arc<Mutex<Renderer>>, plan_cell: &mut Option<gex_gfxstream::host::ReplayFastPlan>, installed: &mut bool| {
+            if !*installed {
+                if let Some(p) = plan_cell.take() {
+                    r.lock().unwrap_or_else(|e| e.into_inner()).begin_replay_fast(p);
+                }
+                *installed = true;
+            }
+        };
         if has_renderer {
-            ensure_gfx_renderer_opts(width, height, dpi, None, false)?;
+            let r = ensure_gfx_renderer_opts(width, height, dpi, None, false)?;
+            install_plan(&r, &mut plan_cell, &mut installed_plan);
         }
         // Replay every journaled op in exact serial order so host EGL/GLES
         // contexts, surfaces, color buffers, shaders, textures, and handle IDs
@@ -1530,29 +1919,43 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
         let mut scratch: Vec<u8> = Vec::new();
         let mut pending_batch: Option<(u32, Vec<u8>, Vec<usize>)> = None;
         while rem > 0 {
+            let io_t0 = op_stats.is_some().then(std::time::Instant::now);
             let op = j_u8(reader, &mut rem)?;
+            if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            }
             if op != JOP_WRITE {
-                flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+                flush_replay_batch(&mut pending_batch, op_stats)?;
             }
             let mut op_t0 = op_stats.is_some().then(std::time::Instant::now);
             match op {
                 JOP_INIT => {
+                    let io_t0 = op_stats.is_some().then(std::time::Instant::now);
                     let w = j_u32(reader, &mut rem)?;
                     let h = j_u32(reader, &mut rem)?;
                     let d = j_u32(reader, &mut rem)?;
-                    ensure_gfx_renderer_opts(w, h, d, None, false)?;
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                        s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
+                    let r = ensure_gfx_renderer_opts(w, h, d, None, false)?;
+                    install_plan(&r, &mut plan_cell, &mut installed_plan);
                     if let (Some(s), Some(t0)) = (op_stats.as_mut(), op_t0) {
                         s.note_op(op, None, 12, t0.elapsed().as_nanos() as u64);
                     }
                 }
                 JOP_OPEN => {
+                    let io_t0 = op_stats.is_some().then(std::time::Instant::now);
                     let handle = j_u32(reader, &mut rem)?;
                     let pid = j_u64(reader, &mut rem)?;
                     let nlen = j_u32(reader, &mut rem)? as usize;
                     j_bytes_into(reader, &mut rem, &mut scratch, nlen)?;
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                        s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     let name = std::str::from_utf8(&scratch)
                         .map_err(|_| "invalid utf-8 pipe name".to_string())?;
                     let r = ensure_gfx_renderer_opts(if width > 0 { width } else { 1080 }, if height > 0 { height } else { 1920 }, if dpi > 0 { dpi } else { 480 }, None, false)?;
+                    install_plan(&r, &mut plan_cell, &mut installed_plan);
                     let (pipe, _) = make_gfx_pipe_with_stats(r, name, Some(pid), call_stats.clone())
                         .ok_or_else(|| format!("gfxstream restore: cannot reopen pipe {name}"))?;
                     let prev = {
@@ -1565,11 +1968,15 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
                     }
                 }
                 JOP_WRITE => {
+                    let io_t0 = op_stats.is_some().then(std::time::Instant::now);
                     let handle = j_u32(reader, &mut rem)?;
                     let dlen = j_u32(reader, &mut rem)? as usize;
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                        s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     let same_batch = batch_on && pending_batch.as_ref().is_some_and(|(h, _, _)| *h == handle);
                     if !same_batch {
-                        flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+                        flush_replay_batch(&mut pending_batch, op_stats)?;
                         op_t0 = op_stats.is_some().then(std::time::Instant::now);
                     }
                     let is_opengles = if same_batch {
@@ -1585,16 +1992,24 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
                         let (_, buf, ends) = pending_batch.get_or_insert_with(|| (handle, Vec::new(), Vec::new()));
                         let start = buf.len();
                         buf.resize(start + dlen, 0);
+                        let io_t0 = op_stats.is_some().then(std::time::Instant::now);
                         r_exact(reader, &mut buf[start..start + dlen])?;
+                        if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                            s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                        }
                         ends.push(buf.len());
                         if let Some(s) = op_stats.as_mut() {
                             s.note_op(op, Some(handle), dlen, 0);
                         }
                         if buf.len() >= REPLAY_BATCH_CAP {
-                            flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+                            flush_replay_batch(&mut pending_batch, op_stats)?;
                         }
                     } else {
+                        let io_t0 = op_stats.is_some().then(std::time::Instant::now);
                         j_bytes_into(reader, &mut rem, &mut scratch, dlen)?;
+                        if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                            s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                        }
                         let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
                         let pipe = st
                             .pipes
@@ -1647,9 +2062,13 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
                     }
                 }
                 JOP_DMA_WRITE => {
+                    let io_t0 = op_stats.is_some().then(std::time::Instant::now);
                     let off = j_u64(reader, &mut rem)?;
                     let dlen = j_u32(reader, &mut rem)? as usize;
                     j_bytes_into(reader, &mut rem, &mut scratch, dlen)?;
+                    if let (Some(s), Some(t0)) = (op_stats.as_mut(), io_t0) {
+                        s.io_ns = s.io_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     if !dma_area().lock().unwrap_or_else(|e| e.into_inner()).write_off(off, &scratch) {
                         return Err(format!(
                             "gfxstream restore: DMA write failed at offset {off:#x} len {dlen:#x}"
@@ -1669,7 +2088,7 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
                 }
             }
         }
-        flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+        flush_replay_batch(&mut pending_batch, op_stats)?;
         if let Some(f) = advise_file {
             if journal_end > advised_at {
                 advise_dontneed(f, advised_at, journal_end - advised_at);
@@ -1773,16 +2192,19 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
         drop(st);
         let mut final_posts = 0u64;
         let mut final_cbs = 0usize;
-        let mut total_ns = 0u64;
+        let mut fast_summary = None;
         if let Some(r) = renderer {
             let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
             r.finish_root();
             r.drop_signaled_destroy_fences();
+            if installed_plan {
+                match r.finish_replay_fast() {
+                    Ok(summary) => fast_summary = Some(summary),
+                    Err(reason) => return Err(format!("REPLAY_FAST_DIVERGED: {reason}")),
+                }
+            }
             if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
                 s.drain_ns = t0.elapsed().as_nanos() as u64;
-            }
-            if let Some(t0) = replay_t0 {
-                total_ns = t0.elapsed().as_nanos() as u64;
             }
             final_posts = r.posts();
             final_cbs = r.color_buffer_count();
@@ -1792,20 +2214,47 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
             }
             attach_frame_sink(&mut r, None);
             r.emit_shown();
-        } else {
-            if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
-                s.drain_ns = t0.elapsed().as_nanos() as u64;
+        } else if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
+            s.drain_ns = t0.elapsed().as_nanos() as u64;
+        }
+        Ok((fast_summary, final_posts, final_cbs))
+    };
+
+    let res: Result<(), String> = match run_pass(reader, opts.batch, fast_plan, &mut op_stats, &call_stats) {
+        Ok((fast_summary, final_posts, final_cbs)) => {
+            let total_ns = replay_t0.map(|t0| t0.elapsed().as_nanos() as u64).unwrap_or(0);
+            if let Some(s) = op_stats.as_mut() {
+                s.fast_summary = fast_summary;
             }
-            if let Some(t0) = replay_t0 {
-                total_ns = t0.elapsed().as_nanos() as u64;
+            if let (Some(mut s), Some(cs)) = (op_stats, call_stats) {
+                let calls = cs.lock().unwrap_or_else(|e| e.into_inner());
+                s.print(total_ns, final_posts, final_cbs, &calls);
+            }
+            Ok(())
+        }
+        Err(e) if e.starts_with("REPLAY_FAST_DIVERGED: ") => {
+            eprintln!("[gex] gfxstream replay fast-path diverged ({e}); falling back to full replay");
+            clear_live_gfx_and_dma();
+            if let Some(s) = op_stats.as_mut() {
+                s.fallbacks += 1;
+            }
+            if let Some(cs) = call_stats.as_ref() {
+                cs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            match run_pass(reader, opts.batch, None, &mut op_stats, &call_stats) {
+                Ok((_, final_posts, final_cbs)) => {
+                    let total_ns = replay_t0.map(|t0| t0.elapsed().as_nanos() as u64).unwrap_or(0);
+                    if let (Some(mut s), Some(cs)) = (op_stats, call_stats) {
+                        let calls = cs.lock().unwrap_or_else(|e| e.into_inner());
+                        s.print(total_ns, final_posts, final_cbs, &calls);
+                    }
+                    Ok(())
+                }
+                Err(e2) => Err(e2),
             }
         }
-        if let (Some(mut s), Some(cs)) = (op_stats, call_stats) {
-            let calls = cs.lock().unwrap_or_else(|e| e.into_inner());
-            s.print(total_ns, final_posts, final_cbs, &calls);
-        }
-        Ok(())
-    })();
+        Err(e) => Err(e),
+    };
 
     if res.is_ok() {
         let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
@@ -3956,11 +4405,15 @@ mod tests {
         SINK_EMIT_COUNT.store(0, Ordering::SeqCst);
         {
             let mut c = std::io::Cursor::new(snap.as_slice());
-            gfxstream_restore_from_reader_opts(&mut c, None, false).expect("unbatched replay");
+            gfxstream_restore_from_reader_opts(&mut c, None, ReplayOpts { batch: false, fast: false }).expect("unbatched replay");
         }
         assert_eq!(SINK_EMIT_COUNT.load(Ordering::SeqCst), 1, "unbatched replay must emit sink exactly once");
         let ppm_unbatched = std::fs::read(&frame_path).unwrap();
-        let d_unbatched = gfx_state().lock().unwrap().renderer.as_ref().unwrap().lock().unwrap().state_digest();
+        let (d_unbatched, ext_unbatched) = {
+            let st = gfx_state().lock().unwrap();
+            let mut r = st.renderer.as_ref().unwrap().lock().unwrap();
+            (r.state_digest(), r.extended_state_digest())
+        };
         assert_eq!(d_unbatched, live_digest, "unbatched replay digest must match live renderer");
         assert_eq!(ppm_unbatched, expected_ppm, "unbatched final PPM must match uploaded px1");
         let _ = std::fs::remove_file(&frame_path);
@@ -3969,16 +4422,40 @@ mod tests {
         SINK_EMIT_COUNT.store(0, Ordering::SeqCst);
         {
             let mut c = std::io::Cursor::new(snap.as_slice());
-            gfxstream_restore_from_reader_opts(&mut c, None, true).expect("batched replay");
+            gfxstream_restore_from_reader_opts(&mut c, None, ReplayOpts { batch: true, fast: false }).expect("batched replay");
         }
         assert_eq!(SINK_EMIT_COUNT.load(Ordering::SeqCst), 1, "batched replay must emit sink exactly once");
         let ppm_batched = std::fs::read(&frame_path).unwrap();
-        let d_batched = gfx_state().lock().unwrap().renderer.as_ref().unwrap().lock().unwrap().state_digest();
+        let (d_batched, ext_batched) = {
+            let st = gfx_state().lock().unwrap();
+            let mut r = st.renderer.as_ref().unwrap().lock().unwrap();
+            (r.state_digest(), r.extended_state_digest())
+        };
         assert_eq!(d_batched, live_digest, "batched replay digest must match live renderer");
         assert_eq!(d_batched, d_unbatched, "batched and unbatched replays must produce identical state digest");
+        assert_eq!(ext_batched, ext_unbatched, "extended state digest must match");
         assert_eq!(ppm_batched, expected_ppm, "batched final PPM must match uploaded px1");
+        let _ = std::fs::remove_file(&frame_path);
 
-        // Mid-batch stream break followed by another write in the same batch must fail in BOTH modes
+        // Fast replay (both unbatched and batched) must match full replay digest, extended digest, and PPM
+        for batch in [false, true] {
+            SINK_EMIT_COUNT.store(0, Ordering::SeqCst);
+            let mut c = std::io::Cursor::new(snap.as_slice());
+            gfxstream_restore_from_reader_opts(&mut c, None, ReplayOpts { batch, fast: true }).expect("fast replay");
+            assert_eq!(SINK_EMIT_COUNT.load(Ordering::SeqCst), 1, "fast replay must emit sink once");
+            let ppm_fast = std::fs::read(&frame_path).unwrap();
+            let (d_fast, ext_fast) = {
+                let st = gfx_state().lock().unwrap();
+                let mut r = st.renderer.as_ref().unwrap().lock().unwrap();
+                (r.state_digest(), r.extended_state_digest())
+            };
+            assert_eq!(d_fast, live_digest, "fast replay (batch={batch}) digest must match live");
+            assert_eq!(ext_fast, ext_unbatched, "fast replay (batch={batch}) extended digest must match");
+            assert_eq!(ppm_fast, expected_ppm, "fast replay (batch={batch}) PPM must match");
+            let _ = std::fs::remove_file(&frame_path);
+        }
+
+        // Mid-batch stream break followed by another write in the same batch must fail in BOTH full and fast modes
         JOURNAL_ON.store(false, Ordering::SeqCst);
         journal().lock().unwrap().clear_to_mem();
         clear_live_gfx_and_dma();
@@ -3995,19 +4472,261 @@ mod tests {
         j_record_close(1);
         let bad_snap = gfxstream_snapshot_bytes();
 
-        let err_unbatched = {
+        for (batch, fast) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut c = std::io::Cursor::new(bad_snap.as_slice());
-            gfxstream_restore_from_reader_opts(&mut c, None, false).unwrap_err()
-        };
-        let err_batched = {
-            let mut c = std::io::Cursor::new(bad_snap.as_slice());
-            gfxstream_restore_from_reader_opts(&mut c, None, true).unwrap_err()
-        };
-        assert!(err_unbatched.contains("pipe_write failed"), "unexpected unbatched err: {err_unbatched}");
-        assert!(err_batched.contains("pipe_write failed"), "unexpected batched err: {err_batched}");
+            let err = gfxstream_restore_from_reader_opts(&mut c, None, ReplayOpts { batch, fast }).unwrap_err();
+            assert!(err.contains("pipe_write failed"), "unexpected err (batch={batch}, fast={fast}): {err}");
+        }
 
         std::env::remove_var("GEX_GFXSTREAM_FRAME");
         let _ = std::fs::remove_file(&frame_path);
+        clear_live_gfx_and_dma();
+    }
+
+    #[test]
+    fn prescan_liveness_dead_compose_and_flush_pinned_self_sample_read_and_malformed() {
+        let rc_op = |name: &str| -> u32 {
+            let idx = gex_gfxstream::RENDER_CONTROL
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .expect(name);
+            gex_gfxstream::RENDER_CONTROL.base + idx as u32
+        };
+        let enc_u32s = |name: &str, args: &[u32]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&rc_op(name).to_le_bytes());
+            b.extend_from_slice(&((8 + args.len() * 4) as u32).to_le_bytes());
+            for &a in args {
+                b.extend_from_slice(&a.to_le_bytes());
+            }
+            b
+        };
+        let enc_compose = |name: &str, display: u32, target: u32, layers: &[u32]| -> Vec<u8> {
+            // ComposeDevice_v2: version(2), display, target, count, [56B layer...]
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&2u32.to_le_bytes());
+            payload.extend_from_slice(&display.to_le_bytes());
+            payload.extend_from_slice(&target.to_le_bytes());
+            payload.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+            for &cb in layers {
+                let mut l = [0u8; 56];
+                l[0..4].copy_from_slice(&cb.to_le_bytes());
+                l[4..8].copy_from_slice(&2u32.to_le_bytes()); // HWC2_COMPOSITION_DEVICE
+                payload.extend_from_slice(&l);
+            }
+            let mut b = Vec::new();
+            b.extend_from_slice(&rc_op(name).to_le_bytes());
+            b.extend_from_slice(&((8 + 4 + 4 + payload.len()) as u32).to_le_bytes());
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // bufferSize
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // In ptr len
+            b.extend_from_slice(&payload);
+            b
+        };
+        let mut j = Vec::new();
+        let push_open = |j: &mut Vec<u8>, h: u32, name: &str| {
+            j.push(JOP_OPEN);
+            j.extend_from_slice(&h.to_le_bytes());
+            j.extend_from_slice(&0u64.to_le_bytes());
+            j.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            j.extend_from_slice(name.as_bytes());
+        };
+        let push_write = |j: &mut Vec<u8>, h: u32, data: &[u8]| {
+            j.push(JOP_WRITE);
+            j.extend_from_slice(&h.to_le_bytes());
+            j.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            j.extend_from_slice(data);
+        };
+
+        // Scenario:
+        // - win 1 -> cb 10, win 2 -> cb 20 (pinned via rcBindTexture)
+        // - flush #0 (win 1 -> cb 10) feeds dead compose #0 (target 100 <- layer 10) -> BOTH DEAD!
+        // - flush #1 (win 1 -> cb 10) feeds live compose #1 (target 100 <- layer 10, 20) -> BOTH LIVE!
+        // - flush #2 (win 2 -> cb 20) on pinned cb 20, followed by flush #3 (win 2 -> cb 20) -> BOTH LIVE (pinned)!
+        // - compose #2 (target 100 <- layer 100 self-sample!): target 100 is live, and because it self-samples 100, compose #1 stays LIVE!
+        push_open(&mut j, 1, "opengles");
+        let mut stream = 0u32.to_le_bytes().to_vec();
+        stream.extend(enc_u32s("rcSetWindowColorBuffer", &[1, 10]));
+        stream.extend(enc_u32s("rcSetWindowColorBuffer", &[2, 20]));
+        stream.extend(enc_u32s("rcBindTexture", &[20])); // pins cb 20
+        // Frame 0 (dead)
+        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[1, 1])); // flush #0 -> DEAD
+        stream.extend(enc_compose("rcCompose", 0, 100, &[10])); // compose #0 -> DEAD (overwritten by compose #1)
+        // Frame 1 (live because compose #2 self-samples 100)
+        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[1, 2])); // flush #1 -> LIVE
+        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 3])); // flush #2 -> LIVE (pinned)
+        stream.extend(enc_u32s("rcFlushWindowColorBufferAsyncWithFrameNumber", &[2, 4])); // flush #3 -> LIVE (pinned)
+        stream.extend(enc_compose("rcComposeWithoutPost", 0, 100, &[10, 20])); // compose #1 -> LIVE (self-sampled by #2)
+        // Frame 2 (final, self-samples target 100!)
+        stream.extend(enc_compose("rcCompose", 0, 100, &[100])); // compose #2 -> LIVE
+        push_write(&mut j, 1, &stream);
+
+        let mut c = std::io::Cursor::new(j.as_slice());
+        let plan = prescan_replay_fast_plan(&mut c, 0, j.len() as u64, None).expect("valid plan");
+        assert_eq!(plan.skip_compose, vec![true, false, false], "compose #0 dead, #1 live (self-sampled), #2 live");
+        assert_eq!(plan.skip_flush, vec![true, false, false, false], "flush #0 dead, #1 live, #2/#3 pinned");
+
+        // Handle reuse on JOP_OPEN resets flags_left=4 cleanly
+        let mut j2 = j.clone();
+        push_open(&mut j2, 1, "opengles");
+        let mut s2 = 0u32.to_le_bytes().to_vec();
+        s2.extend(enc_compose("rcCompose", 0, 100, &[10])); // compose #3 -> LIVE, makes compose #2 DEAD!
+        push_write(&mut j2, 1, &s2);
+        let mut c2 = std::io::Cursor::new(j2.as_slice());
+        let plan2 = prescan_replay_fast_plan(&mut c2, 0, j2.len() as u64, None).expect("reused handle plan");
+        assert_eq!(plan2.skip_compose, vec![true, true, true, false], "final overwrite of 100 kills #0, #1, #2");
+
+        // Malformed opcode returns None ("no plan") rather than panicking or erroring
+        let mut j_bad = Vec::new();
+        push_open(&mut j_bad, 1, "opengles");
+        let mut sb = 0u32.to_le_bytes().to_vec();
+        sb.extend_from_slice(&0xdeadbeefu32.to_le_bytes());
+        sb.extend_from_slice(&8u32.to_le_bytes());
+        push_write(&mut j_bad, 1, &sb);
+        let mut cb = std::io::Cursor::new(j_bad.as_slice());
+        assert!(prescan_replay_fast_plan(&mut cb, 0, j_bad.len() as u64, None).is_none(), "malformed stream must yield None");
+    }
+
+    #[test]
+    #[ignore = "needs host EGL"]
+    fn replay_fast_compose_elision_and_forced_divergence_fallback() {
+        let _guard = test_lock();
+        let rc_op = |name: &str| -> u32 {
+            let idx = gex_gfxstream::RENDER_CONTROL
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .expect(name);
+            gex_gfxstream::RENDER_CONTROL.base + idx as u32
+        };
+        let enc_u32s = |name: &str, args: &[u32]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&rc_op(name).to_le_bytes());
+            b.extend_from_slice(&((8 + args.len() * 4) as u32).to_le_bytes());
+            for &a in args {
+                b.extend_from_slice(&a.to_le_bytes());
+            }
+            b
+        };
+        let rc_update_cb = |cb: u32, w: u32, h: u32, px: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            let op = rc_op("rcUpdateColorBuffer");
+            let len = 8 + 4 * 8 + px.len();
+            b.extend_from_slice(&op.to_le_bytes());
+            b.extend_from_slice(&(len as u32).to_le_bytes());
+            b.extend_from_slice(&cb.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&(w as i32).to_le_bytes());
+            b.extend_from_slice(&(h as i32).to_le_bytes());
+            b.extend_from_slice(&0x1908u32.to_le_bytes());
+            b.extend_from_slice(&0x1401u32.to_le_bytes());
+            b.extend_from_slice(&(px.len() as u32).to_le_bytes());
+            b.extend_from_slice(px);
+            b
+        };
+        let enc_compose = |target: u32, layer_cb: u32| -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&2u32.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&target.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            let mut l = [0u8; 56];
+            l[0..4].copy_from_slice(&layer_cb.to_le_bytes());
+            l[4..8].copy_from_slice(&2u32.to_le_bytes()); // DEVICE
+            l[8..12].copy_from_slice(&0i32.to_le_bytes());
+            l[12..16].copy_from_slice(&0i32.to_le_bytes());
+            l[16..20].copy_from_slice(&8i32.to_le_bytes());
+            l[20..24].copy_from_slice(&8i32.to_le_bytes());
+            l[24..28].copy_from_slice(&0.0f32.to_le_bytes());
+            l[28..32].copy_from_slice(&0.0f32.to_le_bytes());
+            l[32..36].copy_from_slice(&8.0f32.to_le_bytes());
+            l[36..40].copy_from_slice(&8.0f32.to_le_bytes());
+            l[40..44].copy_from_slice(&1i32.to_le_bytes()); // BLEND_NONE
+            l[44..48].copy_from_slice(&1.0f32.to_le_bytes());
+            payload.extend_from_slice(&l);
+            let mut b = Vec::new();
+            b.extend_from_slice(&rc_op("rcCompose").to_le_bytes());
+            b.extend_from_slice(&((8 + 8 + payload.len()) as u32).to_le_bytes());
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(&payload);
+            b
+        };
+
+        JOURNAL_ON.store(false, Ordering::SeqCst);
+        journal().lock().unwrap().clear_to_mem();
+        clear_live_gfx_and_dma();
+        journal_record_start(None).unwrap();
+        let r = ensure_gfx_renderer(8, 8, 160, None).expect("init EGL renderer");
+        let (mut pipe, _) = make_gfx_pipe(r, "opengles", None).expect("opengles pipe");
+        let h = 1u32;
+        PIPE_ID.store(2, Ordering::SeqCst);
+        j_record_open(h, 0, "opengles");
+
+        let mut init_stream = 0u32.to_le_bytes().to_vec();
+        init_stream.extend(enc_u32s("rcCreateColorBufferDMA", &[8, 8, 0x1908, 0])); // src
+        init_stream.extend(enc_u32s("rcCreateColorBufferDMA", &[8, 8, 0x1908, 0])); // dst
+        assert_eq!(pipe_write(&mut pipe, &init_stream, true), init_stream.len() as i32);
+        j_record_write(h, &init_stream);
+        let (src, dst) = match &mut pipe {
+            GfxPipe::OpenGles { out, .. } => {
+                let mut b1 = [0u8; 4];
+                let mut b2 = [0u8; 4];
+                for x in &mut b1 { *x = out.pop_front().unwrap(); }
+                for x in &mut b2 { *x = out.pop_front().unwrap(); }
+                (u32::from_le_bytes(b1), u32::from_le_bytes(b2))
+            }
+            _ => unreachable!(),
+        };
+
+        let px1: Vec<u8> = (0..64).flat_map(|_| [200u8, 40, 20, 255]).collect();
+        let px2: Vec<u8> = (0..64).flat_map(|_| [20u8, 180, 220, 255]).collect();
+        let mut body = Vec::new();
+        body.extend(rc_update_cb(src, 8, 8, &px1));
+        body.extend(enc_compose(dst, src)); // compose #0 (dead!)
+        body.extend(rc_update_cb(src, 8, 8, &px2));
+        body.extend(enc_compose(dst, src)); // compose #1 (live!)
+        assert_eq!(pipe_write(&mut pipe, &body, false), body.len() as i32);
+        j_record_write(h, &body);
+        gfx_state().lock().unwrap().pipes.insert(h, pipe);
+
+        let (live_digest, live_ext) = {
+            let r = gfx_state().lock().unwrap().renderer.clone().unwrap();
+            let mut r = r.lock().unwrap();
+            r.finish_root();
+            (r.state_digest(), r.extended_state_digest())
+        };
+        let snap = gfxstream_snapshot_bytes();
+
+        // Fast replay (compose #0 skipped, compose #1 runs) matches live bit-for-bit!
+        {
+            let mut c = std::io::Cursor::new(snap.as_slice());
+            gfxstream_restore_from_reader_opts(&mut c, None, ReplayOpts { batch: true, fast: true }).expect("fast compose replay");
+            let st = gfx_state().lock().unwrap();
+            let mut r = st.renderer.as_ref().unwrap().lock().unwrap();
+            assert_eq!(r.state_digest(), live_digest);
+            assert_eq!(r.extended_state_digest(), live_ext);
+            assert_eq!(r.posts(), 2);
+        }
+
+        // Forced divergence: deliberately give a bogus hint skipping compose #1 (live final compose)!
+        // Must detect stale live CB at end of replay, fall back automatically to full replay, and match live bit-for-bit!
+        {
+            let mut c = std::io::Cursor::new(snap.as_slice());
+            let bad_plan = gex_gfxstream::host::ReplayFastPlan {
+                skip_compose: vec![true, true],
+                skip_flush: vec![],
+            };
+            gfxstream_restore_from_reader_inner(&mut c, None, ReplayOpts { batch: true, fast: true }, Some(bad_plan))
+                .expect("forced divergence must fall back cleanly");
+            let st = gfx_state().lock().unwrap();
+            let mut r = st.renderer.as_ref().unwrap().lock().unwrap();
+            assert_eq!(r.state_digest(), live_digest, "fallback digest must match live");
+            assert_eq!(r.extended_state_digest(), live_ext, "fallback extended digest must match live");
+            assert_eq!(r.posts(), 2);
+        }
+
         clear_live_gfx_and_dma();
     }
 

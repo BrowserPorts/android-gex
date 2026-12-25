@@ -276,7 +276,19 @@ impl Thread {
         let gles2 = call.api == "gles2";
         Some(match call.name {
             "glFinishRoundTrip" => {
-                forward(call, "glFinish", &[]);
+                let (fast_on, need_real_finish) = {
+                    let mut r = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
+                    r.check_finish_round_trip(self.context)
+                };
+                if fast_on && !need_real_finish {
+                    forward(call, "glFlush", &[]);
+                } else {
+                    forward(call, "glFinish", &[]);
+                    if fast_on {
+                        let mut r = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
+                        r.note_finish_completed(self.context);
+                    }
+                }
                 reply(&[], 0)
             }
             "glGetCompressedTextureFormats" => {

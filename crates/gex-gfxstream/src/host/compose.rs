@@ -327,6 +327,14 @@ impl Renderer {
     /// `FrameBuffer::compose`: the layers drawn into the target, then, if
     /// asked and for display 0, the target posted. Whether it was done.
     pub fn compose(&mut self, buf: &[u8], post: bool) -> bool {
+        self.compose_with_hint(buf, post, false)
+    }
+
+    /// Replay-aware variant of [`Self::compose`]: when `skip_hint` is set and
+    /// the target has never been EGLImage-bound, validates early returns and
+    /// drawer creation, marks the target `stale`, posts if requested, and skips
+    /// GPU layer drawing.
+    pub(super) fn compose_with_hint(&mut self, buf: &[u8], post: bool, skip_hint: bool) -> bool {
         let Some(req) = Request::parse(buf) else {
             gfx_log!("[gex] gfxstream: a compose request of version {:?} or too short", u32_at(buf, 0));
             return false;
@@ -339,12 +347,47 @@ impl Renderer {
             gfx_log!("[gex] gfxstream: composing into color buffer {}, which is not there", req.target);
             return false;
         };
-        let (tw, th, ttex) = (target.width as i32, target.height as i32, target.tex);
+        let (tw, th, ttex, target_imaged) = (target.width as i32, target.height as i32, target.tex, target.imaged);
+        if skip_hint && !target_imaged {
+            // Ensure drawer creation succeeds before eliding so live failure
+            // (returning false without posting) is preserved identically.
+            if self.drawer.is_none() {
+                let mut drawer = None;
+                let ok = self.with_root(|f| match Drawer::new(f) {
+                    Ok(d) => {
+                        drawer = Some(d);
+                        true
+                    }
+                    Err(e) => {
+                        gfx_log!("[gex] gfxstream: the compositor could not be made: {e}");
+                        false
+                    }
+                });
+                self.drawer = drawer;
+                if ok != Some(true) {
+                    return false;
+                }
+            }
+            if let Some(t) = self.objects.color_buffers.get_mut(&req.target) {
+                t.stale = true;
+            }
+            self.note_skipped_compose();
+            if post {
+                self.post(req.target);
+            }
+            return true;
+        }
+        let mut stale_layer = None;
         let sources: Vec<(f32, f32, u32)> = req
             .layers
             .iter()
             .map(|l| match (l.mode, self.objects.color_buffers.get(&l.color_buffer)) {
-                (DEVICE, Some(c)) => (c.width as f32, c.height as f32, c.tex),
+                (DEVICE, Some(c)) => {
+                    if c.stale && stale_layer.is_none() {
+                        stale_layer = Some(l.color_buffer);
+                    }
+                    (c.width as f32, c.height as f32, c.tex)
+                }
                 (DEVICE, None) => {
                     gfx_log!("[gex] gfxstream: a layer's color buffer {} is not there", l.color_buffer);
                     (1.0, 1.0, 0)
@@ -352,6 +395,9 @@ impl Renderer {
                 _ => (1.0, 1.0, 0),
             })
             .collect();
+        if let Some(bad_cb) = stale_layer {
+            self.note_replay_divergence(format!("rcCompose sampled stale layer color buffer {bad_cb}"));
+        }
         let mut drawer = self.drawer.take();
         let done = self.with_root(|f| unsafe {
             if drawer.is_none() {
@@ -359,13 +405,14 @@ impl Renderer {
                     Ok(d) => drawer = Some(d),
                     Err(e) => {
                         gfx_log!("[gex] gfxstream: the compositor could not be made: {e}");
-                        return false;
+                        return (false, false);
                     }
                 }
             }
             let d = drawer.as_ref().unwrap();
             let mut viewport = [0i32; 4];
             (f.glGetIntegerv)(gl::GL_VIEWPORT, viewport.as_mut_ptr());
+            (f.glGetError)();
             (f.glViewport)(0, 0, tw, th);
             (f.glBindFramebuffer)(gl::GL_FRAMEBUFFER, d.fbo);
             (f.glFramebufferTexture2D)(gl::GL_FRAMEBUFFER, gl::GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, ttex, 0);
@@ -374,14 +421,20 @@ impl Renderer {
             for (l, &(w, h, tex)) in req.layers.iter().zip(&sources) {
                 d.layer(f, l, tw, th, w, h, tex);
             }
+            let err = (f.glGetError)();
             (f.glBindFramebuffer)(gl::GL_FRAMEBUFFER, 0);
             (f.glViewport)(viewport[0], viewport[1], viewport[2], viewport[3]);
             (f.glFlush)();
-            true
+            (true, err == 0)
         });
         self.drawer = drawer;
-        if done != Some(true) {
+        let Some((true, clean)) = done else {
             return false;
+        };
+        if clean {
+            if let Some(t) = self.objects.color_buffers.get_mut(&req.target) {
+                t.stale = false;
+            }
         }
         if post {
             self.post(req.target);

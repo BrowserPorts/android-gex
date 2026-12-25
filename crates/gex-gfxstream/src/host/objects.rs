@@ -44,6 +44,13 @@ pub struct Context {
     /// Client-array data by attribute, kept until replaced
     /// (`GLESv2Decoder`'s context data).
     pub(super) arrays: HashMap<u32, super::gles::Buf>,
+    /// True if this context belongs to an EGL share group.
+    pub(super) shared: bool,
+    /// True after a real `flush_window` executed on this context during fast replay.
+    pub(super) needs_finish: bool,
+    /// Permanently true once this context uses EGLImage/shared-object paths
+    /// where `glFinishRoundTrip` must keep a real `glFinish`.
+    pub(super) sticky_finish: bool,
 }
 
 pub struct Window {
@@ -76,6 +83,11 @@ pub struct ColorBuffer {
     pub refs: u32,
     /// The windows it is attached to, and the display while it shows it.
     pub(super) holds: u32,
+    /// Set once `rcBindTexture` or `rcBindRenderbuffer` aliases this buffer via EGLImage.
+    pub(super) imaged: bool,
+    /// Set during fast replay when a hint skipped writing this buffer; cleared
+    /// only after a verified full overwrite.
+    pub(super) stale: bool,
 }
 
 impl ColorBuffer {
@@ -205,7 +217,25 @@ impl Renderer {
             gfx_log!("[gex] gfxstream: rcCreateContext: the host made no OpenGL ES {major}.{minor} context: {:#x}", unsafe { eglGetError() });
             return 0;
         }
-        self.objects.contexts.insert(handle, Context { egl, version, owner, arrays: HashMap::new() });
+        let is_shared = share != 0;
+        if is_shared {
+            if let Some(target) = self.objects.contexts.get_mut(&share) {
+                target.shared = true;
+                target.sticky_finish = true;
+            }
+        }
+        self.objects.contexts.insert(
+            handle,
+            Context {
+                egl,
+                version,
+                owner,
+                arrays: HashMap::new(),
+                shared: is_shared,
+                needs_finish: false,
+                sticky_finish: is_shared,
+            },
+        );
         handle
     }
 
@@ -310,29 +340,61 @@ impl Renderer {
     /// `rcFlushWindowColorBuffer`: what was drawn into the window copied into
     /// its color buffer, with the window's draw context; 0, or -1.
     pub fn flush_window(&mut self, window: u32) -> i32 {
+        self.flush_window_with_hint(window, false)
+    }
+
+    /// Replay-aware variant of [`Self::flush_window`]: when `skip_hint` is set
+    /// and the color buffer has never been EGLImage-bound and no context switch
+    /// is needed, performs a dry blit (preserving GL object name allocation,
+    /// error clearing, and flush) and marks the color buffer `stale`.
+    pub(super) fn flush_window_with_hint(&mut self, window: u32, skip_hint: bool) -> i32 {
         let Some(w) = self.objects.windows.get(&window) else {
             gfx_log!("[gex] gfxstream: rcFlushWindowColorBuffer: no window {window}");
             return -1;
         };
-        if w.color_buffer == 0 {
+        let (win_cb, win_w, win_h, win_surf, win_ctx) = (w.color_buffer, w.width, w.height, w.surface, w.draw_context);
+        if win_cb == 0 {
             return 0;
         }
-        let Some(cb) = self.objects.color_buffers.get(&w.color_buffer) else { return -1 };
-        if w.width == 0 || w.height == 0 || cb.width != w.width || cb.height != w.height {
+        let Some(cb) = self.objects.color_buffers.get(&win_cb) else { return -1 };
+        if win_w == 0 || win_h == 0 || cb.width != win_w || cb.height != win_h {
             return -1;
         }
-        let Some(ctx) = self.objects.contexts.get(&w.draw_context) else {
+        let (cb_imaged, cb_image_null) = (cb.imaged, cb.image.is_null());
+        let Some(ctx) = self.objects.contexts.get(&win_ctx) else {
             return -1;
         };
+        let (ctx_egl, ctx_es3) = (ctx.egl, ctx.version > GLES_API_2);
         let was = Binding::current(self.display);
-        let switch = !was.is(ctx.egl, w.surface, w.surface);
-        if switch && unsafe { eglMakeCurrent(self.display, w.surface, w.surface, ctx.egl) } != EGL_TRUE {
+        let switch = !was.is(ctx_egl, win_surf, win_surf);
+        if skip_hint && !cb_imaged && !switch {
+            if !cb_image_null {
+                dry_blit_from_read_buffer(self.fns(), ctx_es3);
+            }
+            if let Some(c) = self.objects.color_buffers.get_mut(&win_cb) {
+                c.stale = true;
+            }
+            self.note_skipped_flush();
+            return 0;
+        }
+        if switch && unsafe { eglMakeCurrent(self.display, win_surf, win_surf, ctx_egl) } != EGL_TRUE {
             gfx_log!("[gex] gfxstream: rcFlushWindowColorBuffer: the draw context could not be made current: {:#x}", unsafe { eglGetError() });
             return -1;
         }
-        blit_from_read_buffer(self.fns(), cb, ctx.version > GLES_API_2);
+        let full_ok = {
+            let cb = self.objects.color_buffers.get(&win_cb).unwrap();
+            blit_from_read_buffer(self.fns(), cb, ctx_es3)
+        };
         if switch {
             was.restore();
+        }
+        if full_ok {
+            if let Some(c) = self.objects.color_buffers.get_mut(&win_cb) {
+                c.stale = false;
+            }
+        }
+        if let Some(c) = self.objects.contexts.get_mut(&win_ctx) {
+            c.needs_finish = true;
         }
         0
     }
@@ -383,7 +445,7 @@ impl Renderer {
         if image.is_null() {
             gfx_log!("[gex] gfxstream: no EGL image of a color buffer's texture: {:#x}", unsafe { eglGetError() });
         }
-        self.objects.color_buffers.insert(handle, ColorBuffer { tex, image, width, height, format, format_checked: framework != 0, fbo: 0, framework, yuv: Vec::new(), refs: 1, holds: 0 });
+        self.objects.color_buffers.insert(handle, ColorBuffer { tex, image, width, height, format, format_checked: framework != 0, fbo: 0, framework, yuv: Vec::new(), refs: 1, holds: 0, imaged: false, stale: false });
         handle
     }
 
@@ -425,33 +487,47 @@ impl Renderer {
             c.yuv = pixels[..need].to_vec();
             let rgba = super::yuv::to_rgba(fw, w, h, pixels).unwrap_or_default();
             let tex = c.tex;
-            self.with_root(|f| unsafe {
+            let ok = self.with_root(|f| unsafe {
                 let bound = int(f, gl::GL_TEXTURE_BINDING_2D);
                 let unpack = int(f, gl::GL_UNPACK_ALIGNMENT);
+                (f.glGetError)();
                 (f.glBindTexture)(gl::GL_TEXTURE_2D, tex);
                 (f.glPixelStorei)(gl::GL_UNPACK_ALIGNMENT, 1);
                 (f.glTexSubImage2D)(gl::GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+                let err = (f.glGetError)();
                 (f.glPixelStorei)(gl::GL_UNPACK_ALIGNMENT, unpack);
                 (f.glBindTexture)(gl::GL_TEXTURE_2D, bound as u32);
                 (f.glFlush)();
+                err == 0
             });
+            if ok == Some(true) {
+                if let Some(c) = self.objects.color_buffers.get_mut(&handle) {
+                    c.stale = false;
+                }
+            }
             let _ = (x, y, width, height, format, ty);
             return;
         }
         let display = self.display;
         let root = self.root;
-        let Some(c) = self.objects.color_buffers.get(&handle) else {
-            gfx_log!("[gex] gfxstream: rcUpdateColorBuffer: no color buffer {handle}");
-            return;
+        let (cw, ch, tex, old_image, c_format, format_checked, c_stale) = {
+            let Some(c) = self.objects.color_buffers.get(&handle) else {
+                gfx_log!("[gex] gfxstream: rcUpdateColorBuffer: no color buffer {handle}");
+                return;
+            };
+            (c.width, c.height, c.tex, c.image, c.format, c.format_checked, c.stale)
         };
+        let is_full_rect = x == 0 && y == 0 && width == cw as i32 && height == ch as i32;
+        if c_stale && !is_full_rect {
+            self.note_replay_divergence(format!("partial rcUpdateColorBuffer on stale color buffer {handle}"));
+        }
         let need = (width.max(0) as usize) * (height.max(0) as usize) * pixel_bytes(gl::unsized_format(format), ty) as usize;
         if pixels.len() < need {
             gfx_log!("[gex] gfxstream: rcUpdateColorBuffer: {} bytes for a {width}x{height} rectangle that takes {need}", pixels.len());
             return;
         }
-        let reformat = !c.format_checked && (ty != c.format.ty || format != c.format.format);
-        let (tex, cw, ch, old_image) = (c.tex, c.width, c.height, c.image);
-        let mut new = c.format;
+        let reformat = !format_checked && (ty != c_format.ty || format != c_format.format);
+        let mut new = c_format;
         if reformat {
             new = gl::color_buffer_format(format).unwrap_or_else(|| {
                 gfx_log!("[gex] gfxstream: a color buffer reformatted to an unknown format {format:#x}");
@@ -459,9 +535,10 @@ impl Renderer {
             });
             new.ty = ty;
         }
-        let image = self.with_root(|f| unsafe {
+        let res = self.with_root(|f| unsafe {
             let mut image = old_image;
             let bound = int(f, gl::GL_TEXTURE_BINDING_2D);
+            (f.glGetError)();
             if reformat {
                 (f.glBindTexture)(gl::GL_TEXTURE_2D, tex);
                 (f.glTexImage2D)(gl::GL_TEXTURE_2D, 0, format as i32, cw as i32, ch as i32, 0, new.format, new.ty, std::ptr::null());
@@ -472,18 +549,22 @@ impl Renderer {
             (f.glBindTexture)(gl::GL_TEXTURE_2D, tex);
             (f.glPixelStorei)(gl::GL_UNPACK_ALIGNMENT, 1);
             (f.glTexSubImage2D)(gl::GL_TEXTURE_2D, 0, x, y, width, height, gl::unsized_format(format), ty, pixels.as_ptr().cast());
+            let err = (f.glGetError)();
             (f.glPixelStorei)(gl::GL_UNPACK_ALIGNMENT, unpack);
             (f.glBindTexture)(gl::GL_TEXTURE_2D, bound as u32);
             (f.glFlush)();
-            image
+            (image, err == 0)
         });
         let c = self.objects.color_buffers.get_mut(&handle).unwrap();
         c.format_checked = true;
         if reformat {
             c.format = new;
-            if let Some(i) = image {
+            if let Some((i, _)) = res {
                 c.image = i;
             }
+        }
+        if is_full_rect && matches!(res, Some((_, true))) {
+            c.stale = false;
         }
     }
 
@@ -491,11 +572,16 @@ impl Renderer {
     /// buffer holds).
     pub fn read_color_buffer(&mut self, handle: u32, x: i32, y: i32, width: i32, height: i32, format: u32, ty: u32, len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
-        let Some(c) = self.objects.color_buffers.get(&handle) else {
-            gfx_log!("[gex] gfxstream: rcReadColorBuffer: no color buffer {handle}");
-            return out;
+        let (tex, mut fbo, c_stale) = {
+            let Some(c) = self.objects.color_buffers.get(&handle) else {
+                gfx_log!("[gex] gfxstream: rcReadColorBuffer: no color buffer {handle}");
+                return out;
+            };
+            (c.tex, c.fbo, c.stale)
         };
-        let (tex, mut fbo) = (c.tex, c.fbo);
+        if c_stale {
+            self.note_replay_divergence(format!("rcReadColorBuffer on stale color buffer {handle}"));
+        }
         let format = gl::unsized_format(format);
         let (w, h) = (width.max(0) as usize, height.max(0) as usize);
         self.with_root(|f| unsafe {
@@ -533,20 +619,26 @@ impl Renderer {
 
     /// `rcBindTexture` and `rcBindRenderbuffer`: the color buffer as the
     /// current context's bound 2D texture or renderbuffer.
-    pub fn bind_color_buffer(&self, handle: u32, renderbuffer: bool) {
-        let Some(c) = self.objects.color_buffers.get(&handle) else {
+    pub fn bind_color_buffer(&mut self, handle: u32, renderbuffer: bool) {
+        let Some(c) = self.objects.color_buffers.get_mut(&handle) else {
             gfx_log!("[gex] gfxstream: binding color buffer {handle}, which is not there");
             return;
         };
-        if c.image.is_null() || unsafe { eglGetCurrentContext() }.is_null() {
+        c.imaged = true;
+        let was_stale = c.stale;
+        let image = c.image;
+        if was_stale {
+            self.note_replay_divergence(format!("bind_color_buffer on stale color buffer {handle}"));
+        }
+        if image.is_null() || unsafe { eglGetCurrentContext() }.is_null() {
             return;
         }
         let f = self.fns();
         unsafe {
             if renderbuffer {
-                (f.glEGLImageTargetRenderbufferStorageOES)(gl::GL_RENDERBUFFER, c.image);
+                (f.glEGLImageTargetRenderbufferStorageOES)(gl::GL_RENDERBUFFER, image);
             } else {
-                (f.glEGLImageTargetTexture2DOES)(gl::GL_TEXTURE_2D, c.image);
+                (f.glEGLImageTargetTexture2DOES)(gl::GL_TEXTURE_2D, image);
             }
         }
     }
@@ -616,6 +708,44 @@ impl Renderer {
     }
 }
 
+/// Dry blit for a replay-skipped `flush_window`: mirrors `blit_from_read_buffer`'s
+/// exact GL object Gen/Delete sequence (including multisample extras), clears
+/// pending `glGetError()`, and calls `glFlush()` without copying pixels.
+fn dry_blit_from_read_buffer(f: &Fns, es3: bool) {
+    unsafe {
+        let mut tmp = 0;
+        (f.glGenTextures)(1, &mut tmp);
+        let read_binding = if es3 { gl::GL_READ_FRAMEBUFFER_BINDING } else { gl::GL_FRAMEBUFFER_BINDING };
+        let read_target = if es3 { gl::GL_READ_FRAMEBUFFER } else { gl::GL_FRAMEBUFFER };
+        let read = int(f, read_binding);
+        if read != 0 {
+            (f.glBindFramebuffer)(read_target, 0);
+        }
+        let samples = int(f, gl::GL_SAMPLE_BUFFERS);
+        let blits = es3 || int(f, gl::GL_MAJOR_VERSION) >= 3;
+        (f.glGetError)();
+        if blits {
+            let mut fbo = 0;
+            (f.glGenFramebuffers)(1, &mut fbo);
+            if samples > 0 {
+                let mut resolved = 0;
+                (f.glGenTextures)(1, &mut resolved);
+                let mut rfbo = 0;
+                (f.glGenFramebuffers)(1, &mut rfbo);
+                (f.glDeleteFramebuffers)(1, &rfbo);
+                (f.glDeleteTextures)(1, &resolved);
+            }
+            (f.glDeleteFramebuffers)(1, &fbo);
+        }
+        if read != 0 {
+            (f.glBindFramebuffer)(read_target, read as u32);
+        }
+        (f.glDeleteTextures)(1, &tmp);
+        (f.glFlush)();
+        (f.glGetError)();
+    }
+}
+
 /// `ColorBufferGl::blitFromCurrentReadBuffer`: the current read buffer into
 /// the color buffer, with the context current that drew it, through a
 /// texture of that context's made from the color buffer's EGL image, the
@@ -624,9 +754,11 @@ impl Renderer {
 /// `kTexImageEmulationVShaderSrcFlipped`): a window's first row is its
 /// bottom, a color buffer's its top, which is how the composer and the
 /// display take it. A multisampled buffer is resolved first, then turned.
-fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
+/// Returns `true` only when a full overwrite is verified (non-null image,
+/// read buffer is not `GL_NONE`, and `glGetError() == 0` after the blit).
+fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) -> bool {
     if cb.image.is_null() {
-        return;
+        return false;
     }
     unsafe {
         let tex = int(f, gl::GL_TEXTURE_BINDING_2D);
@@ -645,6 +777,11 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
         // A blit, which can turn it, needs OpenGL ES 3 of the host's context
         // (an ES 2 one asked of Mesa is a 3 that answers for 2).
         let blits = es3 || int(f, gl::GL_MAJOR_VERSION) >= 3;
+        let read_buf_ok = if blits {
+            (int(f, gl::GL_READ_BUFFER) as u32) != gl::GL_NONE
+        } else {
+            true
+        };
         (f.glGetError)();
         if blits {
             let draw = int(f, gl::GL_DRAW_FRAMEBUFFER_BINDING);
@@ -704,6 +841,7 @@ fn blit_from_read_buffer(f: &Fns, cb: &ColorBuffer, es3: bool) {
         (f.glFlush)();
         // A read buffer whose format the texture's does not match leaves an
         // error the guest must not see.
-        (f.glGetError)();
+        let err = (f.glGetError)();
+        read_buf_ok && err == 0
     }
 }

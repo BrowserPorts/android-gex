@@ -116,6 +116,39 @@ pub struct DisplaySize {
     pub dpi_y: i32,
 }
 
+/// Replay fast-path hints computed by pre-scanning a gfxstream journal.
+/// Hints are never trusted blindly: runtime `stale` and `imaged` checks prove
+/// exact equivalence and trigger automatic full-replay fallback on divergence.
+#[derive(Clone, Debug, Default)]
+pub struct ReplayFastPlan {
+    pub skip_compose: Vec<bool>,
+    pub skip_flush: Vec<bool>,
+}
+
+/// Summary counters returned when fast replay finishes without divergence.
+#[derive(Clone, Debug, Default)]
+pub struct ReplayFastSummary {
+    pub total_compose: u64,
+    pub skipped_compose: u64,
+    pub total_flush: u64,
+    pub skipped_flush: u64,
+    pub total_finish: u64,
+    pub elided_finish: u64,
+    pub sticky_contexts: usize,
+    pub imaged_cbs: usize,
+}
+
+struct ReplayFastState {
+    plan: ReplayFastPlan,
+    compose_idx: usize,
+    flush_idx: usize,
+    skipped_compose: u64,
+    skipped_flush: u64,
+    total_finish: u64,
+    elided_finish: u64,
+    diverged: Option<String>,
+}
+
 pub struct Renderer {
     display: EGLDisplay,
     egl_version: (EGLint, EGLint),
@@ -154,6 +187,8 @@ pub struct Renderer {
     /// Fence syncs (`EmulatedEglFenceSync`) by handle, from 1.
     fences: std::collections::HashMap<u64, Fence>,
     next_fence: u64,
+    /// Active only during fast snapshot replay; cleared before live resume.
+    replay_fast: Option<ReplayFastState>,
 }
 
 /// A fence sync and its references: one, and one more to be let go when it
@@ -273,6 +308,7 @@ impl Renderer {
             dma: None,
             fences: Default::default(),
             next_fence: 0,
+            replay_fast: None,
         })
     }
 
@@ -482,6 +518,25 @@ impl Thread {
         if let Ok(f) = gl::fns() {
             unsafe { (f.glFinish)() };
         }
+    }
+
+    /// Test helper: allocate+delete one texture name and read `glGetError()`
+    /// on this thread's current context so tests can assert post-restore parity.
+    pub fn probe_gen_and_error(&mut self) -> (u32, u32) {
+        if self.broken.is_some() || self.context == 0 {
+            return (0, 0);
+        }
+        self.rebind();
+        if let Ok(f) = gl::fns() {
+            unsafe {
+                let err = (f.glGetError)();
+                let mut tex = 0u32;
+                (f.glGenTextures)(1, &mut tex);
+                (f.glDeleteTextures)(1, &tex);
+                return (tex, err);
+            }
+        }
+        (0, 0)
     }
 
     /// Bytes from the guest; what the host answers, in order.
@@ -711,9 +766,13 @@ impl Thread {
                 r.set_window_color_buffer(v(0) as u32, v(1) as u32);
                 none
             }
-            "rcFlushWindowColorBuffer" => reply(&[], r.flush_window(v(0) as u32) as u32 as u64),
+            "rcFlushWindowColorBuffer" => {
+                let skip = r.next_flush_skip_hint();
+                reply(&[], r.flush_window_with_hint(v(0) as u32, skip) as u32 as u64)
+            }
             "rcFlushWindowColorBufferAsync" | "rcFlushWindowColorBufferAsyncWithFrameNumber" => {
-                r.flush_window(v(0) as u32);
+                let skip = r.next_flush_skip_hint();
+                r.flush_window_with_hint(v(0) as u32, skip);
                 none
             }
             "rcMakeCurrent" => {
@@ -726,7 +785,12 @@ impl Thread {
             }
             "rcCreateClientImage" => {
                 let owner = self.owner();
-                reply(&[], r.create_image(v(0) as u32, v(1) as u32, v(2) as u32, owner) as u64)
+                let ctx_arg = v(0) as u32;
+                r.mark_context_sticky(self.context);
+                if ctx_arg != 0 {
+                    r.mark_context_sticky(ctx_arg);
+                }
+                reply(&[], r.create_image(ctx_arg, v(1) as u32, v(2) as u32, owner) as u64)
             }
             "rcDestroyClientImage" => reply(&[], r.destroy_image(v(0) as u32) as u64),
             "rcCreateSyncKHR" => {
@@ -895,7 +959,8 @@ impl Thread {
                     Arg::In(d) => *d,
                     _ => &[],
                 };
-                let done = r.compose(buf, !call.name.ends_with("WithoutPost"));
+                let skip = r.next_compose_skip_hint();
+                let done = r.compose_with_hint(buf, !call.name.ends_with("WithoutPost"), skip);
                 if entry.answers() {
                     reply(&[], done as u64)
                 } else {
@@ -903,10 +968,12 @@ impl Thread {
                 }
             }
             "rcBindTexture" => {
+                r.mark_context_sticky(self.context);
                 r.bind_color_buffer(v(0) as u32, false);
                 none
             }
             "rcBindRenderbuffer" => {
+                r.mark_context_sticky(self.context);
                 r.bind_color_buffer(v(0) as u32, true);
                 none
             }
@@ -1140,6 +1207,189 @@ impl Renderer {
                 }
             }
         }
+        h
+    }
+
+    /// Enable runtime-verified fast replay with pre-scanned skip hints.
+    pub fn begin_replay_fast(&mut self, plan: ReplayFastPlan) {
+        self.replay_fast = Some(ReplayFastState {
+            plan,
+            compose_idx: 0,
+            flush_idx: 0,
+            skipped_compose: 0,
+            skipped_flush: 0,
+            total_finish: 0,
+            elided_finish: 0,
+            diverged: None,
+        });
+    }
+
+    /// End fast replay, clear all fast/stale/finish flags before going live,
+    /// and verify that no stale read occurred and no live color buffer remains stale.
+    pub fn finish_replay_fast(&mut self) -> Result<ReplayFastSummary, String> {
+        let Some(rf) = self.replay_fast.take() else {
+            return Ok(ReplayFastSummary::default());
+        };
+        let mut stale_cbs: Vec<u32> = Vec::new();
+        let mut imaged_cbs = 0usize;
+        for (&h, cb) in self.objects.color_buffers.iter_mut() {
+            if cb.stale {
+                stale_cbs.push(h);
+                cb.stale = false;
+            }
+            if cb.imaged {
+                imaged_cbs += 1;
+            }
+        }
+        let mut sticky_contexts = 0usize;
+        for ctx in self.objects.contexts.values_mut() {
+            if ctx.sticky_finish {
+                sticky_contexts += 1;
+            }
+            ctx.needs_finish = false;
+        }
+        if let Some(reason) = rf.diverged {
+            return Err(reason);
+        }
+        if !stale_cbs.is_empty() {
+            stale_cbs.sort_unstable();
+            return Err(format!("live color buffers still stale at end of replay: {stale_cbs:?}"));
+        }
+        Ok(ReplayFastSummary {
+            total_compose: rf.compose_idx as u64,
+            skipped_compose: rf.skipped_compose,
+            total_flush: rf.flush_idx as u64,
+            skipped_flush: rf.skipped_flush,
+            total_finish: rf.total_finish,
+            elided_finish: rf.elided_finish,
+            sticky_contexts,
+            imaged_cbs,
+        })
+    }
+
+    pub(super) fn next_compose_skip_hint(&mut self) -> bool {
+        let Some(rf) = self.replay_fast.as_mut() else {
+            return false;
+        };
+        let idx = rf.compose_idx;
+        rf.compose_idx += 1;
+        rf.plan.skip_compose.get(idx).copied().unwrap_or(false)
+    }
+
+    pub(super) fn next_flush_skip_hint(&mut self) -> bool {
+        let Some(rf) = self.replay_fast.as_mut() else {
+            return false;
+        };
+        let idx = rf.flush_idx;
+        rf.flush_idx += 1;
+        rf.plan.skip_flush.get(idx).copied().unwrap_or(false)
+    }
+
+    pub(super) fn note_skipped_compose(&mut self) {
+        if let Some(rf) = self.replay_fast.as_mut() {
+            rf.skipped_compose += 1;
+        }
+    }
+
+    pub(super) fn note_skipped_flush(&mut self) {
+        if let Some(rf) = self.replay_fast.as_mut() {
+            rf.skipped_flush += 1;
+        }
+    }
+
+    pub(super) fn note_replay_divergence(&mut self, msg: String) {
+        if let Some(rf) = self.replay_fast.as_mut() {
+            if rf.diverged.is_none() {
+                rf.diverged = Some(msg);
+            }
+        }
+    }
+
+    pub(super) fn mark_context_sticky(&mut self, ctx_handle: u32) {
+        if ctx_handle == 0 {
+            return;
+        }
+        if let Some(c) = self.objects.contexts.get_mut(&ctx_handle) {
+            c.sticky_finish = true;
+        }
+    }
+
+    pub(super) fn check_finish_round_trip(&mut self, ctx_handle: u32) -> (bool, bool) {
+        let Some(rf) = self.replay_fast.as_mut() else {
+            return (false, true);
+        };
+        rf.total_finish += 1;
+        let need_real = self
+            .objects
+            .contexts
+            .get(&ctx_handle)
+            .map(|c| c.needs_finish || c.sticky_finish)
+            .unwrap_or(true);
+        if !need_real {
+            rf.elided_finish += 1;
+        }
+        (true, need_real)
+    }
+
+    pub(super) fn note_finish_completed(&mut self, ctx_handle: u32) {
+        if let Some(c) = self.objects.contexts.get_mut(&ctx_handle) {
+            if !c.sticky_finish {
+                c.needs_finish = false;
+            }
+        }
+    }
+
+    /// Extended FNV-1a digest combining [`Self::state_digest`] with windows,
+    /// contexts, fences, syncs, displays, and root GL error for regression tests.
+    pub fn extended_state_digest(&mut self) -> u64 {
+        let mut h = self.state_digest();
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut wins: Vec<u32> = self.objects.windows.keys().copied().collect();
+        wins.sort_unstable();
+        mix(&mut h, &(wins.len() as u64).to_le_bytes());
+        for id in wins {
+            if let Some(w) = self.objects.windows.get(&id) {
+                mix(&mut h, &id.to_le_bytes());
+                mix(&mut h, &w.width.to_le_bytes());
+                mix(&mut h, &w.height.to_le_bytes());
+                mix(&mut h, &w.color_buffer.to_le_bytes());
+                mix(&mut h, &w.draw_context.to_le_bytes());
+                mix(&mut h, &w.read_context.to_le_bytes());
+            }
+        }
+        let mut ctxs: Vec<u32> = self.objects.contexts.keys().copied().collect();
+        ctxs.sort_unstable();
+        mix(&mut h, &(ctxs.len() as u64).to_le_bytes());
+        for id in ctxs {
+            if let Some(c) = self.objects.contexts.get(&id) {
+                mix(&mut h, &id.to_le_bytes());
+                mix(&mut h, &c.version.to_le_bytes());
+                mix(&mut h, &[c.shared as u8]);
+            }
+        }
+        let mut fids: Vec<u64> = self.fences.keys().copied().collect();
+        fids.sort_unstable();
+        mix(&mut h, &(fids.len() as u64).to_le_bytes());
+        for id in fids {
+            if let Some(f) = self.fences.get(&id) {
+                mix(&mut h, &id.to_le_bytes());
+                mix(&mut h, &f.refs.to_le_bytes());
+                mix(&mut h, &[f.destroy_when_signaled as u8]);
+            }
+        }
+        let mut sids: Vec<u64> = self.syncs.keys().copied().collect();
+        sids.sort_unstable();
+        mix(&mut h, &(sids.len() as u64).to_le_bytes());
+        for id in sids {
+            mix(&mut h, &id.to_le_bytes());
+        }
+        let root_err = self.with_root(|f| unsafe { (f.glGetError)() }).unwrap_or(0);
+        mix(&mut h, &root_err.to_le_bytes());
         h
     }
 
