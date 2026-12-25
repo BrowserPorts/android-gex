@@ -19,28 +19,95 @@ export const HEAD = 64;
 export const DATA = 16;
 /** pagefs.rs CHUNK, and room for the request's header and two paths. */
 export const SLOT = DATA + (128 << 10) + (16 << 10);
+/** Per-slot owner IDs stored after the slot array (1 Int32 per slot). */
+export const OWNER_BASE = HEAD + SLOTS * SLOT;
+export const HOST_GONE = 2; // ctl[2]: 0 = alive, 1 = host stopped/crashed
 export const FREE = 0, CLAIMED = 1, ASKED = 2, TAKEN = 3, DONE = 4;
 const EIO = 5;
 
 /** The control buffer the page makes and every Worker gets. */
 export function makePageFsControl() {
-  return new SharedArrayBuffer(HEAD + SLOTS * SLOT);
+  return new SharedArrayBuffer(OWNER_BASE + SLOTS * 4);
+}
+
+/** Signal all waiting PageFs callers that the PageFs host has stopped or crashed. */
+export function markPageFsDead(control) {
+  const sab = control?.ctl ?? control;
+  if (!sab || sab.byteLength < HEAD) return;
+  const i32 = new Int32Array(sab);
+  Atomics.store(i32, HOST_GONE, 1);
+  Atomics.add(i32, 1, 1);
+  Atomics.notify(i32, 1);
+  for (let s = 0; s < SLOTS; s++) {
+    Atomics.notify(i32, (HEAD + s * SLOT) / 4);
+  }
 }
 
 let ctl = null;
 let raw = null;
-/** A Worker's side: `c` is `{ ctl: SharedArrayBuffer }`. */
+let myOwnerId = 0;
+/** A Worker's side: `c` is `{ ctl: SharedArrayBuffer, ownerId?: number }`. */
 export function setPageFs(c) {
-  if (!c?.ctl || ctl) return;
-  ctl = new Int32Array(c.ctl);
-  raw = new Uint8Array(c.ctl);
+  if (!c?.ctl) return;
+  if (!ctl) {
+    ctl = new Int32Array(c.ctl);
+    raw = new Uint8Array(c.ctl);
+  }
+  const id = (c.ownerId | 0);
+  if (id > 0) myOwnerId = id;
+}
+
+/** Reclaim any PageFs slots held by a terminated or crashed Worker (`ownerId`). */
+export function recoverPageFsOwner(control, ownerId) {
+  const sab = control?.ctl ?? control;
+  const id = ownerId | 0;
+  if (!sab || id <= 0 || sab.byteLength < OWNER_BASE + SLOTS * 4) return;
+  const i32 = new Int32Array(sab);
+  const ownerBaseI32 = OWNER_BASE / 4;
+  for (let s = 0; s < SLOTS; s++) {
+    if (Atomics.load(i32, ownerBaseI32 + s) !== id) continue;
+    const base = (HEAD + s * SLOT) / 4;
+    const st = Atomics.load(i32, base);
+    if (st === FREE) {
+      // Worker died between claiming the owner word and setting CLAIMED, or after freeing state.
+      if (Atomics.compareExchange(i32, ownerBaseI32 + s, id, 0) === id) {
+        Atomics.add(i32, 1, 1);
+        Atomics.notify(i32, 1);
+      }
+    } else if (st === CLAIMED || st === DONE) {
+      if (Atomics.compareExchange(i32, base, st, FREE) === st) {
+        Atomics.compareExchange(i32, ownerBaseI32 + s, id, 0);
+        Atomics.add(i32, 1, 1);
+        Atomics.notify(i32, 1);
+      }
+    } else if (st === ASKED || st === TAKEN) {
+      // Mark slot with negative tombstone so PageFsHost.#answer frees it on completion.
+      Atomics.compareExchange(i32, ownerBaseI32 + s, id, -id);
+      // Re-check in case #answer already transitioned to DONE concurrently.
+      if (Atomics.load(i32, base) === DONE && Atomics.compareExchange(i32, base, DONE, FREE) === DONE) {
+        Atomics.compareExchange(i32, ownerBaseI32 + s, -id, 0);
+        Atomics.add(i32, 1, 1);
+        Atomics.notify(i32, 1);
+      }
+    }
+  }
 }
 
 function claim() {
+  const ownerBaseI32 = OWNER_BASE / 4;
+  const hasOwners = ctl.byteLength >= OWNER_BASE + SLOTS * 4;
+  const trackOwner = hasOwners && myOwnerId > 0;
   for (;;) {
+    if (Atomics.load(ctl, HOST_GONE) !== 0) return -1;
     const freed = Atomics.load(ctl, 1);
     for (let i = 0; i < SLOTS; i++) {
-      if (Atomics.compareExchange(ctl, (HEAD + i * SLOT) / 4, FREE, CLAIMED) === FREE) return i;
+      if (trackOwner) {
+        if (Atomics.compareExchange(ctl, ownerBaseI32 + i, 0, myOwnerId) !== 0) continue;
+        if (Atomics.compareExchange(ctl, (HEAD + i * SLOT) / 4, FREE, CLAIMED) === FREE) return i;
+        Atomics.compareExchange(ctl, ownerBaseI32 + i, myOwnerId, 0);
+      } else {
+        if (Atomics.compareExchange(ctl, (HEAD + i * SLOT) / 4, FREE, CLAIMED) === FREE) return i;
+      }
     }
     Atomics.wait(ctl, 1, freed, 1000);
   }
@@ -52,11 +119,13 @@ export function pageFs(memory) {
     req >>>= 0; reqLen >>>= 0; out >>>= 0; cap >>>= 0;
     // No page filesystem here (a check's kernel; a page that never
     // mounted), or a thread that cannot wait (the page's own).
-    if (!ctl || globalThis.document || reqLen > SLOT - DATA) return -EIO;
+    if (!ctl || globalThis.document || reqLen > SLOT - DATA || Atomics.load(ctl, HOST_GONE) !== 0) return -EIO;
     let s;
     try { s = claim(); } catch { return -EIO; }
+    if (s < 0) return -EIO;
     const base = (HEAD + s * SLOT) / 4;
     const at = HEAD + s * SLOT + DATA;
+    const hasOwners = ctl.byteLength >= OWNER_BASE + SLOTS * 4;
     raw.set(new Uint8Array(memory.buffer, req, reqLen), at);
     ctl[base + 1] = -EIO;
     ctl[base + 2] = reqLen;
@@ -64,15 +133,28 @@ export function pageFs(memory) {
     Atomics.store(ctl, base, ASKED);
     Atomics.add(ctl, 0, 1);
     Atomics.notify(ctl, 0);
+    let aborted = false;
     for (;;) {
       const st = Atomics.load(ctl, base);
       if (st === DONE) break;
-      Atomics.wait(ctl, base, st, 5000);
+      if (Atomics.load(ctl, HOST_GONE) !== 0) {
+        aborted = true;
+        break;
+      }
+      Atomics.wait(ctl, base, st, 1000);
+    }
+    if (aborted) {
+      Atomics.store(ctl, base, FREE);
+      if (hasOwners) Atomics.store(ctl, OWNER_BASE / 4 + s, 0);
+      Atomics.add(ctl, 1, 1);
+      Atomics.notify(ctl, 1);
+      return -EIO;
     }
     const r = ctl[base + 1];
     const n = Math.min(ctl[base + 3] >>> 0, cap);
     if (n > 0) new Uint8Array(memory.buffer, out, n).set(raw.subarray(at, at + n));
     Atomics.store(ctl, base, FREE);
+    if (hasOwners) Atomics.store(ctl, OWNER_BASE / 4 + s, 0);
     Atomics.add(ctl, 1, 1);
     Atomics.notify(ctl, 1);
     return r;

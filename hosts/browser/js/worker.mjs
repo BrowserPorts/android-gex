@@ -302,9 +302,17 @@ function markConsole() {
       .map((x) => (typeof x === 'string' ? x : x?.stack || String(x)))
       .join(' ');
     if (text.includes('\n')) {
-      for (const line of text.split('\n')) realError('[gex-console-error]', line);
+      for (const line of text.split('\n')) {
+        realError('[gex-console-error]', line);
+        if (forwardKmsgPort && (line.includes('[kmsg]') || line.includes('[gex'))) {
+          try { forwardKmsgPort.post({ kind: 'output', fd: 2, text: line + '\n', noAck: true }); } catch {}
+        }
+      }
     } else {
       realError('[gex-console-error]', ...a);
+      if (forwardKmsgPort && (text.includes('[kmsg]') || text.includes('[gex'))) {
+        try { forwardKmsgPort.post({ kind: 'output', fd: 2, text: text + '\n', noAck: true }); } catch {}
+      }
     }
   };
   // And the other levels, under Node, to the fds the parent's console
@@ -424,6 +432,7 @@ let recyclable = true;
 /// the spare waits for it, or the wait it answers. `thread` null: let go.
 let spareGot = null;
 let spareWaiter = null;
+let pendingModuleStore = null;
 
 // Standard input, as it arrives. A guest read that finds nothing asks the
 // host and waits here; `readStdin` below is what the run loop awaits.
@@ -442,8 +451,20 @@ let winsize = () => {};
 // rejected promise nobody holds, and a Worker that rejects on the way in looks
 // exactly like one that is busy.
 const dispatch = (msg) => {
+  // A sibling's lazily-created moduleStore SAB broadcast by the host.
+  if (msg?.kind === 'moduleStore') {
+    if (msg.sab) {
+      pendingModuleStore = msg.sab;
+      workerGex?.adoptModuleStore?.(msg.sab);
+    }
+    return;
+  }
   // A spare's thread, or its letting go (`spareGot`): never a start.
   if (msg?.kind === 'spareGo') {
+    if (msg.thread?.moduleStore) {
+      pendingModuleStore = msg.thread.moduleStore;
+      workerGex?.adoptModuleStore?.(msg.thread.moduleStore);
+    }
     if (spareWaiter) spareWaiter(msg.thread ?? null);
     else spareGot = msg;
     spareWaiter = null;
@@ -457,6 +478,7 @@ const dispatch = (msg) => {
     preattached = null;
     spareGot = null;
     spareWaiter = null;
+    pendingModuleStore = null;
     stdinWaiter = null;
     lflag = () => 0;
     winsize = () => {};
@@ -549,9 +571,26 @@ function closureModules(n) {
  * global kernel is instantiated for it here on the kernel spec's spare
  * memories, so this makes no memory of its own.
  */
+let heldOwnerLock = 0;
+function holdOwnerLock(id) {
+  const n = id | 0;
+  if (n <= 0 || heldOwnerLock === n || typeof navigator === 'undefined' || !navigator.locks?.request) {
+    return Promise.resolve();
+  }
+  heldOwnerLock = n;
+  return new Promise((acquired) => {
+    navigator.locks.request(`gex-owner-${n}`, () => {
+      acquired();
+      return new Promise(() => {});
+    }).catch(() => acquired());
+  });
+}
+
 async function endUnstarted(msg) {
   const spec = msg.kernel, pid = msg.child?.pid ?? msg.pid;
   if (!spec?.module || !spec.memory || !pid || !spec.spare) return;
+  if (msg.gfxOwnerId) await holdOwnerLock(msg.gfxOwnerId);
+  if (msg.pageFs) setPageFs(msg.gfxOwnerId ? { ...msg.pageFs, ownerId: msg.gfxOwnerId } : msg.pageFs);
   const mod = spec.module instanceof WebAssembly.Module ? spec.module : await WebAssembly.compile(spec.module);
   const inst = await WebAssembly.instantiate(mod, {
     env: { memory: spec.memory, ...processMemories(spec.spare.m32, false, spec.spare), lazy_fetch: lazyFetch(spec.memory), block_io: blockIo(spec.memory), page_fs: pageFs(spec.memory) },
@@ -565,7 +604,7 @@ async function endUnstarted(msg) {
   k.k_vport_forget?.(pid);
   if (k.k_vport_pop_dead && msg.vportChannel) {
     const { VportProxy } = await import('./vport-bridge.mjs');
-    const vp = new VportProxy(msg.vportChannel);
+    const vp = new VportProxy(msg.vportChannel, msg.gfxOwnerId);
     for (let h = k.k_vport_pop_dead() >>> 0; h !== 0; h = k.k_vport_pop_dead() >>> 0) {
       vp.close(h);
     }
@@ -721,6 +760,7 @@ async function handle(msg) {
   workerOptions(msg);
   // Mark this Worker's console errors (module-scope helper so it never captures
   // `handle`'s `gex`/`msg` context across Worker reuse).
+  if (msg.forwardKmsg) forwardKmsgPort = port;
   markConsole();
   // Everything the guest writes goes back to whoever started this, posted
   // rather than accumulated so a long run says what it is doing as it runs.
@@ -1111,8 +1151,12 @@ async function handle(msg) {
   if (msg.fill) setFill(msg.fill);
   // The page's cache of lazy files (app.js `lazyCache`, lazy-cache.mjs).
   if (msg.lazyCache) setLazyCache(msg.lazyCache);
+  // Hold this Worker's exclusive Web Lock before touching shared SAB channels
+  // so host-side terminate recovery waits until the browser actually tears down
+  // this thread.
+  if (msg.gfxOwnerId) await holdOwnerLock(msg.gfxOwnerId);
   // The directories the page serves (runtime fs.mount, page-fs.mjs).
-  if (msg.pageFs) setPageFs(msg.pageFs);
+  if (msg.pageFs) setPageFs(msg.gfxOwnerId ? { ...msg.pageFs, ownerId: msg.gfxOwnerId } : msg.pageFs);
   // A rest bundle's files among the lazy ones (lazy-fetch.mjs `lazyReady`).
   // Its decoder now: a runtime the pool made ahead for an exec'd child
   // started its kernel before this message said so, and found none needed.
@@ -1170,7 +1214,7 @@ async function handle(msg) {
       memory: msg.memory ?? cowMem ?? msg.recycledMemory ?? null,
       ownsMemory: msg.hostAllocMem ? false : (msg.hibMain ? !!msg.ownsMemory : (!msg.memory && !msg.recycledMemory)),
       memoryId: msg.hibMain ? msg.memoryId : cowMemId,
-      moduleStore: msg.moduleStore ?? null,
+      moduleStore: msg.moduleStore ?? pendingModuleStore ?? null,
       sharedColdStore: msg.sharedColdStore ?? null,
       shared: !!msg.shared,
       modules: new Map(pooled),
@@ -1261,7 +1305,7 @@ async function handle(msg) {
   }
   if (msg.vportChannel && msg.vportMask) {
     const { VportProxy } = await bridge('vports');
-    gex.useVports(new VportProxy(msg.vportChannel), msg.vportMask);
+    gex.useVports(new VportProxy(msg.vportChannel, msg.gfxOwnerId), msg.vportMask);
   }
   // The Wayland compositor: this process's window into the scene arena the
   // compositor worker draws from. `useWl` sets the flag `gex_set_wl` reads at
@@ -1745,9 +1789,14 @@ async function handle(msg) {
     // `host.mjs` can always release fork snapshots when the last Worker of a
     // process exits (even on `threadGone`, crash, or `terminate()`), and so
     // `GEX_MEM_CENSUS_SECS` can attribute Linux `smaps` entries by pid.
-    if (addon?.memBase) {
-      const reportStore = (sab) => {
-        if (!sab) return;
+    // Notify host whenever this Worker creates a moduleStore so live siblings,
+    // spares, and hibernated threads of the same process adopt it immediately.
+    const reportStore = (sab) => {
+      if (!sab) return;
+      try {
+        port.post({ kind: 'moduleStore', sab, execGen: ex.gex_exec_gen?.() ?? 0 });
+      } catch {}
+      if (addon?.memBase) {
         try {
           const lo = addon.memBase(new Uint8Array(sab, 0, Math.min(4096, sab.byteLength)));
           const maxB = BigInt(sab.maxByteLength || sab.byteLength);
@@ -1756,9 +1805,11 @@ async function handle(msg) {
             port.post({ kind: 'storeRange', pid: myPid, lo, hi: lo + maxB });
           }
         } catch {}
-      };
-      gex.onModuleStore = reportStore;
-      if (!asThread && !msg.hibernateResume && msg.moduleStore) reportStore(msg.moduleStore);
+      }
+    };
+    gex.onModuleStore = reportStore;
+    if (!asThread && !msg.hibernateResume && (msg.moduleStore ?? pendingModuleStore)) {
+      reportStore(msg.moduleStore ?? pendingModuleStore);
     }
     if (((!asThread && !msg.hibernateResume) || msg.memoryRestored) && addon?.memBase && gex.memory) {
       try {
@@ -2207,5 +2258,14 @@ if (handed && !carry) handle(handed);
 // Not a top-level await, which a bundler's classic-script Worker cannot
 // hold; a failure is thrown again outside the promise, so the Worker's
 // `error` event still reports it.
+let forwardKmsgPort = null;
+if (typeof self !== 'undefined') {
+  self.addEventListener('error', (ev) => {
+    console.error(`[gex-worker-err] ${ev?.message ?? ev} at ${ev?.filename ?? '?'}:${ev?.lineno ?? '?'}:${ev?.colno ?? '?'} ${ev?.error?.stack ?? ''}`);
+  });
+  self.addEventListener('unhandledrejection', (ev) => {
+    console.error(`[gex-worker-rej] ${ev?.reason?.stack ?? ev?.reason ?? ev}`);
+  });
+}
 if ((SP_CODE && single.on)) registerWorkerMain(workerMain);
 else channel().then(workerMain).catch((e) => setTimeout(() => { throw e; }));

@@ -1,0 +1,1080 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Android 17 · Browser Runtime</title>
+<!-- serve.mjs answers with this page at / too, where ./boot.mjs would be the repository root's. -->
+<base href="/tools/browser-android/">
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --raised: #181f2e;
+    --line: #252e42;
+    --line-strong: #3a4763;
+    --text: #e6eaf2;
+    --muted: #93a0b8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --bad: #fb7185;
+    --info: #22d3ee;
+    --sans: "Avenir Next", Avenir, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    /* The guest display, set from the boot configuration. */
+    --w: 1080;
+    --h: 1920;
+    --bezel: 12px;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(460px, 36vw, 540px);
+    grid-template-rows: minmax(0, 1fr);
+    height: 100vh;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 var(--sans);
+  }
+
+  button, input { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--info); outline-offset: 1px; }
+
+  button {
+    height: 32px;
+    padding: 0 14px;
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    background: var(--raised);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { border-color: var(--ok); background: var(--ok); color: #06281c; }
+  button.primary:hover:not(:disabled) { border-color: #6ee7b7; background: #6ee7b7; }
+  button.primary.stop { border-color: var(--bad); background: transparent; color: var(--bad); }
+  button.primary.stop:hover:not(:disabled) { border-color: var(--bad); background: rgb(251 113 133 / .12); }
+
+  input[type="text"], input[type="search"], input[type="number"] {
+    height: 32px;
+    min-width: 0;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    font: 12px var(--mono);
+  }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  input:disabled { opacity: .55; }
+
+  /* Phone. The slot is what 100vh leaves after the strips (72px in all), and
+     the bezel takes 24px of that: the screen is at most 100vh - 96px. */
+  .stage {
+    display: grid;
+    grid-template-rows: 24px minmax(0, 1fr) 24px;
+    gap: 4px;
+    min-width: 0;
+    padding: 8px;
+  }
+  .strip {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    color: var(--muted);
+    font: 12px var(--mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .slot {
+    display: grid;
+    place-items: center;
+    min-height: 0;
+    container-type: size;
+  }
+  .phone {
+    padding: var(--bezel);
+    border-radius: 26px;
+    background: linear-gradient(160deg, #262d3b, #141924 38%, #10141d 62%, #202735);
+    box-shadow: 0 0 0 1px #343e54, inset 0 0 0 1px rgb(0 0 0 / .55), 0 18px 48px rgb(0 0 0 / .5);
+  }
+  .screen {
+    position: relative;
+    width: min(calc(100cqw - 2 * var(--bezel)), calc((100cqh - 2 * var(--bezel)) * var(--w) / var(--h)));
+    max-height: calc(100vh - 96px);
+    aspect-ratio: var(--w) / var(--h);
+    overflow: hidden;
+    border-radius: 14px;
+    background: #000;
+  }
+  #screen { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+  .overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 24px;
+    background: rgb(11 14 20 / .8);
+    text-align: center;
+  }
+  .overlay strong { font-size: 18px; font-weight: 600; }
+  .overlay p {
+    display: -webkit-box;
+    max-width: 34ch;
+    margin: 0;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 6;
+  }
+  .spinner {
+    width: 26px;
+    height: 26px;
+    margin-bottom: 6px;
+    border: 2px solid var(--line-strong);
+    border-top-color: var(--ok);
+    border-radius: 50%;
+    animation: spin 1.1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(1turn); } }
+
+  /* Inspector */
+  .inspector {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    border-left: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .bar > div { flex: 1; min-width: 0; }
+  .bar h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; line-height: 1.25; }
+  .bar .sub { display: flex; align-items: center; gap: 10px; }
+  .bar button.primary { min-width: 84px; }
+  .pill {
+    --tone: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 1px 9px 1px 7px;
+    border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--tone) 10%, transparent);
+    color: var(--tone);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .pill::before { width: 6px; height: 6px; border-radius: 50%; background: currentColor; content: ""; }
+  .pill[data-tone="ok"] { --tone: var(--ok); }
+  .pill[data-tone="warn"] { --tone: var(--warn); }
+  .pill[data-tone="bad"] { --tone: var(--bad); }
+  #uptime { color: var(--muted); font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+
+  .error {
+    display: flex;
+    gap: 10px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--line);
+    background: rgb(251 113 133 / .08);
+    color: var(--bad);
+    font: 12px/1.5 var(--mono);
+  }
+  .error pre {
+    flex: 1;
+    max-height: 84px;
+    margin: 0;
+    overflow: auto;
+    font: inherit;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    margin: 0;
+    border-bottom: 1px solid var(--line);
+    background: var(--line);
+  }
+  .metrics > div { min-width: 0; padding: 9px 12px 10px; background: var(--panel); }
+  .metrics dt { color: var(--muted); font-size: 12px; }
+  .metrics dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .metrics .value { font: 600 17px/1.5 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+  .metrics .note { color: var(--muted); font-size: 12px; }
+  .metrics #m-phase, .metrics #m-logs { font-size: 14px; line-height: 25.5px; }
+  .metrics .meter { position: relative; height: 3px; margin: 2px 0 5px; overflow: visible; border-radius: 2px; background: var(--line); }
+  .meter i { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: inherit; background: var(--ok); }
+  .meter i[data-tone="warn"] { background: var(--warn); }
+  .meter i[data-tone="bad"] { background: var(--bad); }
+  .meter b { position: absolute; top: -2px; width: 1px; height: 7px; background: var(--muted); }
+
+  .milestones {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: 0;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    list-style: none;
+  }
+  .milestones li {
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    color: var(--muted);
+    font: 11px/1.5 var(--mono);
+    transition: color .3s, border-color .3s, background-color .3s, box-shadow .3s;
+  }
+  .milestones li.done {
+    border-color: rgb(52 211 153 / .5);
+    background: rgb(52 211 153 / .1);
+    box-shadow: 0 0 10px rgb(52 211 153 / .2);
+    color: var(--ok);
+  }
+
+  .console { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+  .tabs { display: flex; gap: 2px; padding: 6px 12px 0; }
+  .tabs button {
+    padding: 0 10px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: none;
+    color: var(--muted);
+    font: 600 12px var(--mono);
+  }
+  .tabs button[aria-selected="true"] { border-bottom-color: var(--info); color: var(--text); }
+  .tabs span { margin-left: 4px; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+  .tools, .send { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); }
+  .tools input[type="search"], .send input { flex: 1; }
+  .tools label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; cursor: pointer; }
+  .tools input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--info); }
+  .tools button { padding: 0 12px; font-size: 12px; }
+
+  #log {
+    flex: 1;
+    min-height: 0;
+    padding: 8px 12px;
+    overflow: auto;
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+    font: 11.5px/1.5 var(--mono);
+    overscroll-behavior: contain;
+  }
+  #log:focus-visible { outline-offset: -2px; }
+  #log:empty::before { color: var(--muted); content: attr(data-empty); }
+  #log div { min-height: 1.5em; overflow-wrap: anywhere; white-space: pre-wrap; }
+  #log .bad { color: var(--bad); }
+  #log .warn { color: var(--warn); }
+  #log .info { color: var(--info); }
+  #log .dim { color: var(--muted); }
+
+  /* Settings */
+  dialog {
+    width: min(480px, calc(100vw - 32px));
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--text);
+    box-shadow: 0 24px 64px rgb(0 0 0 / .6);
+  }
+  dialog::backdrop { background: rgb(5 7 11 / .7); }
+  dialog header { display: flex; align-items: center; justify-content: space-between; padding: 12px 12px 12px 20px; border-bottom: 1px solid var(--line); }
+  dialog h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  dialog .close { width: 32px; padding: 0; border-color: transparent; background: none; font-size: 18px; line-height: 1; }
+  dialog .fields { display: grid; gap: 12px; padding: 20px; }
+  dialog .fields label { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  dialog .fields input { width: 104px; font-size: 13px; }
+  dialog .fields p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+  dialog .fields p.invalid { color: var(--bad); }
+  dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 0 20px 20px; }
+
+  @media (max-width: 900px) {
+    html, body { height: auto; }
+    body { display: block; overflow: auto; }
+    .slot { height: min(calc(100vh - 72px), calc((100vw - 16px - 2 * var(--bezel)) * var(--h) / var(--w) + 2 * var(--bezel))); }
+    .stage { grid-template-rows: 24px auto 24px; }
+    .inspector { border-top: 1px solid var(--line); border-left: 0; }
+    .console { height: 80vh; }
+  }
+  @media (max-width: 480px) {
+    .bar { flex-wrap: wrap; }
+    .bar > div { flex-basis: 100%; }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner { animation: none; }
+    .milestones li { transition: none; }
+  }
+</style>
+</head>
+<body>
+
+<main class="stage">
+  <div class="strip"><span id="resolution">1080×1920 · WebGL2 ES 3.0</span></div>
+  <div class="slot">
+    <div class="phone">
+      <div class="screen">
+        <canvas id="screen" width="1080" height="1920" role="img" aria-label="Android display"></canvas>
+        <div class="overlay" id="overlay">
+          <div class="spinner" id="spinner" hidden></div>
+          <strong id="overlay-phase">Idle</strong>
+          <p id="overlay-detail">Press Boot to start Android 17.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="strip"><span id="frames">0 frames</span><span id="fps">– fps</span></div>
+</main>
+
+<aside class="inspector" aria-label="Runtime inspector">
+  <header class="bar">
+    <div>
+      <h1>Android 17 · Browser Runtime</h1>
+      <div class="sub">
+        <span class="pill" id="pill" role="status">Idle</span>
+        <span id="uptime" title="Time since Boot">00:00</span>
+      </div>
+    </div>
+    <button type="button" id="open-settings">Settings</button>
+    <button type="button" id="power" class="primary">Boot</button>
+  </header>
+
+  <div class="error" id="error" hidden>
+    <pre id="error-text" role="alert"></pre>
+    <span id="error-count"></span>
+  </div>
+
+  <dl class="metrics">
+    <div id="m-mem">
+      <dt>memory64</dt>
+      <dd class="value" id="m-mem-value">–</dd>
+      <dd class="meter"><i id="m-mem-fill"></i><b id="m-mem-soft" title="Soft cap"></b></dd>
+      <dd class="note" id="m-mem-note"></dd>
+    </div>
+    <div>
+      <dt>Processes</dt>
+      <dd class="value" id="m-procs">–</dd>
+      <dd class="note" id="m-procs-note"></dd>
+    </div>
+    <div>
+      <dt>Workers</dt>
+      <dd class="value" id="m-workers">–</dd>
+      <dd class="note" id="m-workers-note"></dd>
+    </div>
+    <div>
+      <dt>GPU Frames</dt>
+      <dd class="value" id="m-frames">0</dd>
+      <dd class="note" title="WebGL2 OffscreenCanvas">WebGL2 OffscreenCanvas</dd>
+    </div>
+    <div>
+      <dt>Boot Phase</dt>
+      <dd class="value" id="m-phase">Idle</dd>
+      <dd class="note" id="m-phase-note"></dd>
+    </div>
+    <div id="m-logs-card">
+      <dt>Logs</dt>
+      <dd class="value" id="m-logs">0 / 0</dd>
+      <dd class="note">kmsg / logcat lines</dd>
+    </div>
+  </dl>
+
+  <ol class="milestones" id="milestones" aria-label="Boot milestones"></ol>
+
+  <section class="console" aria-label="Live console">
+    <div class="tabs" id="tabs" role="tablist" aria-label="Log source">
+      <button type="button" role="tab" id="tab-kmsg" data-tab="kmsg" aria-controls="log">kmsg<span>0</span></button>
+      <button type="button" role="tab" id="tab-logcat" data-tab="logcat" aria-controls="log">logcat<span>0</span></button>
+      <button type="button" role="tab" id="tab-gfx" data-tab="gfx" aria-controls="log">gfx<span>0</span></button>
+    </div>
+    <div class="tools">
+      <input type="search" id="filter" placeholder="Filter lines" aria-label="Filter lines" autocomplete="off" spellcheck="false">
+      <label><input type="checkbox" id="follow" checked>Auto-scroll</label>
+      <button type="button" id="clear">Clear</button>
+    </div>
+    <div id="log" role="tabpanel" tabindex="0"></div>
+    <form class="send" id="send">
+      <input type="text" id="send-text" placeholder="Send to /dev/console..." aria-label="Send to /dev/console" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+      <button type="submit" id="send-button" disabled>Send</button>
+    </form>
+  </section>
+</aside>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="settings-form" novalidate>
+    <header>
+      <h2 id="settings-title">Boot Configuration</h2>
+      <button type="button" class="close" data-dismiss aria-label="Close">×</button>
+    </header>
+    <div class="fields">
+      <label>memory64 Soft Cap (live max) <input type="number" name="liveMax" min="1" step="1" autofocus></label>
+      <label>memory64 Hard Cap (occupied max) <input type="number" name="hardMax" min="1" step="1"></label>
+      <label>Hibernate Idle Delay (ms) <input type="number" name="hibernateMs" min="0" step="100"></label>
+      <label>Guest Clock Time Scale (1/N) <input type="number" name="timeScale" min="1" step="1"></label>
+      <p id="settings-note" role="status">Changes apply on the next boot.</p>
+    </div>
+    <footer>
+      <button type="button" data-dismiss>Cancel</button>
+      <button type="submit" class="primary">Apply</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- An import that cannot be fetched runs none of the script: only this handler can say so. -->
+<script type="module" onerror="document.getElementById('overlay-phase').textContent = 'Runtime not loaded'; document.getElementById('overlay-detail').textContent = 'boot.mjs or a module it imports could not be fetched. Serve this page with tools/browser-android/serve.mjs.'; document.getElementById('power').disabled = true;">
+import { startBrowserAndroid } from './boot.mjs';
+
+const $ = (id) => document.getElementById(id);
+
+// Lines each log keeps, and shows.
+const RING = 2000;
+// From the controller's stop() resolving to the next boot. The orchestrator and
+// GPU Workers are ended by then, but boot.mjs gives the PageFs Worker 250 ms more.
+const STOP_GRACE_MS = 300;
+// From PID 1's exit to the teardown: its last log lines are still on their way.
+const EXIT_GRACE_MS = 500;
+const FPS_WINDOW_S = 5;
+
+const PHASES = {
+  idle: 'Idle',
+  fetching_config: 'Fetching config',
+  starting_gpu: 'Starting WebGL2',
+  starting_pagefs: 'Loading PageFs',
+  starting_host: 'Launching host',
+  loading_wasm: 'Loading WASM',
+  compiling_kernel: 'Compiling kernel',
+  booting: 'Starting PID 1',
+  exited: 'PID 1 exited',
+  failed: 'Startup failed',
+  stopping: 'Stopping',
+  stopped: 'Stopped',
+};
+
+// --- Milestones ---
+//
+// Each is matched by a line the component's own start makes. Its name alone
+// says too little: init names every service's .rc file as it parses it, and
+// keystore2 logs `await_boot_completed` all through a boot.
+
+/** init's report of a service's start, in kmsg. */
+const started = (service) => new RegExp(`\\binit: (?:\\.{3} )?started service '${service}' has pid \\d`);
+/** A logcat line (`-v threadtime`) under a tag. */
+const tagged = (tag) => new RegExp(`^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d+ +\\d+ +\\d+ [VDIWEF] ${tag} *:`);
+
+const MILESTONES = [
+  // firststage prints only what fails. It is done when it has become init,
+  // which logs.
+  ['firststage', [/\binit: /]],
+  ['init', [/\binit: init second stage started/]],
+  ['servicemanager', [started('servicemanager'), tagged('servicemanager')]],
+  ['vold', [started('vold'), tagged('vold')]],
+  ['surfaceflinger', [started('surfaceflinger'), tagged('SurfaceFlinger')]],
+  ['bootanimation', [started('bootanim'), tagged('BootAnimation')]],
+  // init.zygote64.rc names the service `zygote`.
+  ['zygote64', [started('zygote'), tagged('Zygote'), tagged('zygote64')]],
+  ['system_server', [/\bSystem server process \d+ has been created/, tagged('SystemServer\\w*'), tagged('system_server')]],
+  ['SystemUI', [/\bStart proc \d+:com\.android\.systemui\//, tagged('SystemUI\\w*')]],
+  // keystore2 names `sys.boot_completed=1` as soon as it begins to wait for it.
+  ['Home', [
+    /(?<!(?:monitoring for|await_boot_completed).*)\bsys\.boot_completed\s*=\s*1\b/,
+    /\bSetting property 'sys\.boot_completed' to '1'/,
+    /\bActivityManager.*FinishBooting/,
+    /\bDisplayed .*Launcher/,
+    /\bQuickstepLauncher\b/,
+  ]],
+];
+
+// --- Logs ---
+
+/** The last RING lines of a log. A line's sequence number is its place in the whole log. */
+class LogBuffer {
+  #ring = new Array(RING);
+  total = 0;
+
+  push(line) { this.#ring[this.total++ % RING] = line; }
+  at(seq) { return this.#ring[seq % RING]; }
+  /** The oldest sequence number still kept. */
+  get start() { return Math.max(0, this.total - RING); }
+
+  last(n) {
+    const out = [];
+    for (let seq = Math.max(this.start, this.total - n); seq < this.total; seq++) out.push(this.at(seq));
+    return out;
+  }
+}
+
+const newTab = () => ({ buf: new LogBuffer(), clearedAt: 0, follow: true, scrollTop: 0 });
+const tabs = { kmsg: newTab(), logcat: newTab(), gfx: newTab() };
+
+// --- State ---
+
+const noMilestones = () => Object.fromEntries(MILESTONES.map(([key]) => [key, false]));
+
+const S = {
+  status: 'idle',
+  phase: 'idle',
+  phaseDetail: '',
+  frames: 0,
+  telemetry: null,
+  milestones: noMilestones(),
+  lastError: null,
+  errorCount: 0,
+  startedAt: 0,
+  endedAt: 0,
+};
+let pendingMilestones = MILESTONES;
+let frameSamples = [];
+
+/** The boot under way, from Boot until its Workers are gone. */
+let run = null;
+
+// Read through getters: always current, also while the page is hidden and
+// nothing is drawn.
+window.__ANDROID_STATE = {
+  get status() { return S.status; },
+  get phase() { return S.phase; },
+  get phaseDetail() { return S.phaseDetail; },
+  get frames() { return S.frames; },
+  get telemetry() { return S.telemetry; },
+  get milestones() { return { ...S.milestones }; },
+  get kmsgCount() { return tabs.kmsg.buf.total; },
+  get logcatCount() { return tabs.logcat.buf.total; },
+  get gfxLogCount() { return tabs.gfx.buf.total; },
+  get lastError() { return S.lastError; },
+  get recentKmsg() { return tabs.kmsg.buf.last(60); },
+  get recentLogcat() { return tabs.logcat.buf.last(60); },
+  get recentGfxLog() { return tabs.gfx.buf.last(40); },
+};
+
+// --- Settings ---
+
+const SETTINGS = {
+  liveMax: { name: 'Soft cap', initial: 44, min: 1 },
+  hardMax: { name: 'Hard cap', initial: 50, min: 1 },
+  hibernateMs: { name: 'Hibernate delay', initial: 2000, min: 0 }, // 0: no hibernation
+  timeScale: { name: 'Time scale', initial: 8, min: 1 },
+};
+let settings = Object.fromEntries(Object.entries(SETTINGS).map(([key, s]) => [key, s.initial]));
+
+/** Settings from text, `{ values }` or `{ error }`. */
+function parseSettings(raw) {
+  const values = {};
+  for (const [key, { name, min }] of Object.entries(SETTINGS)) {
+    const text = String(raw[key]).trim();
+    const n = Number(text);
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(n) || n < min) {
+      return { error: `${name} must be a whole number, ${min} or more.` };
+    }
+    values[key] = n;
+  }
+  // The host replaces a hard cap under the soft one with its own default.
+  if (values.hardMax < values.liveMax) {
+    return { error: `Hard cap (${values.hardMax}) must not be less than the soft cap (${values.liveMax}).` };
+  }
+  return { values };
+}
+
+// --- Drawing ---
+
+const count = (n) => (Number.isFinite(n) ? n.toLocaleString('en-US') : '–');
+const compact = (n) => (n < 10000 ? count(n) : n.toLocaleString('en-US', { notation: 'compact', maximumFractionDigits: 1 }));
+const mib = (bytes) => (Number.isFinite(bytes) ? `${(bytes / 1048576).toFixed(bytes < 104857600 ? 1 : 0)} MiB` : '– MiB');
+
+function clock(ms) {
+  const s = Math.floor(ms / 1000);
+  const two = (n) => String(n).padStart(2, '0');
+  const h = Math.floor(s / 3600);
+  return `${h ? `${h}:` : ''}${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
+
+function setText(el, value) {
+  if (el.textContent !== value) el.textContent = value;
+}
+
+function uptimeMs() {
+  return S.startedAt ? (S.endedAt || performance.now()) - S.startedAt : 0;
+}
+
+let scheduled = 0;
+function schedule() {
+  scheduled ||= requestAnimationFrame(() => {
+    scheduled = 0;
+    render();
+  });
+}
+
+function render() {
+  renderStatus();
+  renderOverlay();
+  renderMetrics();
+  renderMilestones();
+  renderLog();
+}
+
+const PILLS = {
+  idle: ['Idle', ''],
+  starting: ['Booting', 'warn'],
+  booting: ['Booting', 'warn'],
+  running: ['Live', 'ok'],
+  stopped: ['Stopped', ''],
+  error: ['Error', 'bad'],
+};
+
+function renderStatus() {
+  const [label, tone] = run?.stopping && S.status !== 'error' ? ['Stopping', 'warn'] : PILLS[S.status];
+  setText($('pill'), label);
+  $('pill').dataset.tone = tone;
+  setText($('uptime'), clock(uptimeMs()));
+
+  setText($('power'), run ? 'Stop' : 'Boot');
+  $('power').classList.toggle('stop', !!run);
+  $('power').disabled = !!run?.stopping;
+
+  $('error').hidden = !S.lastError;
+  setText($('error-text'), S.lastError ?? '');
+  setText($('error-count'), S.errorCount > 1 ? `×${count(S.errorCount)}` : '');
+
+  // The orchestrator drops input that comes before it has a host.
+  const canSend = !!run?.controller && run.pid1 && !run.stopping;
+  $('send-text').disabled = !canSend;
+  $('send-button').disabled = !canSend;
+}
+
+function renderOverlay() {
+  $('overlay').hidden = S.frames > 0 && S.status !== 'stopped';
+  if ($('overlay').hidden) return;
+  const failed = S.status === 'error';
+  $('spinner').hidden = !run || failed;
+  setText($('overlay-phase'), failed ? 'Error' : PHASES[S.phase] ?? S.phase);
+  setText($('overlay-detail'), failed ? S.lastError : S.phaseDetail || (run ? '' : 'Press Boot to start Android 17.'));
+}
+
+function renderMetrics() {
+  const t = S.telemetry ?? {};
+
+  const hard = t.mem64HardMax ?? settings.hardMax;
+  const soft = t.mem64SoftMax ?? settings.liveMax;
+  const used = t.mem64Logical;
+  setText($('m-mem-value'), `${count(used)} / ${count(hard)}`);
+  setText($('m-mem-note'), `ev ${count(t.mem64Evicted)} · res ${count(t.mem64Restores)}`);
+  $('m-mem').title = `Live ${count(used)}, waiting to be reclaimed ${count(t.mem64PendingReclaim)}, soft cap ${count(soft)}, `
+    + `hard cap ${count(hard)}, evictions so far ${count(t.mem64Evictions)}`;
+  const fill = $('m-mem-fill');
+  fill.style.width = `${Math.min(100, (100 * (used ?? 0)) / hard)}%`;
+  fill.dataset.tone = used >= hard ? 'bad' : used >= soft ? 'warn' : 'ok';
+  $('m-mem-soft').style.left = `${Math.min(100, (100 * soft) / hard)}%`;
+
+  setText($('m-procs'), count(t.procs));
+  setText($('m-procs-note'), `evicted ${mib(t.mem64EvictedBytes)}`);
+  setText($('m-workers'), count(t.workers));
+  setText($('m-workers-note'), `hibernated ${count(t.hibernated)}`);
+
+  const frames = count(S.frames);
+  setText($('m-frames'), frames);
+  setText($('frames'), `${frames} ${S.frames === 1 ? 'frame' : 'frames'}`);
+  const [a, b] = [frameSamples[0], frameSamples.at(-1)];
+  setText($('fps'), run && b?.at > a?.at ? `${(((b.frames - a.frames) * 1000) / (b.at - a.at)).toFixed(1)} fps` : '– fps');
+
+  const reached = MILESTONES.filter(([key]) => S.milestones[key]);
+  const active = run && !run.stopping && reached.length > 0;
+  const phase = active ? reached.at(-1)[0] : PHASES[S.phase] ?? S.phase;
+  setText($('m-phase'), phase);
+  $('m-phase').title = S.phaseDetail || phase;
+  setText($('m-phase-note'), `${reached.length} of ${MILESTONES.length} milestones`);
+
+  const lines = [tabs.kmsg.buf.total, tabs.logcat.buf.total];
+  setText($('m-logs'), lines.map(compact).join(' / '));
+  $('m-logs-card').title = `kmsg ${count(lines[0])}, logcat ${count(lines[1])}`;
+  for (const button of tabButtons) setText(button.lastElementChild, compact(tabs[button.dataset.tab].buf.total));
+}
+
+function renderMilestones() {
+  for (const chip of $('milestones').children) chip.classList.toggle('done', S.milestones[chip.dataset.key]);
+}
+
+// --- Log view: one list of rows, holding the shown tab's lines ---
+
+const logEl = $('log');
+const tabButtons = [...$('tabs').children];
+const view = {
+  tab: 'kmsg',
+  needle: '',
+  /** The sequence number of the next line to add. */
+  next: 0,
+  lastTop: 0,
+};
+
+const LOGCAT_LEVEL = /^\d\d-\d\d [\d:.]+ +\d+ +\d+ ([VDIWEF]) /;
+const LEVEL_CLASS = { V: 'dim', D: 'dim', W: 'warn', E: 'bad', F: 'bad' };
+
+function lineClass(line) {
+  const level = LOGCAT_LEVEL.exec(line);
+  if (level) return LEVEL_CLASS[level[1]] ?? '';
+  if (/\b(?:fatal|panic|abort(?:ed|ing)?|threw|trapped)\b/i.test(line)) return 'bad';
+  if (/\b(?:error|fail(?:ed|ure)?|warning)\b/i.test(line)) return 'warn';
+  return /^(?:gex:|\[gex)/.test(line) ? 'info' : '';
+}
+
+function renderLog() {
+  const { buf, clearedAt, follow } = tabs[view.tab];
+  const first = Math.max(buf.start, clearedAt);
+  while (logEl.firstChild && logEl.firstChild.seq < first) logEl.firstChild.remove();
+  if (view.next < buf.total) {
+    const rows = document.createDocumentFragment();
+    for (let seq = Math.max(view.next, first); seq < buf.total; seq++) {
+      const line = buf.at(seq);
+      if (view.needle && !line.toLowerCase().includes(view.needle)) continue;
+      const row = document.createElement('div');
+      row.seq = seq;
+      row.className = lineClass(line);
+      row.textContent = line;
+      rows.append(row);
+    }
+    view.next = buf.total;
+    logEl.append(rows);
+    if (follow) scrollToEnd();
+  }
+  logEl.dataset.empty = buf.total > first ? 'No line matches the filter.' : `No ${view.tab} output.`;
+}
+
+function rebuildLog() {
+  logEl.replaceChildren();
+  view.next = 0;
+  renderLog();
+}
+
+function scrollToEnd() {
+  logEl.scrollTop = logEl.scrollHeight;
+  view.lastTop = logEl.scrollTop;
+}
+
+function setFollow(on) {
+  tabs[view.tab].follow = on;
+  $('follow').checked = on;
+}
+
+function showTab(name) {
+  tabs[view.tab].scrollTop = logEl.scrollTop;
+  view.tab = name;
+  for (const button of tabButtons) {
+    const selected = button.dataset.tab === name;
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  }
+  logEl.setAttribute('aria-labelledby', `tab-${name}`);
+  setFollow(tabs[name].follow);
+  rebuildLog();
+  if (!tabs[name].follow) {
+    logEl.scrollTop = tabs[name].scrollTop;
+    view.lastTop = logEl.scrollTop;
+  }
+}
+
+// --- What the runtime reports ---
+
+const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+
+function ingest(name, lines) {
+  const { buf } = tabs[name];
+  for (const raw of lines) {
+    const line = String(raw).replace(ANSI, '').replace(/\r+$/, '');
+    buf.push(line);
+    if (name !== 'gfx' && pendingMilestones.length > 0) matchMilestones(line);
+  }
+  schedule();
+}
+
+function matchMilestones(line) {
+  const hits = pendingMilestones.filter(([, patterns]) => patterns.some((p) => p.test(line)));
+  if (hits.length === 0) return;
+  pendingMilestones = pendingMilestones.filter((m) => !hits.includes(m));
+  for (const [key] of hits) {
+    S.milestones[key] = true;
+    const chip = [...$('milestones').children].find((c) => c.dataset.key === key);
+    chip.title = `Reached at ${clock(uptimeMs())}`;
+  }
+}
+
+function recordError(err) {
+  const message = String(err?.message ?? err);
+  S.errorCount = message === S.lastError ? S.errorCount + 1 : 1;
+  S.lastError = message;
+  S.status = 'error';
+  schedule();
+}
+
+function setPhase(phase, detail = '') {
+  S.phase = phase;
+  S.phaseDetail = detail;
+  schedule();
+}
+
+function setDisplaySize(width, height) {
+  document.documentElement.style.setProperty('--w', width);
+  document.documentElement.style.setProperty('--h', height);
+  setText($('resolution'), `${width}×${height} · WebGL2 ES 3.0`);
+}
+
+// --- Boot and stop ---
+
+/** A canvas whose control has not been transferred: that can be done only once. */
+function freshCanvas() {
+  const old = $('screen');
+  const canvas = document.createElement('canvas');
+  canvas.id = 'screen';
+  canvas.width = old.width;
+  canvas.height = old.height;
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', 'Android display');
+  old.replaceWith(canvas);
+  return canvas;
+}
+
+function resetSession() {
+  Object.assign(S, {
+    status: 'starting',
+    phase: 'fetching_config',
+    phaseDetail: '',
+    frames: 0,
+    telemetry: null,
+    milestones: noMilestones(),
+    lastError: null,
+    errorCount: 0,
+    startedAt: performance.now(),
+    endedAt: 0,
+  });
+  pendingMilestones = MILESTONES;
+  frameSamples = [];
+  for (const chip of $('milestones').children) chip.title = 'Not reached';
+  for (const tab of Object.values(tabs)) Object.assign(tab, newTab());
+  setFollow(true);
+  rebuildLog();
+}
+
+function boot() {
+  if (run) return;
+  const me = { controller: null, pid1: false, exited: false, stopping: false, settled: null };
+  run = me;
+  resetSession();
+  const canvas = freshCanvas();
+
+  // A stopped boot's Workers may still speak: only the current one is heard.
+  const heard = (fn) => (...args) => {
+    if (run === me && !me.stopping) fn(...args);
+  };
+
+  me.settled = startBrowserAndroid(canvas, {
+    mem64LiveMax: settings.liveMax,
+    mem64HardMax: settings.hardMax,
+    hibernateMs: settings.hibernateMs,
+    timeScale: settings.timeScale,
+    onPhase(phase, detail) {
+      // Until here only the configuration was fetched, so a boot stopped by now
+      // can end at once. Later it holds Workers, which only the controller ends.
+      if (me.stopping && phase === 'starting_gpu') throw new Error('Stopped before the GPU started');
+      if (run !== me || me.stopping) return;
+      if (phase === 'starting_gpu') setDisplaySize(canvas.width, canvas.height);
+      if (phase === 'booting') {
+        me.pid1 = true;
+        if (S.status === 'starting') S.status = 'booting';
+      }
+      setPhase(phase, detail);
+    },
+    onFrame: heard(({ frames }) => {
+      S.frames = frames;
+      if (S.status === 'starting' || S.status === 'booting') S.status = 'running';
+      // Not left to the next animation frame: nothing covers a live display.
+      if (!$('overlay').hidden) renderOverlay();
+      schedule();
+    }),
+    onKmsg: heard((lines) => ingest('kmsg', lines)),
+    onLogcat: heard((lines) => ingest('logcat', lines)),
+    onGfxLog: heard((text) => ingest('gfx', String(text).replace(/\n$/, '').split('\n'))),
+    onTelemetry: heard((t) => {
+      S.telemetry = t;
+      schedule();
+    }),
+    onError: heard(recordError),
+    onExit: heard((m) => onExit(me, m)),
+  }).then(
+    (controller) => {
+      // If a stop is waiting for this startup, teardown() ends it from here.
+      me.controller = controller;
+      schedule();
+    },
+    (err) => {
+      if (me.stopping) return;
+      run = null;
+      S.endedAt = performance.now();
+      recordError(err);
+      setPhase('failed', S.lastError);
+    },
+  );
+}
+
+/** PID 1 has ended, and Android with it. Two messages may say so. */
+function onExit(me, m) {
+  if (me.exited) return;
+  me.exited = true;
+  S.endedAt = performance.now();
+  const how = m.threw ? 'PID 1 crashed' : `PID 1 exited with status ${m.status}`;
+  setPhase('exited', how);
+  if (m.threw || m.status !== 0) recordError(new Error(how));
+  setTimeout(() => teardown(me, S.status === 'error' ? 'error' : 'stopped', 'exited', how), EXIT_GRACE_MS);
+}
+
+/** End a boot's Workers, and only then allow another. */
+async function teardown(me, status, phase, detail = '') {
+  if (run !== me || me.stopping) return;
+  me.stopping = true;
+  S.endedAt ||= performance.now();
+  setPhase('stopping', me.controller ? 'Ending Workers...' : 'Waiting for the startup under way to finish...');
+  // A startup under way has no controller until it settles. One that failed
+  // never has: boot.mjs ended its Workers itself.
+  await me.settled;
+  await me.controller?.stop();
+  await new Promise((resolve) => setTimeout(resolve, STOP_GRACE_MS));
+  run = null;
+  S.status = status;
+  setPhase(phase, detail);
+}
+
+// --- Controls ---
+
+$('milestones').append(...MILESTONES.map(([key]) => {
+  const chip = document.createElement('li');
+  chip.dataset.key = key;
+  chip.textContent = key;
+  chip.title = 'Not reached';
+  return chip;
+}));
+
+$('power').addEventListener('click', () => {
+  if (run) teardown(run, 'stopped', 'stopped');
+  else boot();
+});
+
+for (const button of tabButtons) button.addEventListener('click', () => showTab(button.dataset.tab));
+$('tabs').addEventListener('keydown', (ev) => {
+  const step = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+  if (!step) return;
+  const at = tabButtons.findIndex((b) => b.dataset.tab === view.tab);
+  const next = tabButtons[(at + step + tabButtons.length) % tabButtons.length];
+  showTab(next.dataset.tab);
+  next.focus();
+  ev.preventDefault();
+});
+
+$('filter').addEventListener('input', () => {
+  view.needle = $('filter').value.trim().toLowerCase();
+  rebuildLog();
+});
+$('clear').addEventListener('click', () => {
+  tabs[view.tab].clearedAt = tabs[view.tab].buf.total;
+  rebuildLog();
+});
+$('follow').addEventListener('change', () => {
+  setFollow($('follow').checked);
+  if ($('follow').checked) scrollToEnd();
+});
+logEl.addEventListener('scroll', () => {
+  const top = logEl.scrollTop;
+  const atEnd = logEl.scrollHeight - top - logEl.clientHeight < 8;
+  if (top < view.lastTop && !atEnd) setFollow(false);
+  else if (top > view.lastTop && atEnd) setFollow(true);
+  view.lastTop = top;
+}, { passive: true });
+new ResizeObserver(() => {
+  if (tabs[view.tab].follow) scrollToEnd();
+}).observe(logEl);
+
+$('send').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  if (!run?.controller || !run.pid1 || run.stopping) return;
+  run.controller.sendConsoleInput(`${$('send-text').value}\n`);
+  $('send-text').value = '';
+});
+
+const dialog = $('settings');
+const form = $('settings-form');
+
+function settingsNote(text, invalid) {
+  setText($('settings-note'), text);
+  $('settings-note').classList.toggle('invalid', invalid);
+}
+
+$('open-settings').addEventListener('click', () => {
+  for (const key of Object.keys(SETTINGS)) form.elements[key].value = settings[key];
+  settingsNote('Changes apply on the next boot.', false);
+  dialog.showModal();
+});
+form.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const { values, error } = parseSettings(Object.fromEntries(new FormData(form)));
+  if (error) {
+    settingsNote(error, true);
+    return;
+  }
+  settings = values;
+  dialog.close();
+  schedule();
+});
+for (const button of dialog.querySelectorAll('[data-dismiss]')) button.addEventListener('click', () => dialog.close());
+// A click outside both begins and ends on the backdrop: a drag out of a field
+// is not one.
+let pressedOutside = false;
+dialog.addEventListener('pointerdown', (ev) => { pressedOutside = ev.target === dialog; });
+dialog.addEventListener('click', (ev) => {
+  if (pressedOutside && ev.target === dialog) dialog.close();
+});
+
+// The uptime, and the frame rate over the last few seconds.
+setInterval(() => {
+  if (!run) return;
+  frameSamples.push({ at: performance.now(), frames: S.frames });
+  if (frameSamples.length > FPS_WINDOW_S + 1) frameSamples.shift();
+  schedule();
+}, 1000);
+
+// --- ?liveMax= &hardMax= &hibernateMs= &timeScale= &autostart=1 ---
+
+showTab('kmsg');
+render();
+
+const params = new URLSearchParams(window.location.search);
+const asked = Object.fromEntries(Object.keys(SETTINGS).map((key) => [key, params.get(key) ?? settings[key]]));
+const { values, error } = parseSettings(asked);
+if (error) {
+  // Not booted with other settings than the ones asked for.
+  recordError(new Error(`URL parameters: ${error}`));
+} else {
+  settings = values;
+  render();
+  if (params.get('autostart') === '1') boot();
+}
+</script>
+</body>
+</html>

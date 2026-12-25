@@ -17,6 +17,7 @@ const LEN = 3;
 const RESULT = 4;
 const LOCK = 5;
 const HOST = 6; // 0 not yet, 1 served, -1 unavailable
+const DEAD_OWNER = 7; // ownerId being recovered while STATE === REQUEST
 
 const IDLE = 0;
 const REQUEST = 1;
@@ -41,6 +42,199 @@ const POLL_MAX_BUFFERED = 0x1fffffff;
 export const VPORT_DATA_BYTES = 64 * 1024;
 export const VPORT_MODEM = 1 << 0;
 export const VPORT_BLUETOOTH = 1 << 1;
+
+function concatU8(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function u8ToBase64(bytes) {
+  if (typeof globalThis.Buffer === 'function') {
+    return globalThis.Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function base64ToU8(b64) {
+  if (typeof globalThis.Buffer === 'function') {
+    const b = globalThis.Buffer.from(b64, 'base64');
+    return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Reclaim the vport SAB lock if a Worker holding `ownerId` terminated mid-call. */
+export function recoverVportLock(channel, ownerId) {
+  if (!channel || !ownerId) return;
+  const owner = ownerId | 0;
+  if (owner <= 0) return;
+  const ctl = new Int32Array(channel.control);
+  const step = () => {
+    if (Atomics.load(ctl, HOST) <= 0 || Atomics.load(ctl, LOCK) !== owner) return;
+    if (Atomics.load(ctl, STATE) === REQUEST) {
+      Atomics.store(ctl, DEAD_OWNER, owner);
+      const t = setTimeout(step, 5);
+      t.unref?.();
+      return;
+    }
+    Atomics.compareExchange(ctl, DEAD_OWNER, owner, 0);
+    Atomics.compareExchange(ctl, STATE, REPLY, IDLE);
+    if (Atomics.compareExchange(ctl, LOCK, owner, 0) === owner) {
+      Atomics.notify(ctl, LOCK, 1);
+    }
+  };
+  step();
+}
+
+/** Browser WebSocket adapter matching the Node socket contract `serveVports` expects. */
+export function createWsVportConnector(baseWsUrl) {
+  const WS_HIGH_WATER = 256 * 1024;
+  const MAX_PENDING_RX_BYTES = 4 * 1024 * 1024;
+  return function createConnection(opts) {
+    const name = opts?.path === 'modem' || opts?.vportName === 'modem'
+      ? 'modem'
+      : (opts?.vportName || (opts?.path ? 'modem' : 'bluetooth'));
+    const url = `${baseWsUrl.replace(/\/+$/, '')}/${encodeURIComponent(name)}`;
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    const listeners = new Map();
+    const pendingRx = [];
+    let pendingRxBytes = 0;
+    let paused = false;
+    let drainTimer = null;
+
+    const emit = (ev, ...args) => {
+      const list = listeners.get(ev);
+      if (!list) return;
+      for (const fn of [...list]) fn(...args);
+    };
+
+    const sock = {
+      writable: false,
+      destroyed: false,
+      setNoDelay() {},
+      on(ev, fn) {
+        let s = listeners.get(ev);
+        if (!s) { s = new Set(); listeners.set(ev, s); }
+        s.add(fn);
+        return sock;
+      },
+      once(ev, fn) {
+        const wrap = (...args) => { sock.off(ev, wrap); fn(...args); };
+        wrap._orig = fn;
+        return sock.on(ev, wrap);
+      },
+      off(ev, fn) {
+        const s = listeners.get(ev);
+        if (!s) return sock;
+        if (!s.delete(fn)) {
+          for (const candidate of s) {
+            if (candidate._orig === fn) {
+              s.delete(candidate);
+              break;
+            }
+          }
+        }
+        return sock;
+      },
+      pause() { paused = true; },
+      resume() {
+        if (!paused) return;
+        paused = false;
+        while (!paused && pendingRx.length > 0 && !sock.destroyed) {
+          const c = pendingRx.shift();
+          pendingRxBytes -= c.byteLength;
+          emit('data', c);
+        }
+      },
+      write(chunk) {
+        if (sock.destroyed || !sock.writable || ws.readyState !== WebSocket.OPEN) return false;
+        ws.send(chunk);
+        if (ws.bufferedAmount >= WS_HIGH_WATER) {
+          if (!drainTimer) {
+            drainTimer = setInterval(() => {
+              if (sock.destroyed || ws.readyState !== WebSocket.OPEN) {
+                clearInterval(drainTimer);
+                drainTimer = null;
+                return;
+              }
+              if (ws.bufferedAmount < (WS_HIGH_WATER >> 1)) {
+                clearInterval(drainTimer);
+                drainTimer = null;
+                emit('drain');
+              }
+            }, 5);
+          }
+          return false;
+        }
+        return true;
+      },
+      destroy() {
+        if (sock.destroyed) return;
+        sock.destroyed = true;
+        sock.writable = false;
+        if (drainTimer) { clearInterval(drainTimer); drainTimer = null; }
+        pendingRx.length = 0;
+        pendingRxBytes = 0;
+        try { ws.close(); } catch {}
+      },
+    };
+
+    ws.onopen = () => {
+      if (sock.destroyed) return;
+      sock.writable = true;
+      emit('connect');
+    };
+    ws.onmessage = (ev) => {
+      if (sock.destroyed) return;
+      const chunk = ev.data instanceof ArrayBuffer
+        ? new Uint8Array(ev.data)
+        : new TextEncoder().encode(String(ev.data ?? ''));
+      if (!chunk.byteLength) return;
+      if (paused) {
+        pendingRxBytes += chunk.byteLength;
+        if (pendingRxBytes > MAX_PENDING_RX_BYTES) {
+          sock.destroy();
+          emit('error', new Error(`WebSocket vport ${name} paused RX overflow`));
+          emit('close');
+          return;
+        }
+        pendingRx.push(chunk);
+      } else {
+        emit('data', chunk);
+      }
+    };
+    ws.onerror = () => {
+      if (sock.destroyed) return;
+      sock.writable = false;
+      emit('error', new Error(`WebSocket vport ${name} error`));
+    };
+    ws.onclose = () => {
+      sock.writable = false;
+      if (drainTimer) { clearInterval(drainTimer); drainTimer = null; }
+      if (!sock.destroyed) {
+        sock.destroyed = true;
+        emit('end');
+        emit('close');
+      }
+    };
+    return sock;
+  };
+}
 
 export function makeVportChannel() {
   return {
@@ -106,15 +300,19 @@ export function serveVports(config, channel, { createConnection } = {}) {
     return new Promise((resolve, reject) => {
       let sock;
       if (name === 'modem' && config.modem) {
-        sock = connectFn({ path: config.modem });
+        sock = connectFn({ path: config.modem, vportName: 'modem' });
       } else if (name === 'bluetooth' && config.bluetooth) {
-        const hp = parseHostPort(config.bluetooth);
-        if (!hp) {
-          reject(new Error(`invalid bluetooth address: ${config.bluetooth}`));
-          return;
+        if (opts.createConnection && config.bluetooth === 'bluetooth') {
+          sock = connectFn({ vportName: 'bluetooth' });
+        } else {
+          const hp = parseHostPort(config.bluetooth);
+          if (!hp) {
+            reject(new Error(`invalid bluetooth address: ${config.bluetooth}`));
+            return;
+          }
+          sock = connectFn({ host: hp.host, port: hp.port, vportName: 'bluetooth' });
+          sock.setNoDelay(true);
         }
-        sock = connectFn({ host: hp.host, port: hp.port });
-        sock.setNoDelay(true);
       } else {
         reject(new Error(`unconfigured virtio port: ${name}`));
         return;
@@ -208,12 +406,19 @@ export function serveVports(config, channel, { createConnection } = {}) {
     if (op === OP_OPEN) {
       const cap = Math.min(len, data.byteLength);
       const name = dec.decode(data.slice(0, cap));
+      const reqOwner = Atomics.load(ctl, LOCK);
       pendingAsync = true;
       connectPort(name).then(
         ({ sock, onEarlyError, hadEarlyError }) => {
           pendingAsync = false;
           if (!active) {
             sock.destroy();
+            return;
+          }
+          if (reqOwner > 0 && Atomics.load(ctl, DEAD_OWNER) === reqOwner) {
+            sock.destroy();
+            reply(EIO);
+            armWait();
             return;
           }
           const h = allocHandle();
@@ -250,7 +455,7 @@ export function serveVports(config, channel, { createConnection } = {}) {
         } else {
           const cap = Math.min(len, data.byteLength);
           // Copy out of the shared buffer before queuing async socket I/O.
-          const copy = Buffer.from(data.subarray(0, cap));
+          const copy = data.slice(0, cap);
           const ok = entry.sock.write(copy);
           if (!ok && !entry.closed) {
             entry.needDrain = true;
@@ -347,7 +552,7 @@ export function serveVports(config, channel, { createConnection } = {}) {
         if (entry.closed && entry.chunks.length === 0) continue;
         const item = { handle, name: entry.name, closed: entry.closed };
         if (entry.chunks.length > 0) {
-          item.pending = Buffer.concat(entry.chunks).toString('base64');
+          item.pending = u8ToBase64(concatU8(entry.chunks));
         }
         open.push(item);
       }
@@ -366,7 +571,7 @@ export function serveVports(config, channel, { createConnection } = {}) {
         const handle = item.handle | 0;
         if (handle <= 0) continue;
         reservedHandles.add(handle);
-        const pendingBuf = item.pending ? Buffer.from(item.pending, 'base64') : null;
+        const pendingBuf = item.pending ? base64ToU8(item.pending) : null;
         const chunks = pendingBuf?.length ? [pendingBuf] : [];
         const buffered = pendingBuf?.length ?? 0;
         if (item.closed) {
@@ -411,18 +616,23 @@ export function serveVports(config, channel, { createConnection } = {}) {
 export class VportProxy {
   #ctl;
   #data;
+  #ownerId;
 
-  constructor(channel) {
+  constructor(channel, ownerId = 1) {
     this.#ctl = new Int32Array(channel.control);
     this.#data = new Uint8Array(channel.data);
+    const id = ownerId | 0;
+    this.#ownerId = id > 0 ? id : 1;
   }
 
   #call(op, arg0, len, fill, take, errVal = EIO) {
     const ctl = this.#ctl;
     if (Atomics.load(ctl, HOST) <= 0) return errVal;
-    while (Atomics.compareExchange(ctl, LOCK, 0, 1) !== 0) {
-      Atomics.wait(ctl, LOCK, 1, 5);
-      if (Atomics.load(ctl, HOST) < 0) return errVal;
+    const me = this.#ownerId;
+    let held;
+    while ((held = Atomics.compareExchange(ctl, LOCK, 0, me)) !== 0) {
+      if (Atomics.load(ctl, HOST) <= 0) return errVal;
+      Atomics.wait(ctl, LOCK, held, 5);
     }
     try {
       if (Atomics.load(ctl, HOST) <= 0) return errVal;
@@ -439,12 +649,13 @@ export class VportProxy {
       if (Atomics.load(ctl, HOST) < 0) return errVal;
       const res = Atomics.load(ctl, RESULT);
       if (take && res > 0) take(this.#data, res);
-      Atomics.store(ctl, STATE, IDLE);
+      Atomics.compareExchange(ctl, STATE, REPLY, IDLE);
       Atomics.notify(ctl, STATE, 1);
       return res;
     } finally {
-      Atomics.store(ctl, LOCK, 0);
-      Atomics.notify(ctl, LOCK, 1);
+      if (Atomics.compareExchange(ctl, LOCK, me, 0) === me) {
+        Atomics.notify(ctl, LOCK, 1);
+      }
     }
   }
 

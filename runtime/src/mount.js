@@ -5,7 +5,7 @@
 // They arrive in slots of a SharedArrayBuffer; the page waits for them with
 // Atomics.waitAsync and answers each as its promise settles, many at once.
 
-import { HEAD, SLOT, SLOTS, DATA, ASKED, TAKEN, DONE, makePageFsControl } from '../../hosts/browser/js/page-fs.mjs';
+import { HEAD, SLOT, SLOTS, DATA, OWNER_BASE, FREE, ASKED, TAKEN, DONE, makePageFsControl } from '../../hosts/browser/js/page-fs.mjs';
 
 const OP = { STAT: 1, LSTAT: 2, READDIR: 3, OPEN: 4, READ: 5, WRITE: 6, CLOSE: 7, MKDIR: 8, UNLINK: 9, RMDIR: 10, RENAME: 11, TRUNCATE: 12, CHMOD: 13, UTIMES: 14, READLINK: 15, SYMLINK: 16, HOSTCALL: 17, HOSTREAD: 18, HOSTDONE: 19, GETXATTR: 20 };
 const O = { ACCMODE: 3, WRONLY: 1, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000 };
@@ -79,11 +79,13 @@ export class PageFsHost {
   /** Answers longer than one slot, read in parts: id -> bytes. */
   #answers = new Map();
   #nextAnswer = 1;
+  #opTimeoutMs = 30000;
 
-  constructor(hostCall, { shared = true } = {}) {
+  constructor(hostCall, { shared = true, ctl = null, opTimeoutMs = 30000 } = {}) {
     this.#hostCall = hostCall;
+    this.#opTimeoutMs = opTimeoutMs > 0 ? opTimeoutMs : 30000;
     if (!shared) return;
-    this.#ctl = makePageFsControl();
+    this.#ctl = ctl ?? makePageFsControl();
     this.#i32 = new Int32Array(this.#ctl);
     this.#u8 = new Uint8Array(this.#ctl);
     this.#serve();
@@ -202,19 +204,54 @@ export class PageFsHost {
     }
   }
 
+  async #closeLeakedHandle(handle) {
+    const entry = this.#handles.get(handle);
+    if (!entry) return;
+    this.#handles.delete(handle);
+    try { await this.#mounts.get(entry.id)?.close?.(entry.h); } catch {}
+  }
+
   async #answer(s) {
     const base = (HEAD + s * SLOT) / 4;
     const at = HEAD + s * SLOT + DATA;
     const len = this.#i32[base + 2];
     // The request, copied out: the slot is where the answer goes.
     const req = this.#u8.slice(at, at + len);
+    const reqOp = req.byteLength >= 4 ? new DataView(req.buffer, req.byteOffset, req.byteLength).getUint32(0, true) : 0;
     let result;
     let out = null;
+    let timedOut = false;
+    const callP = this.#call(req);
     try {
-      [result, out] = await this.#call(req);
+      const timeoutMs = this.#opTimeoutMs;
+      let timer = null;
+      try {
+        [result, out] = await Promise.race([
+          callP,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => { timedOut = true; reject(fail('EIO')); }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     } catch (e) {
       result = errnoOf(e);
       out = null;
+      if (timedOut && reqOp === OP.OPEN) {
+        callP.then(([h]) => { if (h > 0) this.#closeLeakedHandle(h); }, () => {});
+      }
+    }
+    const hasOwners = this.#i32.byteLength >= OWNER_BASE + SLOTS * 4;
+    const ownerSlot = OWNER_BASE / 4 + s;
+    if (hasOwners && Atomics.load(this.#i32, ownerSlot) < 0) {
+      if (reqOp === OP.OPEN && result > 0) await this.#closeLeakedHandle(result);
+      Atomics.store(this.#i32, base, FREE);
+      Atomics.store(this.#i32, ownerSlot, 0);
+      Atomics.add(this.#i32, 1, 1);
+      Atomics.notify(this.#i32, 1);
+      return;
     }
     const n = out ? Math.min(out.length, SLOT - DATA) : 0;
     if (n) this.#u8.set(out.subarray(0, n), at);
@@ -222,6 +259,16 @@ export class PageFsHost {
     this.#i32[base + 3] = n;
     Atomics.store(this.#i32, base, DONE);
     Atomics.notify(this.#i32, base);
+    // Re-check tombstone in case recoverPageFsOwner raced with DONE.
+    if (hasOwners) {
+      const curOwner = Atomics.load(this.#i32, ownerSlot);
+      if (curOwner < 0 && Atomics.compareExchange(this.#i32, base, DONE, FREE) === DONE) {
+        Atomics.compareExchange(this.#i32, ownerSlot, curOwner, 0);
+        if (reqOp === OP.OPEN && result > 0) await this.#closeLeakedHandle(result);
+        Atomics.add(this.#i32, 1, 1);
+        Atomics.notify(this.#i32, 1);
+      }
+    }
   }
 
   async #call(req) {

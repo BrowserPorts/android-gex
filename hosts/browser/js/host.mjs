@@ -31,6 +31,8 @@ import { HELPER_STACK_COUNT, wasmMemory, wasmMemoryGone } from './lazy-fetch.mjs
 import { logNamed, logOn, logQuiet, logRoutine } from './log.mjs';
 import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
 import { recoverGfxLock } from './gfxstream-bridge.mjs';
+import { recoverVportLock } from './vport-bridge.mjs';
+import { recoverPageFsOwner } from './page-fs.mjs';
 import {
   COLD_STORE_DEFAULT_MAX_MB,
   coldStoreStats,
@@ -594,7 +596,7 @@ export class ProcessHost {
   #pending = new Map();
   #first = null;
   #forked = 0;
-  #nextGfxOwner = 0;
+  #nextGfxOwner = 1;
   // Per-process compiled-module cache: `procPid -> Map<registry index,
   // WebAssembly.Module>`. A process's threads share one guest memory and so one
   // registry, so a module a sibling compiled is reusable by the rest. Relayed
@@ -1382,7 +1384,9 @@ export class ProcessHost {
           req.reject(new RangeError(`memory64 cap reached (${this.#mem64Logical}/${limit} live; no evictable process)`));
           continue;
         }
-        // Proactive trim if pending-reclaim memories push occupied near hardMax.
+        // Proactive trim if pending-reclaim memories push occupied near hardMax;
+        // never hard-block before calling wasmMemory() because without --expose-gc
+        // V8 only runs FinalizationRegistry on heap/reservation pressure.
         if (capped && (this.#mem64Logical + this.#mem64PendingReclaim) >= hard) {
           this.#evictOne(false);
           globalThis.gc?.();
@@ -1391,7 +1395,12 @@ export class ProcessHost {
         this.#mem64Logical++;
         let mem = null;
         let lastErr = null;
-        for (let attempt = 0; attempt < 5; attempt++) {
+        let prevPending = this.#mem64PendingReclaim;
+        for (let attempt = 0; attempt < 15; attempt++) {
+          if (this.#stopped || req.isCancelled?.()) {
+            lastErr = new Error(`pid ${req.pid}: cancelled during memory allocation`);
+            break;
+          }
           try {
             mem = wasmMemory(
               { address: 'i64', initial: BigInt(req.initPages), maximum: BigInt(req.maxPages), shared: true },
@@ -1402,10 +1411,14 @@ export class ProcessHost {
           } catch (e) {
             lastErr = e;
             const isOom = e instanceof RangeError || e?.cause instanceof RangeError;
-            if (!isOom || attempt === 4) break;
-            this.#evictOne(true);
+            if (!isOom || attempt === 14) break;
+            if (attempt === 0 || this.#mem64PendingReclaim === 0 || this.#mem64PendingReclaim < prevPending) {
+              this.#evictOne(true);
+              prevPending = this.#mem64PendingReclaim;
+            }
             globalThis.gc?.();
-            await new Promise((r) => { const t = setTimeout(r, 15); t.unref?.(); });
+            const delay = Math.min(200, 25 * (attempt + 1));
+            await new Promise((r) => { const t = setTimeout(r, delay); t.unref?.(); });
           }
         }
         if (!mem) {
@@ -1545,6 +1558,28 @@ export class ProcessHost {
     }
   }
 
+  #noteModuleStore(proc, execGen, sab, excludeWorker = null) {
+    if (!sab) return;
+    const gen = execGen ?? 0;
+    const procEntry = this.#liveProcs.get(proc);
+    if (procEntry) procEntry.moduleStore = { gen, sab };
+    for (const existing of this.#hibernated.values()) {
+      if (existing.proc === proc && (existing.execGen ?? 0) === gen && !existing.moduleStore) {
+        existing.moduleStore = sab;
+      }
+    }
+    const spareRec = this.#spareRec.get(proc);
+    if (spareRec && (spareRec.execGen ?? 0) === gen && !spareRec.moduleStore) {
+      spareRec.moduleStore = sab;
+    }
+    for (const [k, worker] of this.#workers) {
+      if (worker === excludeWorker) continue;
+      if (String(k).split(':')[0] === proc) {
+        try { worker.postMessage({ kind: 'moduleStore', sab }); } catch {}
+      }
+    }
+  }
+
   /** Handle a Worker's `hibernate` message in a dedicated method so `#onMessage`'s
    *  shared closure context cannot retain `m.hib.memory`. */
   #handleHibernate(pid, w, hib) {
@@ -1585,6 +1620,14 @@ export class ProcessHost {
         procEntry.dirtyTainted = true;
       }
     }
+    const hibGen = hib.execGen ?? 0;
+    if (hib.moduleStore) {
+      this.#noteModuleStore(proc, hibGen, hib.moduleStore, w);
+    } else if (procEntry?.moduleStore && procEntry.moduleStore.gen !== hibGen) {
+      procEntry.moduleStore = null;
+    }
+    const effectiveModuleStore = hib.moduleStore
+      ?? (procEntry?.moduleStore && procEntry.moduleStore.gen === hibGen ? procEntry.moduleStore.sab : undefined);
     const rec = {
       key: hibKey,
       pid: Number(proc),
@@ -1605,7 +1648,7 @@ export class ProcessHost {
       memory: hib.memory,
       ownsMemory: recOwnsMem,
       memoryId: hib.memoryId,
-      moduleStore: hib.moduleStore,
+      moduleStore: effectiveModuleStore,
       lazyInherited: hib.lazyInherited,
       inheritedDenseRefs: hib.inheritedDenseRefs,
       compat: hib.compat,
@@ -1688,6 +1731,9 @@ export class ProcessHost {
       for (const r of this.#hibernated.values()) {
         if (r.proc !== procEntry.proc) continue;
         r.memory = memory;
+        if (!r.moduleStore && procEntry.moduleStore && procEntry.moduleStore.gen === (r.execGen ?? 0)) {
+          r.moduleStore = procEntry.moduleStore.sab;
+        }
         r.ownsMemory = false;
         r.memoryId = undefined;
         r.memoryRestored = true;
@@ -1738,6 +1784,8 @@ export class ProcessHost {
                     kernelStack: stack,
                     pid: procEntry.pid,
                     vportChannel: this.#extra?.vportChannel,
+                    pageFs: this.#extra?.pageFs,
+                    gfxOwnerId: w[GFX_OWNER],
                   });
                 } else if (d?.kind === 'noMemoryDone') {
                   fin();
@@ -2921,12 +2969,37 @@ export class ProcessHost {
 
   #newWorker() {
     const w = this.#makeWorker();
-    const ch = this.#extra?.gfxstreamChannel;
-    if (ch) {
-      const id = (this.#nextGfxOwner % 0x7fffffff) + 1;
-      this.#nextGfxOwner = id;
+    const gfxCh = this.#extra?.gfxstreamChannel;
+    const vpCh = this.#extra?.vportChannel;
+    const pfs = this.#extra?.pageFs;
+    if (gfxCh || vpCh || pfs) {
+      const id = this.#nextGfxOwner >= 0x7fffffff ? 2 : ++this.#nextGfxOwner;
       w[GFX_OWNER] = id;
-      w.on?.('exit', () => recoverGfxLock(ch, id));
+      let recovered = false;
+      const onDead = () => {
+        if (recovered) return;
+        recovered = true;
+        if (gfxCh) recoverGfxLock(gfxCh, id);
+        if (vpCh) recoverVportLock(vpCh, id);
+        if (pfs) recoverPageFsOwner(pfs, id);
+      };
+      if (typeof w.on === 'function') {
+        w.on('exit', onDead);
+      } else if (typeof w.terminate === 'function') {
+        // Browser Web Workers have no 'exit' event and may keep executing briefly
+        // after terminate(). Wait on the per-Worker Web Lock held by the Worker
+        // until the browser tears down the thread, then run recovery once.
+        const origTerminate = w.terminate.bind(w);
+        w.terminate = () => {
+          try { return origTerminate(); } finally {
+            if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+              navigator.locks.request(`gex-owner-${id}`, () => { onDead(); }).catch(() => { onDead(); });
+            } else {
+              onDead();
+            }
+          }
+        };
+      }
     }
     return w;
   }
@@ -2984,6 +3057,9 @@ export class ProcessHost {
         workerFailed(pid, 'process', e);
         this.#workers.delete(pid);
         this.#pending.delete(pid);
+        if (typeof w.on !== 'function') {
+          try { w.terminate?.(); } catch {}
+        }
         if (isMainKey) {
           const procStr = String(pid);
           const pe = this.#liveProcs.get(procStr);
@@ -3307,6 +3383,9 @@ export class ProcessHost {
       workerFailed(pid, `thread ${ref.key}`, e);
       this.#workers.delete(ref.key);
       this.#pending.delete(ref.key);
+      if (typeof w2.on !== 'function') {
+        try { w2.terminate?.(); } catch {}
+      }
       this.#onOutput(2, `gex: thread ${ref.key} failed: ${e?.message ?? String(e)}\n`, pid);
       crashed(`thread ${ref.key}: ${e?.message ?? String(e)}`);
       if (isHibMain) {
@@ -3728,6 +3807,8 @@ export class ProcessHost {
                         child: msg.child,
                         pid: Number(pid),
                         vportChannel: this.#extra?.vportChannel,
+                        pageFs: this.#extra?.pageFs,
+                        gfxOwnerId: w[GFX_OWNER],
                       });
                     } catch {
                       fin();
@@ -3896,11 +3977,13 @@ export class ProcessHost {
       case 'output': {
         this.#inOrder(m.seq, () => {
           this.#onOutput(m.fd, m.text, pid, m);
-          // Delivered: the Worker may now let its exit be seen.
-          const a = this.#outputAcks.get(w);
-          if (a) {
-            Atomics.add(a, 0, 1);
-            Atomics.notify(a, 0);
+          if (!m.noAck) {
+            // Delivered: the Worker may now let its exit be seen.
+            const a = this.#outputAcks.get(w);
+            if (a) {
+              Atomics.add(a, 0, 1);
+              Atomics.notify(a, 0);
+            }
           }
         });
         break;
@@ -4206,6 +4289,9 @@ export class ProcessHost {
         const lazyRec = this.#procLazy.get(proc);
         const lazyInherited = lazyRec && lazyRec.gen === execGen ? lazyRec.list : undefined;
         const inheritedDenseRefs = lazyRec && lazyRec.gen === execGen ? lazyRec.denseRefs : undefined;
+        if (m.thread.moduleStore) {
+          this.#noteModuleStore(proc, m.thread.execGen, m.thread.moduleStore, w);
+        }
         const spare = this.#takeSpare(proc, m.thread.execGen);
         if (spare) {
           // The thread goes to the Worker already caught up with its
@@ -4226,8 +4312,8 @@ export class ProcessHost {
           }
           spare.ref.key = key;
           if (logNamed('spare')) console.warn(`[spare] ${key}: on ${spare.key}, ${spare.parked || spare.waiting ? 'ready' : held ? 'still starting' : 'catching up'}`);
-          const { tid, ctx, pc, procOpts, cloneAt } = m.thread;
-          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt, execGen, lazyInherited: spare.parked ? undefined : lazyInherited, inheritedDenseRefs: spare.parked ? undefined : inheritedDenseRefs } });
+          const { tid, ctx, pc, procOpts, cloneAt, moduleStore } = m.thread;
+          spare.w.postMessage({ kind: 'spareGo', thread: { tid, ctx, pc, procOpts, cloneAt, moduleStore, execGen, lazyInherited: spare.parked ? undefined : lazyInherited, inheritedDenseRefs: spare.parked ? undefined : inheritedDenseRefs } });
         } else {
           this.#threadWorker(pid, key, { kind: 'thread', ...m.thread, lazyInherited, inheritedDenseRefs, park: !this.#foreign(proc) && !!this.#extra?.shared && !(SP_CODE && single.on) });
         }
@@ -4252,10 +4338,16 @@ export class ProcessHost {
         if (!this.#park(proc, pid, w, m.gen)) w.postMessage({ kind: 'spareGo', thread: null });
         break;
       }
+      case 'moduleStore': {
+        const proc = String(pid).split(':')[0];
+        this.#noteModuleStore(proc, m.execGen, m.sab, w);
+        break;
+      }
       case 'threadSpare': {
         // A program with many modules has started (`Gex#offerSpare`): a
         // Worker for its first thread, caught up with them meanwhile.
         const proc = String(pid).split(':')[0];
+        if (m.spare?.moduleStore) this.#noteModuleStore(proc, m.spare.execGen, m.spare.moduleStore, w);
         // Offered again at a thread's start (`atThread`) by each Worker
         // that starts threads: the record the process has is kept.
         if (m.spare.atThread && this.#spareRec.get(proc)?.execGen === m.spare.execGen) break;
@@ -4276,6 +4368,7 @@ export class ProcessHost {
         // process exits or runs another program. Where a spare could not be
         // started, nor can it: the process then translates inline.
         const proc = String(pid).split(':')[0];
+        if (m.spare?.moduleStore) this.#noteModuleStore(proc, m.spare.execGen, m.spare.moduleStore, w);
         if (this.#foreign(proc) || !this.#extra?.shared || (SP_CODE && single.on)) {
           w.postMessage({ kind: 'fjitHelperNo' });
           break;
