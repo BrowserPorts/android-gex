@@ -981,7 +981,7 @@ pub fn page_align_down(v: u64) -> u64 {
 }
 
 /// On an M64 host, a brand-new guest memory starts all-zero across the entire
-/// high arena (`[IMAGE_ZONE64, DISPATCH_DIR64)` and `[HIGH_ARENA_BASE, LIMIT64)`),
+/// high arena (`[HIGH_ARENA_FLOOR64, DISPATCH_DIR64)` and `[HIGH_ARENA_BASE, LIMIT64)`),
 /// excluding the runtime's M64 tables in `[DISPATCH_DIR64, HIGH_ARENA_BASE)`.
 /// Recording these ranges clean from the start keeps `zero_new` and `fork`
 /// from scanning untouched `PROT_NONE` reservations (e.g. 2 GiB CFI shadow or
@@ -992,8 +992,8 @@ fn initial_high_clean() -> Vec<(u64, u64)> {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(2);
-    if gex_abi::IMAGE_ZONE64 < gex_abi::DISPATCH_DIR64 {
-        out.push((gex_abi::IMAGE_ZONE64, gex_abi::DISPATCH_DIR64));
+    if gex_abi::HIGH_ARENA_FLOOR64 < gex_abi::DISPATCH_DIR64 {
+        out.push((gex_abi::HIGH_ARENA_FLOOR64, gex_abi::DISPATCH_DIR64));
     }
     if gex_abi::HIGH_ARENA_BASE < gex_abi::LIMIT64 {
         out.push((gex_abi::HIGH_ARENA_BASE, gex_abi::LIMIT64));
@@ -1023,9 +1023,14 @@ impl MemoryMap {
             take: None,
             back: None,
             // Every process of a host with a 64-bit guest memory has the
-            // high arena.
-            high: gex_abi::mem64().then_some((gex_abi::IMAGE_ZONE64, gex_abi::LIMIT64)),
-            high_down: false,
+            // high arena. On AArch64 16 GiB (`HIGH_ARENA_DOWN64`), end the
+            // arena at `DISPATCH_DIR64` so small mappings never exhaust the
+            // 11 MiB slice above the tables needed by `std::alloc::System`.
+            high: gex_abi::mem64().then_some((
+                gex_abi::HIGH_ARENA_FLOOR64,
+                if gex_abi::HIGH_ARENA_DOWN64 { gex_abi::DISPATCH_DIR64 } else { gex_abi::LIMIT64 },
+            )),
+            high_down: gex_abi::mem64() && gex_abi::HIGH_ARENA_DOWN64,
             short: 0,
             clean: initial_high_clean(),
             fresh: None,
@@ -1214,7 +1219,7 @@ impl MemoryMap {
         fresh.clean.clear();
         if gex_abi::mem64() {
             for &(lo, hi) in &[
-                (gex_abi::IMAGE_ZONE64, gex_abi::DISPATCH_DIR64),
+                (gex_abi::HIGH_ARENA_FLOOR64, gex_abi::DISPATCH_DIR64),
                 (gex_abi::HIGH_ARENA_BASE, gex_abi::LIMIT64),
             ] {
                 for &(a, b) in &self.clean {
@@ -1429,8 +1434,39 @@ impl MemoryMap {
     /// 4 GiB, and an image whose base the data has taken relocates (or, with
     /// no relocations, fails to load), as on Windows.
     fn find_high(&self, len: u64) -> Option<u64> {
+        self.find_high_with_prot(len, 0, false)
+    }
+
+    fn find_high_with_prot(&self, len: u64, prot: u32, is_anon: bool) -> Option<u64> {
         let (lo, hi) = self.high?;
         let tables = |a: u64| gex_abi::mem64() && a < gex_abi::HIGH_TABLES_END && a + len > gex_abi::DISPATCH_DIR64;
+        // On AArch64 16 GiB builds (`HIGH_ARENA_DOWN64`), pack a 1..=2 GiB
+        // `PROT_NONE` anonymous reservation (such as bionic's 2 GiB CFI shadow)
+        // into `[HIGH_ARENA_FLOOR64, IMAGE_ZONE64)` (`[2 GiB, 4 GiB)`) first,
+        // leaving `[0, 2 GiB)` completely clear for the shim heap and ART's
+        // boot image at `0x7000_0000`, and preserving the full `11.97 GiB`
+        // contiguous band `[4 GiB, DISPATCH_DIR64)` for Scudo (8.25 GiB) +
+        // ART LinearAlloc + shadow map.
+        if self.high_down
+            && gex_abi::HIGH_ARENA_DOWN64
+            && is_anon
+            && prot == prot::NONE
+            && len >= (1 << 30)
+            && len <= (2 << 30)
+            && lo + len <= gex_abi::IMAGE_ZONE64
+        {
+            let mut candidate = lo;
+            while candidate + len <= gex_abi::IMAGE_ZONE64 {
+                if tables(candidate) {
+                    candidate = gex_abi::HIGH_TABLES_END;
+                    continue;
+                }
+                match self.vmas.iter().filter(|v| v.start < candidate + len && v.end > candidate).map(|v| v.end).max() {
+                    Some(end) => candidate = page_align_up(end),
+                    None => return Some(candidate),
+                }
+            }
+        }
         let found = if self.high_down {
             let mut candidate = hi;
             loop {
@@ -2257,16 +2293,23 @@ impl MemoryMap {
                 self.insert_mapped(addr, end, prot, name, origin);
                 return Ok(addr);
             }
-            // In AArch64 mem64, when a hint below 4 GiB is free in the guest's
-            // own map (`is_free`) but refused only because it touches runtime
-            // memory or the browser shim's heap, search top-down inside
-            // `[max(MMAP_TOP, low_arena_cursor), min(GUEST_MEM_BYTES, limit))`
-            // before falling through to the >= 4 GiB high arena. Placing these
-            // islands top-down keeps them away from the bottom-up shim heap
-            // while avoiding ART's `MemMap::MapInternal` page-by-page rescan.
-            let low_hi = gex_abi::GUEST_MEM_BYTES.min(self.limit());
-            let low_lo = page_align_up(gex_abi::MMAP_TOP.max(low_arena_cursor()));
-            if !gex_abi::X86 && gex_abi::mem64() && addr < low_hi && low_lo < low_hi && self.is_free(addr, end) {
+            // In AArch64 mem64, when a hint below 4 GiB is refused (because it
+            // touches runtime memory, the shim heap, or a packed reservation in
+            // `[2 GiB, 4 GiB)`), search top-down inside the free low-4GB window
+            // before falling through to the >= 4 GiB high arena so ART avoids
+            // page-by-page rescans in `MemMap::MapInternal`.
+            let low_hi = if gex_abi::HIGH_ARENA_DOWN64 {
+                gex_abi::HIGH_ARENA_FLOOR64
+            } else {
+                gex_abi::GUEST_MEM_BYTES
+            }
+            .min(self.limit());
+            let low_lo = page_align_up(if gex_abi::HIGH_ARENA_DOWN64 {
+                gex_abi::MMAP_BOTTOM.max(low_arena_cursor())
+            } else {
+                gex_abi::MMAP_TOP.max(low_arena_cursor())
+            });
+            if !gex_abi::X86 && gex_abi::mem64() && addr < gex_abi::GUEST_MEM_BYTES && low_lo < low_hi {
                 if let Some(low) = self.last_fit_aligned(low_lo, low_hi, len, PAGE_SIZE) {
                     if !hits_runtime(low, low + len) && self.claim(low, low + len).is_ok() {
                         self.insert_mapped(low, low + len, prot, name, origin);
@@ -2288,7 +2331,7 @@ impl MemoryMap {
         // which libraries and files filling down from MMAP_TOP had taken.
         let all_high = !gex_abi::X86 && gex_abi::mem64();
         if all_high || (prot & prot::EXEC == 0 && origin.is_none()) {
-            if let Some(start) = self.find_high(len) {
+            if let Some(start) = self.find_high_with_prot(len, prot, origin.is_none()) {
                 if let Some(back) = self.back {
                     back(start, start + len).ok_or(Errno::ENOMEM)?;
                 }

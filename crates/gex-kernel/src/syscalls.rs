@@ -1085,9 +1085,14 @@ pub fn set_outgrow_host(h: OutgrowHost) {
 /// probes its user space's top with a 1 MiB one in every process.
 const OUTGROW_MIN: u64 = 4 << 20;
 
-/// The largest one a 64-bit memory could hold: its high arena above the
-/// memory64 tables.
-const OUTGROW_MAX: u64 = gex_abi::LIMIT64 - gex_abi::HIGH_TABLES_END;
+/// The largest reservation a 64-bit memory could hold in a single contiguous
+/// high-arena span (below or above the M64 tables).
+const OUTGROW_MAX: u64 = {
+    let below = gex_abi::DISPATCH_DIR64.saturating_sub(gex_abi::HIGH_ARENA_FLOOR64);
+    let above = gex_abi::LIMIT64.saturating_sub(gex_abi::HIGH_TABLES_END);
+    if below > above { below } else { above }
+};
+const _: () = assert!(OUTGROW_MAX >= if !gex_abi::X86 || gex_abi::LIMIT64 > (16 << 30) { 11 << 30 } else { 7 << 30 });
 
 /// How soon after falling short an abnormal end counts as caused by it
 /// ([`outgrow_ending`]): 60 s. A program that cannot do without the

@@ -216,14 +216,23 @@ function buildAArch64Elf() {
   return elf;
 }
 
-await test('memory64 64 GiB sparse snapTake / snapFill above 4 GiB without linear scan', async () => {
-  const pages = 1048576n; // 64 GiB
-  const src = new WebAssembly.Memory({ address: 'i64', initial: pages, maximum: pages, shared: true });
+await test('memory64 sparse snapTake / snapFill above 4 GiB without linear scan', async () => {
+  let pages = 1048576n; // 64 GiB when host supports big64
+  let src;
+  try {
+    src = new WebAssembly.Memory({ address: 'i64', initial: pages, maximum: pages, shared: true });
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    pages = 262144n; // 16 GiB on stock V8 / Chrome
+    src = new WebAssembly.Memory({ address: 'i64', initial: pages, maximum: pages, shared: true });
+  }
+  const hiSpot = pages >= 1048576n ? 0x4_0000_3000 : 0x3_0000_3000; // 16 GiB or 12 GiB
+  const hiHint = pages >= 1048576n ? 0x4_0000_0000 : 0x3_0000_0000;
   const spots = [
     [0x20000, [0xaa, 0xbb, 0xcc, 0xdd]],
     [0x1_0000_1000, [0x11, 0x22, 0x33, 0x44]], // 4 GiB + 4 KiB
     [0x2_0000_2000, [0x55, 0x66, 0x77, 0x88]], // 8 GiB + 8 KiB
-    [0x4_0000_3000, [0x99, 0x00, 0xfe, 0xed]], // 16 GiB + 12 KiB
+    [hiSpot, [0x99, 0x00, 0xfe, 0xed]],
   ];
   for (const [at, bytes] of spots) {
     new Uint8Array(src.buffer, at, bytes.length).set(bytes);
@@ -232,14 +241,14 @@ await test('memory64 64 GiB sparse snapTake / snapFill above 4 GiB without linea
     [0, 0x40000],
     [0x1_0000_0000, 0x10000],
     [0x2_0000_0000, 0x10000],
-    [0x4_0000_0000, 0x10000],
+    [hiHint, 0x10000],
   ];
   const t0 = performance.now();
   const snap = snapTake(src.buffer, null, dirtyHints);
   const scanMs = performance.now() - t0;
   assert.equal(snapLength(snap), Number(pages * 65536n));
   assert.equal(snap.runs.length, 4);
-  assert.ok(scanMs < 200, `sparse 64 GiB scan took ${scanMs.toFixed(1)} ms (expected < 200 ms)`);
+  assert.ok(scanMs < 200, `sparse ${Number(pages / 16384n)} GiB scan took ${scanMs.toFixed(1)} ms (expected < 200 ms)`);
 
   const dst = new WebAssembly.Memory({ address: 'i64', initial: pages, maximum: pages, shared: true });
   snapFill(dst, snap);

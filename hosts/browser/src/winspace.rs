@@ -22,7 +22,7 @@ mod stub {
 
     pub(crate) fn arena_ceiling() -> u64 {
         if gex_abi::mem64() {
-            gex_abi::GUEST_MEM_BYTES
+            gex_abi::HIGH_ARENA_FLOOR64.min(gex_abi::GUEST_MEM_BYTES)
         } else {
             ARENA_CEILING.load(Ordering::Relaxed)
         }
@@ -104,7 +104,7 @@ mod imp {
 
     pub(crate) fn arena_ceiling() -> u64 {
         if gex_abi::mem64() {
-            gex_abi::GUEST_MEM_BYTES
+            gex_abi::HIGH_ARENA_FLOOR64.min(gex_abi::GUEST_MEM_BYTES)
         } else {
             ARENA_CEILING.load(Ordering::Relaxed)
         }

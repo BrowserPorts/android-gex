@@ -1693,9 +1693,11 @@ export class ProcessHost {
             savedSharedCold = true;
           }
         }
+        const big64 = !!(globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1');
         const meta = {
           version: 2,
           mem64: !!this.#extra?.mem64,
+          m64Layout: this.#extra?.mem64 ? { big64, maxPages: big64 ? 1048576 : 262144 } : undefined,
           procMem64,
           sharedColdStore: savedSharedCold ? 1 : undefined,
           stacks: { ...st },
@@ -1752,6 +1754,15 @@ export class ProcessHost {
     this.#restored = true;
     watchLibraries();
     if (!this.#kernel?.memory) throw new Error('restore: no global kernel');
+    if (meta.m64Layout) {
+      const hostBig64 = !!(globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1');
+      if (!!meta.m64Layout.big64 !== hostBig64) {
+        throw new Error(
+          `restore: snapshot m64Layout (big64=${!!meta.m64Layout.big64}, maxPages=${meta.m64Layout.maxPages}) `
+          + `does not match this runtime (big64=${hostBig64})`,
+        );
+      }
+    }
     if (kernel.refs?.length && (!sources || (sources.id ?? null) !== meta.bundle)) {
       throw new Error(`restore: the snapshot's pages are by reference to bundle ${meta.bundle}, and this session's is ${sources?.id ?? 'none'}`);
     }
@@ -1844,7 +1855,8 @@ export class ProcessHost {
         const is64 = this.#mem64(pid);
         const initPages = Math.ceil(snapLength(bytes) / 65536);
         const rawMax = meta.maxPages?.[pid];
-        const maxPages = Math.max(initPages, rawMax !== undefined ? Number(rawMax) : (is64 ? 1048576 : 65536));
+        const defaultM64Pages = (globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG64 === '1') ? 1048576 : 262144;
+        const maxPages = Math.max(initPages, rawMax !== undefined ? Number(rawMax) : (is64 ? defaultM64Pages : 65536));
         const memory = wasmMemory(
           is64
             ? { address: 'i64', initial: BigInt(initPages), maximum: BigInt(maxPages), shared: true }

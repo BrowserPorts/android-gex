@@ -5213,7 +5213,7 @@ fn arena_back(start: u64, end: u64) -> Option<u64> {
     // Below the tables, from 4 GiB (claimed whole as the guest's, see
     // `memmap::claim_fixed`; the memory is that long from the start, so
     // this only checks).
-    if gex_abi::mem64() && start >= gex_abi::IMAGE_ZONE64 && end <= gex_abi::DISPATCH_DIR64 {
+    if gex_abi::mem64() && start >= gex_abi::HIGH_ARENA_FLOOR64 && end <= gex_abi::DISPATCH_DIR64 {
         return grow_memory_to(end).then_some(start);
     }
     if end > gex_abi::HIGH_ARENA_BASE && gex_abi::mem64() {
@@ -5279,7 +5279,7 @@ fn arena_back(start: u64, end: u64) -> Option<u64> {
         {
             return Some(gex_kernel::mem::BACKED_ISLAND);
         }
-        if end > gex_abi::MMAP_TOP {
+        if start >= floor || end > winspace::arena_ceiling() {
             return None;
         }
     }
@@ -8342,8 +8342,8 @@ pub extern "C" fn gex_image_runs64(start: u64, end: u64, out: u32, cap: u32) -> 
 
 /// Upper bound of all non-VMA runtime allocations (low metadata, shim heap,
 /// Worker stacks, placement window, image island, inherited low image) below
-/// `DISPATCH_DIR64`. Used by memory64 snapshot scanning so unallocated low
-/// address space `[arena_top, IMAGE_ZONE64)` is never read or faulted.
+/// `arena_ceiling()`. Used by memory64 snapshot scanning so unallocated low
+/// address space `[arena_top, HIGH_ARENA_FLOOR64)` is never read or faulted.
 #[no_mangle]
 pub extern "C" fn gex_arena_top() -> u64 {
     let mut base = ARENA_NEXT
@@ -8356,7 +8356,7 @@ pub extern "C" fn gex_arena_top() -> u64 {
         base = base.max(ADOPTED_TOP.load(std::sync::atomic::Ordering::Acquire));
     }
     if gex_abi::mem64() {
-        base.min(gex_abi::DISPATCH_DIR64)
+        base.min(winspace::arena_ceiling())
     } else {
         base.max(used_top())
     }
@@ -8470,7 +8470,8 @@ pub extern "C" fn gex_heap_used_kib() -> i32 {
 #[no_mangle]
 pub extern "C" fn gex_heap_total_kib() -> i32 {
     let base = (&raw const __heap_base) as usize;
-    ((gex_abi::GUEST_MEM_BYTES as usize - base - 65536) / 1024) as i32
+    let ceil = winspace::arena_ceiling() as usize;
+    (ceil.saturating_sub(base).saturating_sub(65536) / 1024) as i32
 }
 
 /// Reserve `len` bytes of this module's own heap and return a guest address
@@ -13576,15 +13577,15 @@ pub(crate) fn wine64_unix_call_entry() -> u64 {
 /// (backing-store.cc `GrowWasmMemoryInPlace`), which is `VirtualAlloc
 /// (MEM_COMMIT)` there (platform-win32.cc), so every byte up to the
 /// highest mapping is charged, touched or not. The default is therefore
-/// the M64 tables' start, [`gex_abi::DISPATCH_DIR64`], and the memory starts
-/// 8 GiB and 17 MiB long. Wine's anonymous memory is the kernel's, so it
+/// 8 GiB (below [`gex_abi::DISPATCH_DIR64`] in both 16 GiB and `big64`
+/// layouts). Wine's anonymous memory is the kernel's, so it
 /// must lie below the top too: the high arena is `[4 GiB, top)`, filled
 /// from the top down (`MemoryMap::find_high`), so that images at their own
 /// low bases there (Free Pascal's 0x100000000, 0x140000000, 0x180000000)
 /// are reached last. `GEX_W64_TOP` may raise the top as far as
 /// [`gex_abi::LIMIT64`]: the arena then reaches past the tables, and the
 /// memory is that long from the start.
-const WINE64_TOP_M64: u64 = gex_abi::DISPATCH_DIR64;
+const WINE64_TOP_M64: u64 = 8 << 30;
 const _: () = assert!(WINE64_TOP_M64.is_power_of_two() && WINE64_TOP_M64 <= gex_abi::DISPATCH_DIR64 && gex_abi::IMAGE_ZONE64 < WINE64_TOP_M64);
 
 /// The lowest top `GEX_W64_TOP` may ask for: 512 MiB of space above 4 GiB.

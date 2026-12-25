@@ -136,22 +136,47 @@ pub const LIMIT64_PAGES: u64 = LIMIT64 / WASM_PAGE;
 /// An M64 process's dense per-page tables: its dispatch
 /// directory, one `u32` for every page of `[0, LIMIT64)`, so code can live
 /// anywhere in the memory (a W^X JIT's high pages made executable), and its
-/// [`PATCHED_PAGES`] bits after it. At 8 GiB, so that `[4 GiB, 8 GiB)`
-/// holds nothing of gex's when a process starts (the high arena's data
-/// comes later, and in 64-bit Wine from the top down), and a Windows
-/// image keeps the base it was linked at there -- Free Pascal's x86-64
-/// exe at 0x100000000 (no relocations: at 4 GiB, where these tables were,
-/// such an exe could not start), MSVC's and MinGW's at 0x140000000, a
-/// DLL's at 0x180000000. An M32 process uses the low region's directory
-/// instead; see [`dispatch_dir`].
-pub const DISPATCH_DIR64: u64 = 8 << 30;
+/// [`PATCHED_PAGES`] bits after it.
+///
+/// With `big64` (64 GiB) or x86-64 (keeping Wine's default 8 GiB commit
+/// footprint unchanged), placed at 8 GiB so `[4 GiB, 8 GiB)` stays clear for
+/// 64-bit Windows images (Free Pascal 0x100000000, MSVC/MinGW 0x140000000,
+/// DLLs 0x180000000). On AArch64 without `big64` (16 GiB, stock V8/Chrome
+/// memory64 cap), placed near the top at `16 GiB - 32 MiB` (`0x3_FE00_0000`),
+/// leaving `[4 GiB, 15.97 GiB)` (11.97 GiB contiguous) below the tables so
+/// Android's large contiguous reservations (Scudo 8.25 GiB + ART LinearAlloc)
+/// fit without splitting the 16 GiB space in half. An M32 process uses the
+/// low region's directory instead; see [`dispatch_dir`].
+pub const DISPATCH_DIR64: u64 = if X86 || cfg!(feature = "big64") {
+    8 << 30
+} else {
+    (16 << 30) - (32 << 20)
+};
 
-/// The bottom of an M64 memory's high arena: the guest's data above
-/// everything a wasm32 process has, filled bottom-up to [`LIMIT64`] around
-/// the M64 tables, and in 64-bit Wine top-down from its top
-/// ([`DISPATCH_DIR64`] by default), so that its images at their own low
-/// bases (0x100000000, 0x140000000) are reached by the data last.
+/// The bottom of an M64 memory's high arena above 4 GiB: kept at 4 GiB for
+/// Wine/x86-64 (so Windows images at 0x100000000, 0x140000000 stay intact)
+/// and `big64`.
 pub const IMAGE_ZONE64: u64 = 1 << 32;
+
+/// Floor of the M64 high arena: `IMAGE_ZONE64` (4 GiB) on x86-64 and `big64`,
+/// or `MMAP_TOP` (2 GiB) on AArch64 16 GiB builds so `[2 GiB, 4 GiB)` holds a
+/// 2 GiB anonymous `PROT_NONE` reservation (bionic's CFI shadow) while leaving
+/// `[0, 2 GiB)` completely clear for the shim heap, ART's boot image at
+/// `0x7000_0000`, and `dalvik-main space`, and `[4 GiB, 15.97 GiB)` (11.97 GiB
+/// contiguous) for Scudo + ART LinearAlloc & shadow reservations.
+pub const HIGH_ARENA_FLOOR64: u64 = if !X86 && !cfg!(feature = "big64") {
+    MMAP_TOP
+} else {
+    IMAGE_ZONE64
+};
+
+/// Whether an M64 process fills its high arena top-down from `DISPATCH_DIR64`
+/// by default: true on AArch64 16 GiB builds so `[4 GiB, 15.97 GiB)` is
+/// consumed first while `[2 GiB, 4 GiB)` is used for large `PROT_NONE`
+/// reservations (such as the 2 GiB CFI shadow) and overflow.
+pub const HIGH_ARENA_DOWN64: bool = !X86 && !cfg!(feature = "big64");
+
+const _: () = assert!(!HIGH_ARENA_DOWN64 || HIGH_ARENA_FLOOR64 + (2 << 30) <= IMAGE_ZONE64);
 
 /// Pages [`DISPATCH_DIR64`] covers: all of [`LIMIT64`].
 pub const DISPATCH_MAX_PAGES64: u64 = LIMIT64 / DISPATCH_PAGE;
@@ -1644,9 +1669,15 @@ mod tests {
         assert!(INTERP_BASE < STACK_TOP);
         assert!(STACK_TOP <= MMAP_BOTTOM);
         assert!(MMAP_TOP <= GUEST_LIMIT);
-        // The M64 tables sit above every M32 address and the image zone
-        // `[4 GiB, 8 GiB)`, below the arena.
+        // The M64 tables sit above every M32 address and the Wine image zone
+        // `[4 GiB, 8 GiB)`, and fit in the 16-bit MiB packing of `gex_m64_tables`.
         assert!(DISPATCH_DIR64 >= GUEST_LIMIT && DISPATCH_DIR64 >= 8 << 30);
+        assert!(DISPATCH_DIR64 % (1 << 20) == 0 && HIGH_TABLES_END % (1 << 20) == 0);
+        assert!((HIGH_TABLES_END >> 20) <= 0xffff);
+        let below = DISPATCH_DIR64.saturating_sub(HIGH_ARENA_FLOOR64);
+        let above = LIMIT64.saturating_sub(HIGH_TABLES_END);
+        let min_span = if !X86 || cfg!(feature = "big64") { 11 << 30 } else { 7 << 30 };
+        assert!(below.max(above) >= min_span);
         assert!(DISPATCH_MAX_PAGES64 * DISPATCH_PAGE == LIMIT64);
         assert!(PATCHED_PAGES64 + DISPATCH_MAX_PAGES64 / 8 <= PERM_TABLE64);
         assert!(PERM_TABLE64 + PERM_TABLE64_BYTES <= HIGH_TABLES_END);
