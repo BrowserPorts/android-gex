@@ -713,6 +713,20 @@ impl Dma for NodeDma {
     }
 }
 
+fn attach_frame_sink(r: &mut Renderer, frame_path: Option<String>) {
+    let frame_path = frame_path.or_else(|| std::env::var("GEX_GFXSTREAM_FRAME").ok());
+    if let Some(path) = frame_path.filter(|s| !s.is_empty()) {
+        let path = std::path::PathBuf::from(path);
+        r.set_sink_throttled(std::time::Duration::from_secs(1), Box::new(move |f: &GfxFrame| {
+            let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
+            for px in f.rgba.chunks_exact(4) {
+                out.extend_from_slice(&px[..3]);
+            }
+            let _ = std::fs::write(&path, out);
+        }));
+    }
+}
+
 fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<String>) -> Result<Arc<Mutex<Renderer>>, String> {
     let mut st = gfx_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = &st.renderer {
@@ -728,22 +742,7 @@ fn ensure_gfx_renderer(width: u32, height: u32, dpi: u32, frame_path: Option<Str
         },
     )?;
     r.set_dma(Box::new(NodeDma));
-    let frame_path = frame_path.or_else(|| std::env::var("GEX_GFXSTREAM_FRAME").ok());
-    if let Some(path) = frame_path.filter(|s| !s.is_empty()) {
-        let path = std::path::PathBuf::from(path);
-        let mut last: Option<std::time::Instant> = None;
-        r.set_sink(Box::new(move |f: &GfxFrame| {
-            if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
-                return;
-            }
-            last = Some(std::time::Instant::now());
-            let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
-            for px in f.rgba.chunks_exact(4) {
-                out.extend_from_slice(&px[..3]);
-            }
-            let _ = std::fs::write(&path, out);
-        }));
-    }
+    attach_frame_sink(&mut r, frame_path);
     let arc = Arc::new(Mutex::new(r));
     st.renderer = Some(Arc::clone(&arc));
     st.display = Some((width, height, dpi));

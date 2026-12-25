@@ -114,6 +114,8 @@ pub struct Renderer {
     /// (EGL_BAD_ACCESS), and a failure says which thread holds it.
     current_on: std::collections::HashMap<u32, std::thread::ThreadId>,
     sink: Option<compose::Sink>,
+    sink_min_interval: Option<std::time::Duration>,
+    last_sink_at: Option<std::time::Instant>,
     /// The guest's syncs (`glFenceSyncAEMU`) by handle, from 1.
     syncs: std::collections::HashMap<u64, usize>,
     next_sync: u64,
@@ -213,7 +215,7 @@ impl Renderer {
         unsafe { eglMakeCurrent(display, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         let max_version = if features.gles_dynamic_version { max_version_of(&host_version) } else { MaxVersion::Es2 };
         let configs = config::Configs::new(display, max_version > MaxVersion::Es2);
-        Ok(Renderer { display, egl_version: TRANSLATOR_EGL_VERSION, configs, features, max_version, host_extensions, root, root_surface, size, objects: Default::default(), threads: 0, drawer: None, shown: 0, posts: 0, displays: Default::default(), current_on: Default::default(), sink: None, syncs: Default::default(), next_sync: 0, dma: None, fences: Default::default(), next_fence: 0 })
+        Ok(Renderer { display, egl_version: TRANSLATOR_EGL_VERSION, configs, features, max_version, host_extensions, root, root_surface, size, objects: Default::default(), threads: 0, drawer: None, shown: 0, posts: 0, displays: Default::default(), current_on: Default::default(), sink: None, sink_min_interval: None, last_sink_at: None, syncs: Default::default(), next_sync: 0, dma: None, fences: Default::default(), next_fence: 0 })
     }
 
     /// `rcGetGLString`'s answer for `name`: the translator's string for the
@@ -1390,5 +1392,37 @@ mod tests {
         assert_eq!(r.objects.color_buffers.len(), 1);
         r.release_color_buffer(cb as u32);
         assert!(r.objects.color_buffers.is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs the host's Mesa EGL"]
+    fn throttled_sink_skips_rapid_posts_and_emit_shown_does_not_arm_throttle() {
+        let r = Renderer::new(Features::default(), DisplaySize { width: 4, height: 4, dpi_x: 160, dpi_y: 160 }).unwrap();
+        let renderer = Arc::new(Mutex::new(r));
+        let frames: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let got = frames.clone();
+        let mut t = Thread::new(renderer.clone());
+        let mut w = 0u32.to_le_bytes().to_vec();
+        w.extend(encode("rcCreateColorBufferDMA", &[P::V(4), P::V(4), P::V(gl::GL_RGBA as u64), P::V(0)]));
+        let a = t.feed(&w);
+        let cb = i32_at(&a, 0) as u32;
+
+        // Post with no sink yet, then attach throttled sink and emit_shown once.
+        t.feed(&encode("rcFBPost", &[P::V(cb as u64)]));
+        {
+            let mut r = renderer.lock().unwrap();
+            assert_eq!(r.posts, 1);
+            r.set_sink_throttled(std::time::Duration::from_secs(60), Box::new(move |f| got.lock().unwrap().push(f.number)));
+            r.emit_shown();
+            assert_eq!(r.posts, 1);
+        }
+        assert_eq!(*frames.lock().unwrap(), vec![1]);
+
+        // Two rapid live posts: first emits immediately (emit_shown did not arm throttle),
+        // second is throttled while still advancing posts.
+        t.feed(&encode("rcFBPost", &[P::V(cb as u64)]));
+        t.feed(&encode("rcFBPost", &[P::V(cb as u64)]));
+        assert_eq!(renderer.lock().unwrap().posts, 3);
+        assert_eq!(*frames.lock().unwrap(), vec![1, 2]);
     }
 }

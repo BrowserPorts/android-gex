@@ -63,14 +63,9 @@ fn renderer() -> Option<Arc<Mutex<Renderer>>> {
     R.get_or_init(|| match Renderer::new(Features::default(), size()) {
         Ok(mut r) => {
             r.set_dma(Box::new(AddressSpace));
-            if let Some(path) = std::env::var_os("GEX_GFXSTREAM_FRAME") {
+            if let Some(path) = std::env::var_os("GEX_GFXSTREAM_FRAME").filter(|s| !s.is_empty()) {
                 let path = std::path::PathBuf::from(path);
-                let mut last: Option<std::time::Instant> = None;
-                r.set_sink(Box::new(move |f: &Frame| {
-                    if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
-                        return;
-                    }
-                    last = Some(std::time::Instant::now());
+                r.set_sink_throttled(std::time::Duration::from_secs(1), Box::new(move |f: &Frame| {
                     let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
                     for px in f.rgba.chunks_exact(4) {
                         out.extend_from_slice(&px[..3]);

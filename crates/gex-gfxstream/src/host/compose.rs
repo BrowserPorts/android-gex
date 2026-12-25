@@ -399,6 +399,12 @@ impl Renderer {
         if self.sink.is_none() {
             return;
         }
+        if let Some(min) = self.sink_min_interval {
+            if self.last_sink_at.is_some_and(|t| t.elapsed() < min) {
+                return;
+            }
+        }
+        self.last_sink_at = Some(std::time::Instant::now());
         let rgba = self.read_color_buffer(handle, 0, 0, w as i32, h as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, (w * h * 4) as usize);
         let frame = Frame { width: w, height: h, rgba, number: self.posts };
         if let Some(s) = self.sink.as_mut() {
@@ -406,9 +412,37 @@ impl Renderer {
         }
     }
 
-    /// Where posted frames go.
+    /// Emit the currently shown color buffer to the sink once without
+    /// advancing `posts` or arming `last_sink_at` (so the next live post
+    /// still emits immediately).
+    pub fn emit_shown(&mut self) {
+        if self.shown == 0 || self.sink.is_none() {
+            return;
+        }
+        let handle = self.shown;
+        let Some((w, h)) = self.objects.color_buffers.get(&handle).map(|c| (c.width, c.height)) else {
+            return;
+        };
+        let rgba = self.read_color_buffer(handle, 0, 0, w as i32, h as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, (w * h * 4) as usize);
+        let frame = Frame { width: w, height: h, rgba, number: self.posts };
+        if let Some(s) = self.sink.as_mut() {
+            s(&frame);
+        }
+    }
+
+    /// Where posted frames go (unthrottled).
     pub fn set_sink(&mut self, sink: Sink) {
         self.sink = Some(sink);
+        self.sink_min_interval = None;
+        self.last_sink_at = None;
+    }
+
+    /// Where posted frames go, skipping `glReadPixels` when fewer than
+    /// `min_interval` has elapsed since the previous emitted frame.
+    pub fn set_sink_throttled(&mut self, min_interval: std::time::Duration, sink: Sink) {
+        self.sink = Some(sink);
+        self.sink_min_interval = Some(min_interval);
+        self.last_sink_at = None;
     }
 }
 
