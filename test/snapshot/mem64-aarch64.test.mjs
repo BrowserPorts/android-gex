@@ -5,7 +5,7 @@
 //   GEX_NODE=/path/to/node $GEX_NODE test/snapshot/mem64-aarch64.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -462,6 +462,8 @@ await test('AArch64 memory64 translated ELF snapshot (gex_image_runs64 + /gexdat
 // Optional live gex_node_gl addon gfxstream snapshot/restore test (when addon
 // exports gfxstreamSnapshot / gfxstreamRestore).
 if (process.env.GEX_SNAP_GL_ADDON && existsSync(process.env.GEX_SNAP_GL_ADDON)) {
+  const spillDir = mkdtempSync(join(tmpdir(), 'gex-gfx-spill-'));
+  try {
   await test('gex_node_gl addon gfxstream + DMA + pipes snapshot/restore roundtrip', async () => {
     const work = mkdtempSync(join(tmpdir(), 'gex-gfx-snap-'));
     try {
@@ -471,7 +473,9 @@ if (process.env.GEX_SNAP_GL_ADDON && existsSync(process.env.GEX_SNAP_GL_ADDON)) 
       assert.equal(typeof gl.gfxstreamRecordStart, 'function');
       assert.equal(typeof gl.gfxstreamSnapshot, 'function');
       assert.equal(typeof gl.gfxstreamRestore, 'function');
-      gl.gfxstreamRecordStart();
+      // Exercise file-backed unlinked spill directory via N-API (same path as run-node.mjs)
+      gl.gfxstreamRecordStart(spillDir);
+      assert.equal(readdirSync(spillDir).length, 0, 'spill file must be unlinked immediately');
       const off = gl.gfxstreamDmaAlloc(4096);
       assert.ok(off >= 0);
       const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -612,6 +616,9 @@ if (process.env.GEX_SNAP_GL_ADDON && existsSync(process.env.GEX_SNAP_GL_ADDON)) 
       rmSync(work, { recursive: true, force: true });
     }
   });
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true });
+  }
 }
 
 console.log(`ALL ${passed} TESTS PASSED`);

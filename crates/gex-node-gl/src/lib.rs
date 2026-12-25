@@ -616,6 +616,9 @@ impl JournalStore {
             eprintln!("[gex] gfxstream journal write failed (disabling recording): {msg}");
             self.failed = Some(msg);
         }
+        // Drop any open unlinked spill file immediately so disk space is reclaimed
+        // on ENOSPC rather than staying pinned until process exit.
+        self.backing = JournalBacking::Mem(Vec::new());
         JOURNAL_ON.store(false, Ordering::SeqCst);
     }
 
@@ -936,11 +939,16 @@ impl Dma for NodeDma {
     }
 }
 
+#[cfg(test)]
+static SINK_EMIT_COUNT: AtomicU64 = AtomicU64::new(0);
+
 fn attach_frame_sink(r: &mut Renderer, frame_path: Option<String>) {
     let frame_path = frame_path.or_else(|| std::env::var("GEX_GFXSTREAM_FRAME").ok());
     if let Some(path) = frame_path.filter(|s| !s.is_empty()) {
         let path = std::path::PathBuf::from(path);
         r.set_sink_throttled(std::time::Duration::from_secs(1), Box::new(move |f: &GfxFrame| {
+            #[cfg(test)]
+            SINK_EMIT_COUNT.fetch_add(1, Ordering::SeqCst);
             let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
             for px in f.rgba.chunks_exact(4) {
                 out.extend_from_slice(&px[..3]);
@@ -1449,17 +1457,18 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
         return Err("truncated gfxstream snapshot".into());
     }
 
-    // Preflight-walk the tail (DMA blocks + live pipes) so truncated or corrupt
-    // snapshots fail cleanly without touching live host state.
+    // Preflight-walk the tail (DMA blocks + live pipes) so header/tail truncation,
+    // trailing bytes, or out-of-range DMA blocks fail before tearing down live state.
+    // (Journal body ops are validated as they stream during replay.)
     reader
         .seek(SeekFrom::Start(journal_end))
         .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
     let nblocks_pre = r_u32(reader)?;
     for _ in 0..nblocks_pre {
-        let _off = r_u64(reader)?;
+        let off = r_u64(reader)?;
         let len = r_u64(reader)?;
-        if len > MAX_DMA_BLOCK {
-            return Err(format!("invalid gfxstream snapshot DMA block size {len}"));
+        if len > MAX_DMA_BLOCK || off.checked_add(len).is_none_or(|e| e > DMA_AREA_SIZE) {
+            return Err(format!("invalid gfxstream snapshot DMA block {off:#x}+{len:#x}"));
         }
         r_skip(reader, total_len, len)?;
     }
@@ -1484,6 +1493,15 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
             }
             other => return Err(format!("unknown gfxstream pipe kind {other}")),
         }
+    }
+    let tail_end = reader
+        .stream_position()
+        .map_err(|e| format!("gfxstream snapshot seek error: {e}"))?;
+    if tail_end != total_len {
+        return Err(format!(
+            "trailing bytes in gfxstream snapshot ({} extra bytes)",
+            total_len.saturating_sub(tail_end)
+        ));
     }
     reader
         .seek(SeekFrom::Start(journal_start))
@@ -1512,11 +1530,11 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
         let mut scratch: Vec<u8> = Vec::new();
         let mut pending_batch: Option<(u32, Vec<u8>, Vec<usize>)> = None;
         while rem > 0 {
-            let op_t0 = op_stats.is_some().then(std::time::Instant::now);
             let op = j_u8(reader, &mut rem)?;
             if op != JOP_WRITE {
                 flush_replay_batch(&mut pending_batch, &mut op_stats)?;
             }
+            let mut op_t0 = op_stats.is_some().then(std::time::Instant::now);
             match op {
                 JOP_INIT => {
                     let w = j_u32(reader, &mut rem)?;
@@ -1552,6 +1570,7 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
                     let same_batch = batch_on && pending_batch.as_ref().is_some_and(|(h, _, _)| *h == handle);
                     if !same_batch {
                         flush_replay_batch(&mut pending_batch, &mut op_stats)?;
+                        op_t0 = op_stats.is_some().then(std::time::Instant::now);
                     }
                     let is_opengles = if same_batch {
                         true
@@ -1754,12 +1773,16 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
         drop(st);
         let mut final_posts = 0u64;
         let mut final_cbs = 0usize;
+        let mut total_ns = 0u64;
         if let Some(r) = renderer {
             let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
             r.finish_root();
             r.drop_signaled_destroy_fences();
             if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
                 s.drain_ns = t0.elapsed().as_nanos() as u64;
+            }
+            if let Some(t0) = replay_t0 {
+                total_ns = t0.elapsed().as_nanos() as u64;
             }
             final_posts = r.posts();
             final_cbs = r.color_buffer_count();
@@ -1769,21 +1792,28 @@ fn gfxstream_restore_from_reader_opts<R: std::io::BufRead + std::io::Seek>(
             }
             attach_frame_sink(&mut r, None);
             r.emit_shown();
-        } else if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
-            s.drain_ns = t0.elapsed().as_nanos() as u64;
+        } else {
+            if let (Some(s), Some(t0)) = (op_stats.as_mut(), drain_t0) {
+                s.drain_ns = t0.elapsed().as_nanos() as u64;
+            }
+            if let Some(t0) = replay_t0 {
+                total_ns = t0.elapsed().as_nanos() as u64;
+            }
         }
-        if let (Some(mut s), Some(t0), Some(cs)) = (op_stats, replay_t0, call_stats) {
+        if let (Some(mut s), Some(cs)) = (op_stats, call_stats) {
             let calls = cs.lock().unwrap_or_else(|e| e.into_inner());
-            s.print(t0.elapsed().as_nanos() as u64, final_posts, final_cbs, &calls);
+            s.print(total_ns, final_posts, final_cbs, &calls);
         }
         Ok(())
     })();
 
     if res.is_ok() {
         let mut j = journal().lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = j.reset_preserving_mode() {
+        if !was_recording {
+            j.clear_to_mem();
+        } else if let Err(e) = j.reset_preserving_mode() {
             j.mark_failed(e);
-        } else if was_recording && jlen > 0 {
+        } else if jlen > 0 {
             if let Err(e) = reader.seek(SeekFrom::Start(journal_start)) {
                 j.mark_failed(format!("seek journal for copy-back: {e}"));
             } else {
@@ -3589,13 +3619,17 @@ mod tests {
             PROC_ID.store(5, Ordering::SeqCst);
             DMA_CHANGES.store(42, Ordering::Relaxed);
         };
+        // Cross the 256 KiB BufWriter boundary during both recording and read_at copy-out
+        let big_payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i * 31 + 7) as u8).collect();
         let record_part1 = || {
             let mut a = dma_area().lock().unwrap();
-            let off0 = a.place(4096).unwrap();
-            a.blocks.insert(off0, vec![0u8; 4096]);
-            j_record_dma_alloc(off0, 4096);
+            let off0 = a.place(512 * 1024).unwrap();
+            a.blocks.insert(off0, vec![0u8; 512 * 1024]);
+            j_record_dma_alloc(off0, 512 * 1024);
             assert!(a.write_off(off0 + 16, b"spill-check-1"));
             j_record_dma_write(off0 + 16, b"spill-check-1");
+            assert!(a.write_off(off0 + 4096, &big_payload));
+            j_record_dma_write(off0 + 4096, &big_payload);
             off0
         };
 
@@ -3639,7 +3673,8 @@ mod tests {
             }
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
-        let mut bad_out = FailingWriter { left: 48 };
+        // Fail mid-copy_to_writer (header is 49 bytes; fail 10 bytes into journal copy)
+        let mut bad_out = FailingWriter { left: 49 + 10 };
         assert!(gfxstream_snapshot_to_writer(&mut bad_out).is_err());
 
         // Append more ops after failed copy and take second snapshot
@@ -3653,17 +3688,46 @@ mod tests {
         gfxstream_restore_bytes(&file_snap2).expect("restore second snapshot after failed first copy");
         let mut b1 = [0u8; 13];
         let mut b2 = [0u8; 14];
+        let mut b_big = vec![0u8; big_payload.len()];
         assert!(dma_area().lock().unwrap().read_off(off0 + 16, &mut b1));
         assert!(dma_area().lock().unwrap().read_off(off0 + 64, &mut b2));
+        assert!(dma_area().lock().unwrap().read_off(off0 + 4096, &mut b_big));
         assert_eq!(&b1, b"spill-check-1");
         assert_eq!(&b2, b"after-resume-2");
+        assert_eq!(b_big, big_payload);
 
-        // 4. Injected journal write failure disables recording and makes snapshot fail
+        // 4. Write failure disables recording, releases spill fd, and makes snapshot fail
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(full_file) = std::fs::OpenOptions::new().write(true).open("/dev/full") {
+                reset_state();
+                {
+                    let mut j = journal().lock().unwrap();
+                    *j = JournalStore {
+                        backing: JournalBacking::File {
+                            writer: std::io::BufWriter::with_capacity(64, full_file),
+                            advised: 0,
+                        },
+                        len: 0,
+                        failed: None,
+                        spill_dir: None,
+                    };
+                }
+                JOURNAL_ON.store(true, Ordering::SeqCst);
+                let chunk = vec![0xabu8; 128];
+                j_record_dma_write(0, &chunk);
+                assert!(!JOURNAL_ON.load(Ordering::SeqCst), "ENOSPC must disable recording");
+                assert!(matches!(journal().lock().unwrap().backing, JournalBacking::Mem(_)), "failed journal must drop spill fd");
+                let mut out = Vec::new();
+                assert!(gfxstream_snapshot_to_writer(&mut out).is_err());
+            }
+        }
         journal().lock().unwrap().mark_failed("simulated ENOSPC".into());
         assert!(!JOURNAL_ON.load(Ordering::SeqCst));
+        assert!(matches!(journal().lock().unwrap().backing, JournalBacking::Mem(_)));
         let mut out = Vec::new();
         let err = gfxstream_snapshot_to_writer(&mut out).unwrap_err();
-        assert!(err.to_string().contains("simulated ENOSPC"), "unexpected error: {err}");
+        assert!(err.to_string().contains("ENOSPC") || err.to_string().contains("space"), "unexpected error: {err}");
 
         // 5. Missing spill dir fails immediately on fresh start (no silent fallback)
         reset_state();
@@ -3695,16 +3759,48 @@ mod tests {
         let valid_snap = gfxstream_snapshot_bytes();
         let jlen_before = JOURNAL_LEN.load(Ordering::Relaxed);
 
-        // Truncate the tail (missing last 2 bytes of DMA block) -> preflight must reject
-        // and leave live DMA + journal completely untouched!
-        let truncated = &valid_snap[..valid_snap.len() - 2];
-        let err = gfxstream_restore_bytes(truncated).unwrap_err();
-        assert!(err.contains("truncated"), "unexpected error: {err}");
-        let mut check = [0u8; 9];
-        assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check));
-        assert_eq!(&check, b"live-data");
-        assert_eq!(JOURNAL_LEN.load(Ordering::Relaxed), jlen_before);
-        assert!(JOURNAL_ON.load(Ordering::SeqCst));
+        // Every truncated prefix (mid-header, mid-journal, mid-DMA-block via r_skip,
+        // and mid-pipe-tail) plus trailing bytes and out-of-range DMA offsets must be
+        // rejected by preflight with live DMA + journal completely untouched!
+        let mut cut_points = vec![0usize, 4, 8, 20, 48, 49, 60, valid_snap.len() - 2048, valid_snap.len() - 6, valid_snap.len() - 2, valid_snap.len() - 1];
+        cut_points.retain(|&n| n < valid_snap.len());
+        for cut in cut_points {
+            let err = gfxstream_restore_bytes(&valid_snap[..cut]).unwrap_err();
+            assert!(!err.is_empty(), "prefix len {cut} must fail");
+            let mut check = [0u8; 9];
+            assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check));
+            assert_eq!(&check, b"live-data");
+            assert_eq!(JOURNAL_LEN.load(Ordering::Relaxed), jlen_before);
+            assert!(JOURNAL_ON.load(Ordering::SeqCst));
+        }
+
+        // Trailing bytes after a valid tail must be rejected without touching live state
+        let mut with_trailing = valid_snap.clone();
+        with_trailing.push(0x42);
+        let err = gfxstream_restore_bytes(&with_trailing).unwrap_err();
+        assert!(err.contains("trailing bytes"), "unexpected trailing-bytes error: {err}");
+        let mut check_t = [0u8; 9];
+        assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check_t));
+        assert_eq!(&check_t, b"live-data");
+
+        // Out-of-range DMA offset in tail must be rejected by preflight without touching live state
+        let mut bad_off = Vec::new();
+        bad_off.extend_from_slice(GFX_SNAP_MAGIC);
+        bad_off.extend_from_slice(&[0u8; 13]);
+        bad_off.extend_from_slice(&1u32.to_le_bytes());
+        bad_off.extend_from_slice(&0u64.to_le_bytes());
+        bad_off.extend_from_slice(&1u64.to_le_bytes());
+        bad_off.extend_from_slice(&0u64.to_le_bytes()); // empty journal
+        bad_off.extend_from_slice(&1u32.to_le_bytes()); // 1 DMA block
+        bad_off.extend_from_slice(&(DMA_AREA_SIZE - 2048).to_le_bytes()); // off
+        bad_off.extend_from_slice(&4096u64.to_le_bytes()); // off + len > DMA_AREA_SIZE
+        bad_off.extend_from_slice(&vec![0u8; 4096]);
+        bad_off.extend_from_slice(&0u32.to_le_bytes());
+        let err = gfxstream_restore_bytes(&bad_off).unwrap_err();
+        assert!(err.contains("invalid gfxstream snapshot DMA block"), "unexpected bad-off error: {err}");
+        let mut check_o = [0u8; 9];
+        assert!(dma_area().lock().unwrap().read_off(off + 8, &mut check_o));
+        assert_eq!(&check_o, b"live-data");
 
         // Now test a valid header+tail whose journal fails mid-replay (alloc succeeds, then bad DMA write).
         let mut bad_mid = Vec::new();
@@ -3842,29 +3938,45 @@ mod tests {
         j_record_write(h, &post);
 
         gfx_state().lock().unwrap().pipes.insert(h, pipe);
+        // Capture live renderer digest before snapshot so replays are checked against live ground truth
+        let live_digest = {
+            let r = gfx_state().lock().unwrap().renderer.clone().unwrap();
+            let mut r = r.lock().unwrap();
+            r.finish_root();
+            r.state_digest()
+        };
+        let mut expected_ppm = b"P6\n8 8\n255\n".to_vec();
+        for px in px1.chunks_exact(4) {
+            expected_ppm.extend_from_slice(&px[..3]);
+        }
         let snap = gfxstream_snapshot_bytes();
         let _ = std::fs::remove_file(&frame_path);
 
-        // Unbatched replay
+        // Unbatched replay: must emit sink EXACTLY ONCE (not during 2 replayed rcFBPosts)
+        SINK_EMIT_COUNT.store(0, Ordering::SeqCst);
         {
             let mut c = std::io::Cursor::new(snap.as_slice());
             gfxstream_restore_from_reader_opts(&mut c, None, false).expect("unbatched replay");
         }
-        assert!(frame_path.exists(), "replay must emit final shown frame once");
+        assert_eq!(SINK_EMIT_COUNT.load(Ordering::SeqCst), 1, "unbatched replay must emit sink exactly once");
         let ppm_unbatched = std::fs::read(&frame_path).unwrap();
         let d_unbatched = gfx_state().lock().unwrap().renderer.as_ref().unwrap().lock().unwrap().state_digest();
+        assert_eq!(d_unbatched, live_digest, "unbatched replay digest must match live renderer");
+        assert_eq!(ppm_unbatched, expected_ppm, "unbatched final PPM must match uploaded px1");
         let _ = std::fs::remove_file(&frame_path);
 
-        // Batched replay
+        // Batched replay: must also emit sink EXACTLY ONCE and match live digest & PPM
+        SINK_EMIT_COUNT.store(0, Ordering::SeqCst);
         {
             let mut c = std::io::Cursor::new(snap.as_slice());
             gfxstream_restore_from_reader_opts(&mut c, None, true).expect("batched replay");
         }
-        assert!(frame_path.exists(), "batched replay must emit final shown frame once");
+        assert_eq!(SINK_EMIT_COUNT.load(Ordering::SeqCst), 1, "batched replay must emit sink exactly once");
         let ppm_batched = std::fs::read(&frame_path).unwrap();
         let d_batched = gfx_state().lock().unwrap().renderer.as_ref().unwrap().lock().unwrap().state_digest();
+        assert_eq!(d_batched, live_digest, "batched replay digest must match live renderer");
         assert_eq!(d_batched, d_unbatched, "batched and unbatched replays must produce identical state digest");
-        assert_eq!(ppm_batched, ppm_unbatched, "batched and unbatched final frames must match");
+        assert_eq!(ppm_batched, expected_ppm, "batched final PPM must match uploaded px1");
 
         // Mid-batch stream break followed by another write in the same batch must fail in BOTH modes
         JOURNAL_ON.store(false, Ordering::SeqCst);
