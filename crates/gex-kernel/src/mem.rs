@@ -149,6 +149,10 @@ pub struct Vma {
     /// it, which `madvise(MADV_DONTNEED)` does not empty (the pages come
     /// back with what they held), as it empties a private one.
     pub shared_anon: bool,
+    /// True only for executable read-only segments placed into the interpreter
+    /// region by the kernel's own loader (`insert_loaded`). Never set by guest
+    /// `mmap` or `mprotect`.
+    pub interp: bool,
 }
 
 impl Vma {
@@ -173,6 +177,7 @@ impl Vma {
             && self.patched == next.patched
             && self.never_write == next.never_write
             && self.shared_anon == next.shared_anon
+            && self.interp == next.interp
             && continues(&self.origin, &next.origin)
             && continues(&self.code, &next.code)
     }
@@ -199,6 +204,7 @@ impl Vma {
             shown: self.shown.clone(),
             never_write: self.never_write,
             shared_anon: self.shared_anon,
+            interp: self.interp && (prot & prot::WRITE) == 0,
         }
     }
 }
@@ -1147,20 +1153,40 @@ impl MemoryMap {
         let n = b.len_of()?;
         let mut vmas = Vec::with_capacity(n);
         for _ in 0..n {
+            let start = b.u64()?;
+            let end = b.u64()?;
+            let prot = b.u32()?;
+            let name = b.str()?.to_string();
+            let origin = b.opt(|b| Ok((b.str()?.to_string(), b.u64()?)))?;
+            let code = b.opt(|b| Ok((b.str()?.to_string(), b.u64()?)))?;
+            let namings = b.u32()?;
+            let patched = b.bool()?;
+            let anon_name = text(&mut b)?;
+            let file_off = b.opt(|b| b.u64())?;
+            let shown = text(&mut b)?;
+            let never_write = b.bool()?;
+            let shared_anon = b.bool()?;
+            let interp_end = gex_abi::STACK_TOP - gex_abi::STACK_SIZE;
+            let interp = (gex_abi::INTERP_BASE..interp_end).contains(&start)
+                && origin.is_none()
+                && (prot & prot::EXEC) != 0
+                && (prot & prot::WRITE) == 0
+                && code.as_ref().is_some_and(|(id, _)| !id.starts_with(CONTENT_ID));
             vmas.push(Vma {
-                start: b.u64()?,
-                end: b.u64()?,
-                prot: b.u32()?,
-                name: b.str()?.to_string(),
-                origin: b.opt(|b| Ok((b.str()?.to_string(), b.u64()?)))?,
-                code: b.opt(|b| Ok((b.str()?.to_string(), b.u64()?)))?,
-                namings: b.u32()?,
-                patched: b.bool()?,
-                anon_name: text(&mut b)?,
-                file_off: b.opt(|b| b.u64())?,
-                shown: text(&mut b)?,
-                never_write: b.bool()?,
-                shared_anon: b.bool()?,
+                start,
+                end,
+                prot,
+                name,
+                origin,
+                code,
+                namings,
+                patched,
+                anon_name,
+                file_off,
+                shown,
+                never_write,
+                shared_anon,
+                interp,
             });
         }
         let start_stack = b.u64()?;
@@ -2019,6 +2045,7 @@ impl MemoryMap {
             shown: None,
             never_write: false,
             shared_anon: false,
+            interp: false,
         });
         self.vmas.sort_by_key(|v| v.start);
     }
@@ -2036,9 +2063,15 @@ impl MemoryMap {
         name: &str,
         code: Option<(String, u64)>,
     ) {
+        let interp_end = gex_abi::STACK_TOP - gex_abi::STACK_SIZE;
+        let is_interp = (gex_abi::INTERP_BASE..interp_end).contains(&start)
+            && (prot & prot::EXEC) != 0
+            && (prot & prot::WRITE) == 0
+            && code.as_ref().is_some_and(|(id, _)| !id.starts_with(CONTENT_ID));
         self.insert_from(start, end, prot, name, code);
         if let Some(v) = self.vmas.iter_mut().find(|v| v.start == page_align_down(start)) {
             v.origin = None;
+            v.interp = is_interp;
         }
     }
 
@@ -2097,6 +2130,7 @@ impl MemoryMap {
             shown: None,
             never_write: false,
             shared_anon: false,
+            interp: false,
         });
         // Sorted already but for the one just pushed: move it into place.
         let at = self.vmas[..self.vmas.len() - 1].partition_point(|v| v.start < aligned);

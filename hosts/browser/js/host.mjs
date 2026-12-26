@@ -2045,13 +2045,10 @@ export class ProcessHost {
         baseSet: hasBase,
         xlateLast: bx ? bx.slice(0, 12) : new Array(12).fill(0),
         xlateBase: bx ? bx.slice(0, 12) : new Array(12).fill(0),
-        xlateAccum: new Array(12).fill(0),
         sysUsLast: s.procBase?.sysUs ?? 0,
         sysUsBase: s.procBase?.sysUs ?? 0,
-        sysUsAccum: 0,
         sysCallsLast: s.procBase?.sysCalls ?? 0,
         sysCallsBase: s.procBase?.sysCalls ?? 0,
-        sysCallsAccum: 0,
       };
       this.#procAudit.set(proc, rec);
     } else if (!rec.baseSet && hasBase) {
@@ -2136,10 +2133,10 @@ export class ProcessHost {
     const d = this.#departedProcAudit;
     d.procs++;
     for (let i = 0; i < 12; i++) {
-      d.xlate[i] += rec.xlateAccum[i] + Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
+      d.xlate[i] += Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
     }
-    d.sysUs += rec.sysUsAccum + Math.max(0, rec.sysUsLast - rec.sysUsBase);
-    d.sysCalls += rec.sysCallsAccum + Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+    d.sysUs += Math.max(0, rec.sysUsLast - rec.sysUsBase);
+    d.sysCalls += Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
   }
 
   get memAuditSummary() {
@@ -2214,10 +2211,10 @@ export class ProcessHost {
     let cumSysCalls = dp.sysCalls;
     for (const rec of this.#procAudit.values()) {
       for (let i = 0; i < 12; i++) {
-        cumXlate[i] += rec.xlateAccum[i] + Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
+        cumXlate[i] += Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
       }
-      cumSysUs += rec.sysUsAccum + Math.max(0, rec.sysUsLast - rec.sysUsBase);
-      cumSysCalls += rec.sysCallsAccum + Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+      cumSysUs += Math.max(0, rec.sysUsLast - rec.sysUsBase);
+      cumSysCalls += Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
     }
     const cumHistC = liveHistC.map((v, i) => v + dw.unitHistC[i]);
     const cumHistB = liveHistB.map((v, i) => v + dw.unitHistB[i]);

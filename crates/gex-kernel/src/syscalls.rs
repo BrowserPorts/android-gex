@@ -3599,8 +3599,8 @@ pub fn alarm(signals: &Signals, now: u128, secs: u64) -> u64 {
 }
 
 /// `getrandom` scoped to loader-only deterministic seeding ONLY when `pc` lies
-/// inside a non-writable, executable, file-backed VMA in the dynamic linker
-/// region (`[INTERP_BASE, STACK_BOTTOM)`).
+/// inside an executable read-only interpreter VMA placed by the kernel loader
+/// (`v.interp == true`, never settable by guest `mmap` or `mprotect`).
 fn getrandom_for_pc(
     ns: &crate::vfs::Namespace,
     mm: &crate::mem::Mm,
@@ -3609,17 +3609,11 @@ fn getrandom_for_pc(
     len: u64,
     pc: u64,
 ) -> SysResult {
-    let interp_end = gex_abi::STACK_TOP - gex_abi::STACK_SIZE;
-    let in_loader = if (gex_abi::INTERP_BASE..interp_end).contains(&pc) {
-        let map = mm.lock();
-        map.vma_at(pc).is_some_and(|v| {
-            (v.prot & crate::mem::prot::WRITE) == 0
-                && (v.prot & crate::mem::prot::EXEC) != 0
-                && v.code.is_some()
-        })
-    } else {
-        false
-    };
+    let in_loader = mm.lock().vma_at(pc).is_some_and(|v| {
+        v.interp
+            && (v.prot & crate::mem::prot::WRITE) == 0
+            && (v.prot & crate::mem::prot::EXEC) != 0
+    });
     crate::entropy::with_loader_caller(in_loader, || getrandom(ns, m, buf, len))
 }
 

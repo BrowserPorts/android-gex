@@ -83,8 +83,9 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     assert.ok(readBack, 'valid chunked envelope must read back');
     assert.deepEqual(readBack, combined);
 
-    // No orphan .tmp files left after atomic rename.
-    assert.deepEqual(readdirSync(dir), ['multi']);
+    // No orphan .tmp or .lock files left after atomic rename.
+    assert.deepEqual(readdirSync(dir).filter((f) => !f.startsWith('.')), ['multi']);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock')), []);
 
     // Single-buffer write must produce identical on-disk bytes to multi-chunk write.
     assert.equal(await xcWrite('single', combined), true);
@@ -131,43 +132,76 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     const leftoverTmps = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
     assert.deepEqual(leftoverTmps, [], 'no orphan .tmp or .lock files after concurrent writes');
 
-    // 7. Real multi-Worker concurrent writers across separate JS isolates
-    // (separate module instances / queues) serialize via the directory lockfile
-    // and never collide or leave corrupt output or orphan temp/lock files.
+    // 7. Real multi-Worker reversed-completion freshness test:
+    // Worker A captures an OLDER snapshot (order=100) and completes LATE (80ms delay);
+    // Worker B captures a NEWER snapshot (order=200) and completes FIRST.
+    // The newer snapshot MUST survive and Worker A's stale write MUST be declined.
     const xcacheUrl = new URL('../../hosts/browser/js/xcache.mjs', import.meta.url).href;
-    const spawnWriter = (byteVal, size, delayMs) => new Promise((resolve, reject) => {
+    const spawnWriter = (name, byteVal, size, delayMs, order) => new Promise((resolve, reject) => {
       const code = `
-        import { workerData, parentPort } from 'node:worker_threads';
-        import { xcWriteChunks } from ${JSON.stringify(xcacheUrl)};
-        const { byteVal, size, delayMs } = workerData;
+        const { workerData, parentPort } = await import('node:worker_threads');
+        const { xcWriteChunks } = await import(${JSON.stringify(xcacheUrl)});
+        const { name, byteVal, size, delayMs, order } = workerData;
         if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
         const buf = new Uint8Array(size);
         buf.fill(byteVal);
-        const ok = await xcWriteChunks('cross-worker', [buf.subarray(0, 2048), buf.subarray(2048)]);
+        const ok = await xcWriteChunks(name, [buf.subarray(0, 2048), buf.subarray(2048)], { order: BigInt(order) });
         parentPort.postMessage({ ok });
       `;
-      const w = new Worker(code, {
+      const w = new Worker(`(async () => { ${code} })()`, {
         eval: true,
-        workerData: { byteVal, size, delayMs },
+        workerData: { name, byteVal, size, delayMs, order },
         env: { ...process.env, GEX_XCACHE_DIR: dir },
       });
       w.once('message', resolve);
       w.once('error', reject);
       w.once('exit', (c) => { if (c !== 0) reject(new Error(`worker exited ${c}`)); });
     });
-    const [wRes1, wRes2, wRes3] = await Promise.all([
-      spawnWriter(0x11, 8192, 0),
-      spawnWriter(0x22, 12288, 5),
-      spawnWriter(0x33, 16384, 10),
+    const [resOlderLate, resNewerFast] = await Promise.all([
+      spawnWriter('cross-worker', 0x11, 8192, 80, '100'),
+      spawnWriter('cross-worker', 0x22, 12288, 0, '200'),
     ]);
-    assert.equal(wRes1.ok, true);
-    assert.equal(wRes2.ok, true);
-    assert.equal(wRes3.ok, true);
+    assert.equal(resNewerFast.ok, true, 'newer snapshot must publish');
+    assert.equal(resOlderLate.ok, false, 'older delayed snapshot must be rejected as stale');
     const cwRead = await xcRead('cross-worker');
-    assert.ok(cwRead && (cwRead.length === 8192 || cwRead.length === 12288 || cwRead.length === 16384), 'cross-worker cache must be valid and uncorrupted');
-    assert.ok(cwRead.every((b) => b === cwRead[0]), 'cross-worker payload must be intact from a single writer (no torn bytes)');
-    const leftoverAfterWorkers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
-    assert.deepEqual(leftoverAfterWorkers, [], 'no orphan .tmp or .lock files after cross-worker writes');
+    assert.equal(cwRead?.length, 12288, 'newer snapshot length must survive on disk');
+    assert.ok(cwRead.every((b) => b === 0x22), 'newer snapshot bytes must survive on disk');
+    const leftoverAfterWorkers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock') || f.includes('.stale.'));
+    assert.deepEqual(leftoverAfterWorkers, [], 'no orphan .tmp, .lock, or .stale files after cross-worker writes');
+
+    // 8. Ownership-safe stale-lock recovery:
+    // (a) Pre-existing stale lock is atomically recovered and cleaned up.
+    const staleLock = join(dir, '.stale-test.lock');
+    writeFileSync(staleLock, '999999:deadbeef');
+    const oldTime = new Date(Date.now() - 120_000);
+    utimesSync(staleLock, oldTime, oldTime);
+    const recoveredPayload = new Uint8Array(4096).fill(0x5a);
+    assert.equal(await xcWrite('stale-test', recoveredPayload, { lockStaleMs: 50, order: 1n }), true);
+    assert.deepEqual(await xcRead('stale-test'), recoveredPayload);
+    assert.equal(existsSync(staleLock), false, 'recovered lockfile must be released cleanly');
+
+    // (b) Delayed owner whose lock was stolen by a newer writer must NOT
+    // clobber the newer cache AND must NOT unlink the new owner's live lock!
+    const liveLock = join(dir, '.stolen-test.lock');
+    const olderBuf = new Uint8Array(4096).fill(0xaa);
+    const newerBuf = new Uint8Array(4096).fill(0xbb);
+    let newOwnerLockToken = '';
+    const delayedRes = await xcWrite('stolen-test', olderBuf, {
+      order: 10n,
+      beforeRename: async () => {
+        // Simulate lock theft by a new live writer holding the lock with a fresh token.
+        newOwnerLockToken = '777777:freshowner';
+        writeFileSync(liveLock, newOwnerLockToken);
+        writeFileSync(join(dir, '.stolen-test.seq'), '20');
+        writeFileSync(join(dir, 'stolen-test'), 'preserved');
+      },
+    });
+    assert.equal(delayedRes, false, 'displaced writer must abort before rename');
+    assert.equal(readFileSync(liveLock, 'utf8'), newOwnerLockToken, 'displaced writer must NOT unlink new owner lock');
+    assert.equal(readFileSync(join(dir, 'stolen-test'), 'utf8'), 'preserved', 'displaced writer must NOT clobber newer cache');
+    rmSync(liveLock, { force: true });
+    assert.equal(await xcWrite('stolen-test', newerBuf, { order: 30n }), true);
+    assert.deepEqual(await xcRead('stolen-test'), newerBuf);
   });
 });
 

@@ -82,24 +82,48 @@ function withNodeWriteQueue(name, fn) {
   return next;
 }
 
-async function withNodeFileLock(dir, name, fn) {
+let lastLocalOrder = 0n;
+function nextSnapshotOrder() {
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  lastLocalOrder = nowNs > lastLocalOrder ? nowNs : lastLocalOrder + 1n;
+  return lastLocalOrder;
+}
+
+async function withNodeFileLock(dir, name, opts, fn) {
+  const staleMs = opts?.lockStaleMs ?? 15_000;
+  const timeoutMs = opts?.lockTimeoutMs ?? 30_000;
   return withNodeWriteQueue(name, async () => {
     const fs = await import('node:fs/promises');
+    const crypto = await import('node:crypto');
     await fs.mkdir(dir, { recursive: true });
     const lockPath = `${dir}/.${name}.lock`;
-    const deadline = Date.now() + 30_000;
-    let lockFh = null;
-    while (!lockFh) {
+    const token = `${process.pid}:${crypto.randomBytes(8).toString('hex')}`;
+    const deadline = Date.now() + timeoutMs;
+    let acquired = false;
+    while (!acquired) {
+      let fh = null;
       try {
-        lockFh = await fs.open(lockPath, 'wx');
+        fh = await fs.open(lockPath, 'wx');
+        await fh.writeFile(token, 'utf8');
+        await fh.datasync();
+        await fh.close();
+        fh = null;
+        acquired = true;
         break;
       } catch (err) {
+        if (fh) { try { await fh.close(); } catch {} }
         if (err?.code !== 'EEXIST') throw err;
         try {
           const st = await fs.stat(lockPath);
-          if (Date.now() - st.mtimeMs > 60_000) {
-            await fs.unlink(lockPath).catch(() => {});
-            continue;
+          if (Date.now() - st.mtimeMs >= staleMs) {
+            // Atomic rename guarantees only one contender breaks a stale lock
+            // without unlinking a live replacement lock created after stat().
+            const stolen = `${lockPath}.stale.${crypto.randomBytes(6).toString('hex')}`;
+            try {
+              await fs.rename(lockPath, stolen);
+              await fs.unlink(stolen).catch(() => {});
+              continue;
+            } catch {}
           }
         } catch {}
         if (Date.now() >= deadline) {
@@ -108,11 +132,23 @@ async function withNodeFileLock(dir, name, fn) {
         await xcSleep(5 + Math.floor(Math.random() * 10));
       }
     }
+    const ownsLock = async () => {
+      try {
+        return (await fs.readFile(lockPath, 'utf8')) === token;
+      } catch {
+        return false;
+      }
+    };
     try {
-      return await fn(fs);
+      return await fn(fs, crypto, ownsLock);
     } finally {
-      try { await lockFh.close(); } catch {}
-      try { await fs.unlink(lockPath); } catch {}
+      // Only unlink the lockfile if our ownership token is still in place so a
+      // delayed writer whose lock was recovered never removes a new owner's lock.
+      try {
+        if (await ownsLock()) {
+          await fs.unlink(lockPath);
+        }
+      } catch {}
     }
   });
 }
@@ -147,8 +183,10 @@ export async function xcRead(name) {
 }
 
 /** Atomically write `chunks` (array of Uint8Arrays) wrapped in a validated
- *  length+checksum envelope to `name`. Returns true on confirmed write. */
-export async function xcWriteChunks(name, chunks) {
+ *  length+checksum envelope to `name`. Returns true on confirmed write, or
+ *  false if disabled or superseded by a newer committed snapshot (`order`). */
+export async function xcWriteChunks(name, chunks, opts = undefined) {
+  const order = opts?.order !== undefined ? BigInt(opts.order) : nextSnapshotOrder();
   const { hdr, total } = makeEnvelopeHeader(chunks);
   if (hasOpfs()) {
     return withWriteLock(name, async () => {
@@ -173,8 +211,16 @@ export async function xcWriteChunks(name, chunks) {
   }
   const d = nodeDir();
   if (d) {
-    return withNodeFileLock(d, name, async (fs) => {
-      const crypto = await import('node:crypto');
+    return withNodeFileLock(d, name, opts, async (fs, crypto, ownsLock) => {
+      const seqPath = `${d}/.${name}.seq`;
+      // Freshness check across independent Workers/processes: never allow an
+      // older snapshot that completed late to overwrite a newer committed cache.
+      try {
+        const curRaw = (await fs.readFile(seqPath, 'utf8')).trim();
+        if (curRaw && BigInt(curRaw) > order) {
+          return false;
+        }
+      } catch {}
       let tmp = '';
       let fh = null;
       for (let attempt = 0; attempt < 8; attempt++) {
@@ -204,7 +250,35 @@ export async function xcWriteChunks(name, chunks) {
         await fh.datasync();
         await fh.close();
         fh = null;
+        if (opts?.beforeRename) await opts.beforeRename();
+        // Verify lock ownership and freshness immediately before publication so
+        // a delayed writer whose lock was recovered never clobbers a newer cache.
+        if (!(await ownsLock())) {
+          await fs.unlink(tmp).catch(() => {});
+          return false;
+        }
+        try {
+          const curRaw = (await fs.readFile(seqPath, 'utf8')).trim();
+          if (curRaw && BigInt(curRaw) > order) {
+            await fs.unlink(tmp).catch(() => {});
+            return false;
+          }
+        } catch {}
         await fs.rename(tmp, `${d}/${name}`);
+        tmp = '';
+        const seqTmp = `${seqPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+        try {
+          const sfh = await fs.open(seqTmp, 'wx');
+          try {
+            await sfh.writeFile(order.toString(), 'utf8');
+            await sfh.datasync();
+          } finally {
+            await sfh.close();
+          }
+          await fs.rename(seqTmp, seqPath);
+        } catch {
+          await fs.unlink(seqTmp).catch(() => {});
+        }
         return true;
       } catch (err) {
         if (fh) { try { await fh.close(); } catch {} }
@@ -218,8 +292,8 @@ export async function xcWriteChunks(name, chunks) {
 }
 
 /** Replace what is saved for `name` atomically. */
-export async function xcWrite(name, bytes) {
-  return xcWriteChunks(name, [bytes]);
+export async function xcWrite(name, bytes, opts = undefined) {
+  return xcWriteChunks(name, [bytes], opts);
 }
 
 /** Prune stale cache files sharing `prefix` (other than `keepName`) and
@@ -261,6 +335,7 @@ export async function xcPrune(prefix, keepName) {
           } else if (isStaleVersion) {
             try {
               await fs.unlink(`${d}/${entryName}`);
+              await fs.unlink(`${d}/.${entryName}.seq`).catch(() => {});
               removed++;
             } catch {}
           }
@@ -330,6 +405,7 @@ export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate 
       if (metaLen === -1) return { saved: false, reason: 'busy', bytes: 0 };
       if (metaLen === -3) return { saved: false, reason: 'over_mark_limit', bytes: 0 };
       if (metaLen === -2 || metaLen < 0) return { saved: false, reason: 'oom', bytes: 0 };
+      const snapshotOrder = nextSnapshotOrder();
 
       // Refresh view in case another Worker grew `kernelMemory`.
       try { kernelMemory.grow(0); } catch {}
@@ -354,7 +430,7 @@ export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate 
           totalBytes += len;
         }
       }
-      const wrote = await xcWriteChunks(String(name), chunks);
+      const wrote = await xcWriteChunks(String(name), chunks, { order: snapshotOrder });
       if (wrote) {
         kExp.k_store_save_commit?.();
         const ms = Math.round(performance.now() - t0);

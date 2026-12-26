@@ -145,7 +145,7 @@ impl FileHandle for DevHandle {
                 Ok(buf.len() as u64)
             }
             Device::Random => {
-                fill_random(buf);
+                try_fill_random(buf)?;
                 Ok(buf.len() as u64)
             }
             // A terminal read has to come from the host's stdin, which the
@@ -562,40 +562,40 @@ impl FileHandle for DevDir {
     }
 }
 
-/// Pseudorandom bytes.
-///
-/// Deterministic by default so record/replay stays possible; a
-/// host that wants real entropy replaces the `/dev/random` backend.
-/// `/dev/urandom` and `getrandom`'s bytes: splitmix64 over a per-thread
-/// state. The state was a constant xorshift seed in every thread, so every
-/// thread (each guest thread is a host thread, a Worker in the page) read
-/// the same sequence: two of services.exe's RPC threads made the same
-/// context-handle UUIDs, a client got another service's handle back and a
-/// driver's start never reported (a 120 s stall in the Windows shell's
-/// boot), and every process's TLS keys came from one sequence. Now each
-/// thread's state starts from the clock, the thread's id and a counter
-/// shared by the threads of this kernel, and every read mixes that counter
-/// in again. Not a cryptographic generator: the host's entropy is not
-/// reachable from here.
 /// Optional host-provided cryptographic RNG callback (e.g., `crypto.getRandomValues`
-/// in browser/Node hosts). Used for ordinary `/dev/urandom` and `getrandom` reads
-/// whenever deterministic `crate::entropy` seeding is off or declined.
+/// in browser/Node hosts). When registered, ordinary `/dev/urandom` and `getrandom`
+/// reads MUST come from this backend (failing loud with `EIO` rather than silently
+/// downgrading to SplitMix64 if the host CSPRNG fails).
 static HOST_RANDOM: std::sync::OnceLock<fn(&mut [u8]) -> bool> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_RANDOM: std::cell::Cell<Option<fn(&mut [u8]) -> bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Register the host CSPRNG backend for `/dev/urandom` and `getrandom`.
 pub fn set_host_random(f: fn(&mut [u8]) -> bool) {
     let _ = HOST_RANDOM.set(f);
 }
 
-pub(crate) fn fill_random(buf: &mut [u8]) {
+/// Fill `buf` for `/dev/urandom` and `getrandom`:
+/// 1. If deterministic `crate::entropy` applies (explicit `GEX_FIXED_RANDOM` or
+///    loader-only dynamic-linker placement draw), serve that stream.
+/// 2. If a host CSPRNG backend is registered via [`set_host_random`], fill from
+///    it or return `Err(Errno::EIO)` (never silently downgrading to SplitMix64).
+/// 3. Only when no host backend is registered (e.g., standalone unit tests),
+///    fall back to a per-thread SplitMix64 generator.
+pub(crate) fn try_fill_random(buf: &mut [u8]) -> Result<(), Errno> {
     // A run made to repeat reads its own stream (`crate::entropy`).
     if crate::entropy::fill(buf) {
-        return;
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(test_fn) = TEST_HOST_RANDOM.with(|c| c.get()) {
+        return if test_fn(buf) { Ok(()) } else { Err(Errno::EIO) };
     }
     if let Some(host_fn) = HOST_RANDOM.get() {
-        if host_fn(buf) {
-            return;
-        }
+        return if host_fn(buf) { Ok(()) } else { Err(Errno::EIO) };
     }
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -625,6 +625,13 @@ pub(crate) fn fill_random(buf: &mut [u8]) {
         }
         s.set(x);
     });
+    Ok(())
+}
+
+/// Best-effort random fill for internal non-cryptographic kernel callers
+/// (MAC addresses, boot UUIDs, etc.).
+pub(crate) fn fill_random(buf: &mut [u8]) {
+    let _ = try_fill_random(buf);
 }
 
 #[cfg(test)]
@@ -647,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn host_random_backend_is_used_when_registered() {
+    fn host_random_backend_is_used_and_failure_does_not_downgrade() {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn fake_csprng(buf: &mut [u8]) -> bool {
             let seq = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u8;
@@ -656,11 +663,30 @@ mod tests {
             }
             true
         }
-        set_host_random(fake_csprng);
+        fn failing_csprng(_buf: &mut [u8]) -> bool {
+            false
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_RANDOM.with(|c| c.set(None));
+            }
+        }
+        let _reset = Reset;
+
+        // 1. Registered host CSPRNG serves `/dev/urandom` reads.
+        TEST_HOST_RANDOM.with(|c| c.set(Some(fake_csprng)));
+        let dev = DevFs::new().open("urandom", 0, 0).unwrap();
         let mut out = [0u8; 8];
-        fill_random(&mut out);
+        assert_eq!(dev.read_at(0, &mut out).unwrap(), 8);
         assert!(CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 1);
         assert_eq!(out[1].wrapping_sub(out[0]), 1);
+
+        // 2. Host CSPRNG failure returns EIO instead of silently falling back to SplitMix64.
+        TEST_HOST_RANDOM.with(|c| c.set(Some(failing_csprng)));
+        let mut out2 = [0u8; 8];
+        assert_eq!(dev.read_at(0, &mut out2), Err(Errno::EIO));
+        assert_eq!(out2, [0u8; 8], "buffer must remain untouched on host CSPRNG failure");
     }
 
     #[test]
