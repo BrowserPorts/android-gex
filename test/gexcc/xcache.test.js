@@ -63,7 +63,8 @@ export default async function (t) {
   const xcp = join(d, 'xcp');
   mkdirSync(xcp);
   for (const late of [false, true]) {
-    rmSync(join(xcp, 'gate'), { force: true });
+    rmSync(xcp, { recursive: true, force: true });
+    mkdirSync(xcp);
     const o = await p.run(root, '/bin/pair', { args: late ? ['late'] : [], env: { ...xc(xcp), GEX_XCACHE_DELAY_MS: '3000' } }).then((x) => x.all);
     const lines = o.split('\n');
     const child = lines.filter((l) => /xcache gate: saved .*, pid ([2-9]|[1-9][0-9]+)$/.test(l)).length;

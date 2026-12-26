@@ -12,6 +12,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -380,19 +381,34 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
       /indeterminate xcache header/,
       'GEXXCE02 header with order=0 must fail closed',
     );
+    // Persisted zero legacy .ord must be rejected (allocated counters start at 1).
+    writeFileSync(join(dir, '.zero-ord.ord'), '0');
+    await assert.rejects(
+      () => xcCaptureOrder('zero-ord'),
+      RangeError,
+      'persisted zero legacy .ord counter must be rejected',
+    );
+    // Malformed legacy GEXXCE01 (valid magic + header length, bad checksum) must fail closed.
+    const badV1 = new Uint8Array(v1File);
+    badV1[badV1.length - 1] ^= 0xff;
+    writeFileSync(join(dir, 'bad-v1'), badV1);
+    await assert.rejects(
+      () => xcWrite('bad-v1', new Uint8Array([1, 2, 3]), { order: 1n }),
+      /malformed GEXXCE01 envelope/,
+      'malformed GEXXCE01 envelope must fail closed instead of qualifying as order 0',
+    );
 
-    // 11. Suspended-owner resilience: even if a suspended writer A (order 10)
-    // wakes up after writer B published order 11 and overwrites the compatibility
-    // link `${dir}/suspend-test` with order 10, immutable `.suspend-test.gen/11`
-    // remains untouched so xcRead still serves order 11, stale writes <= 11 are
-    // rejected, and future order allocation stays strictly > 11.
+    // 11. Suspended-owner resilience & no-downgrade reads:
+    // (a) Delayed rename by suspended writer A (order 10) clobbering `${dir}/suspend-test`
+    //     after writer B published order 11: immutable `.suspend-test.gen/11` survives
+    //     and `xcRead` serves order 11.
+    // (b) If a higher observed generation in `.gen/` fails validation, `xcRead` returns
+    //     null and NEVER falls back to an older compatibility link (order 10).
     const pay10 = new Uint8Array(256).fill(0xaa);
     const pay11 = new Uint8Array(384).fill(0xbb);
     assert.equal(await xcWrite('suspend-test', pay10, { order: 10n }), true);
     const raw10 = readFileSync(join(dir, 'suspend-test'));
     assert.equal(await xcWrite('suspend-test', pay11, { order: 11n }), true);
-    // Simulate delayed rename by suspended writer A clobbering `${dir}/suspend-test`
-    // (replacing the directory entry with writer A's older temp inode):
     const delayedTmp = join(dir, 'suspend-test.delayed10.tmp');
     writeFileSync(delayedTmp, raw10);
     renameSync(delayedTmp, join(dir, 'suspend-test'));
@@ -400,26 +416,64 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     assert.equal(await xcWrite('suspend-test', pay10, { order: 10n }), false, 'order 10 must still be rejected as superseded');
     const nextAfterSuspend = await xcCaptureOrder('suspend-test');
     assert.ok(nextAfterSuspend > 11n, `next order (${nextAfterSuspend}) must exceed 11`);
+    // Corrupt `.suspend-test.gen/11` while compatibility link still holds valid order 10:
+    // `xcRead` must return null, never downgrading to order 10.
+    writeFileSync(join(dir, '.suspend-test.gen', '11'), new Uint8Array(64).fill(0x99));
+    assert.equal(await xcRead('suspend-test'), null, 'xcRead must never fall back to superseded order 10 when higher generation is unreadable/invalid');
 
-    // 12. Concurrent prune safety (Node): pruning stale sibling X while writer A
-    // has an outstanding capture for X preserves X's monotonic prune floor so:
+    // 12. Concurrent prune safety & suspended-pruner resilience (Node):
     //   (a) writer B capturing X after prune gets order > prune floor (not 1),
     //   (b) writer A resuming with its pre-prune order is rejected as superseded,
-    //   (c) without writer B, writer A still cannot resurrect pruned X.
+    //   (c) without writer B, writer A still cannot resurrect pruned X,
+    //   (d) even if a suspended pruner resumes and unlinks `${dir}/prn-old` AFTER
+    //       writer B published post-prune order B, `xcRead('prn-old')` STILL serves
+    //       writer B's checkpoint from immutable `.prn-old.gen/<B>`.
     assert.equal(await xcWrite('prn-keep', new Uint8Array([0x01])), true);
     assert.equal(await xcWrite('prn-old', new Uint8Array([0x02])), true);
     const staleOrdA = await xcCaptureOrder('prn-old');
     assert.equal(await xcPrune('prn-', 'prn-keep'), 1);
     assert.equal(await xcRead('prn-old'), null, 'pruned payload must be gone');
-    // Without writer B, writer A cannot resurrect pruned prn-old:
     assert.equal(await xcWrite('prn-old', new Uint8Array([0x0a]), { order: staleOrdA }), false);
     assert.equal(await xcRead('prn-old'), null, 'pre-prune capture must not resurrect pruned cache');
-    // With writer B capturing after prune, B receives strictly higher order and wins:
     const freshOrdB = await xcCaptureOrder('prn-old');
     assert.ok(freshOrdB > staleOrdA, `post-prune order (${freshOrdB}) must exceed pre-prune order (${staleOrdA})`);
     assert.equal(await xcWrite('prn-old', new Uint8Array([0x0b, 0x0b]), { order: freshOrdB }), true);
     assert.equal(await xcWrite('prn-old', new Uint8Array([0x0a]), { order: staleOrdA }), false);
     assert.deepEqual(await xcRead('prn-old'), new Uint8Array([0x0b, 0x0b]));
+    // Simulate suspended pruner unlinking the newly published compatibility link:
+    rmSync(join(dir, 'prn-old'), { force: true });
+    assert.deepEqual(
+      await xcRead('prn-old'),
+      new Uint8Array([0x0b, 0x0b]),
+      'xcRead must retain post-prune checkpoint even if a suspended pruner unlinks compatibility file',
+    );
+
+    // 13. Live heartbeat mtime renewal and live-holder mutual exclusion:
+    // Holding the lock across >1 heartbeat interval (1.25s) refreshes `<k>.lock`
+    // mtime while held, and a second concurrent contender waits cleanly without
+    // stealing the live lock.
+    let initialMtimeMs = 0;
+    let refreshedMtimeMs = 0;
+    let holderExitedAt = 0;
+    let waiterEnteredAt = 0;
+    const holderP = xcCaptureOrdered('hb-live', async () => {
+      const lockFile = join(dir, '.hb-live.lock.d', '1.lock');
+      initialMtimeMs = statSync(lockFile).mtimeMs;
+      await new Promise((r) => setTimeout(r, 1250));
+      refreshedMtimeMs = statSync(lockFile).mtimeMs;
+      holderExitedAt = performance.now();
+      return { ok: true };
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    const waiterP = xcCaptureOrdered('hb-live', () => {
+      waiterEnteredAt = performance.now();
+      return { ok: true };
+    });
+    const [hb1, hb2] = await Promise.all([holderP, waiterP]);
+    assert.equal(hb1.order, 1n);
+    assert.equal(hb2.order, 2n);
+    assert.ok(refreshedMtimeMs > initialMtimeMs, `heartbeat must advance lock mtime (${initialMtimeMs} -> ${refreshedMtimeMs})`);
+    assert.ok(waiterEnteredAt >= holderExitedAt - 1, 'contender must wait for live holder instead of stealing lock');
   });
 });
 
@@ -428,9 +482,9 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
   delete process.env.GEX_XCACHE_DIR;
   const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const files = new Map();
-  let lockCalls = 0;
+  const lockChains = new Map();
+  const lockNamesSeen = [];
   let injectReadErrorOn = null;
-  let activeLock = Promise.resolve();
 
   const makeMockDir = () => ({
     async getFileHandle(name, opts = {}) {
@@ -509,14 +563,15 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
       'OPFS without Web Locks must fail explicitly rather than using isolate-local queue',
     );
 
-    // 2. With navigator.locks: write, read, order supersession, fail-closed IO, prune.
+    // 2. With per-lock-name navigator.locks: write, read, supersession, fail-closed IO, prune.
     setNavigator({
       storage: { getDirectory: async () => makeMockDir() },
       locks: {
-        request(_name, _opts, cb) {
-          lockCalls++;
-          const run = activeLock.catch(() => {}).then(() => cb());
-          activeLock = run.catch(() => {});
+        request(lockName, _opts, cb) {
+          lockNamesSeen.push(lockName);
+          const prev = lockChains.get(lockName) ?? Promise.resolve();
+          const run = prev.catch(() => {}).then(() => cb());
+          lockChains.set(lockName, run.catch(() => {}));
           return run;
         },
       },
@@ -526,7 +581,7 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
     const ord2 = await xcCaptureOrder('opfs-key');
     assert.equal(ord1, 1n);
     assert.equal(ord2, 2n);
-    assert.ok(lockCalls >= 2, 'OPFS order allocation must acquire navigator.locks');
+    assert.ok(lockNamesSeen.includes('gex-xcache-opfs-key'), 'OPFS order allocation must acquire per-key Web Lock');
 
     // Newer order 2 publishes first; delayed older order 1 is rejected as superseded.
     assert.equal(await xcWrite('opfs-key', new Uint8Array([0x22, 0x22]), { order: ord2 }), true);
@@ -542,12 +597,28 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
     injectReadErrorOn = null;
     assert.deepEqual(await xcRead('opfs-key'), new Uint8Array([0x22, 0x22]), 'existing OPFS cache untouched after IO error');
 
-    // Indeterminate OPFS header & oversized u64 order counter must fail closed.
+    // Indeterminate OPFS header, malformed GEXXCE01, zero allocated counter,
+    // and oversized u64 order counter must all fail closed.
     files.set('opfs-indet', new Uint8Array(10).fill(0x77));
     await assert.rejects(
       () => xcWrite('opfs-indet', new Uint8Array([1, 2]), { order: 1n }),
       /indeterminate xcache header/,
       'short OPFS file must fail closed',
+    );
+    const badOpfsV1 = new Uint8Array(24);
+    badOpfsV1.set(new TextEncoder().encode('GEXXCE01'), 0);
+    new DataView(badOpfsV1.buffer).setUint32(8, 4, true);
+    files.set('opfs-bad-v1', badOpfsV1);
+    await assert.rejects(
+      () => xcWrite('opfs-bad-v1', new Uint8Array([1, 2]), { order: 1n }),
+      /malformed GEXXCE01 envelope/,
+      'malformed OPFS GEXXCE01 must fail closed',
+    );
+    files.set('.opfs-zero.ord', new TextEncoder().encode('0:0'));
+    await assert.rejects(
+      () => xcCaptureOrder('opfs-zero'),
+      RangeError,
+      'persisted zero OPFS allocated counter must reject',
     );
     files.set('.opfs-ovf.ord', new TextEncoder().encode('18446744073709551616:0'));
     await assert.rejects(
@@ -556,16 +627,26 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
       'oversized OPFS .ord counter must throw RangeError',
     );
 
-    // OPFS xcPrune coordinates via per-key Web Locks, removes stale payloads and
-    // legacy .seq files, and advances+retains the monotonic floor in `.ord` so
-    // an in-flight capture for `pref-old` cannot resurrect it or beat a newer save.
+    // OPFS xcPrune coordinates via the exact per-key Web Lock (`gex-xcache-pref-old`),
+    // removes stale payloads and legacy .seq files, advances+retains `.ord`, and
+    // aborts fail-closed on storage error without resetting `.ord` or removing payload.
     assert.equal(await xcWrite('pref-keep', new Uint8Array([1])), true);
     assert.equal(await xcWrite('pref-old', new Uint8Array([2])), true);
+    assert.equal(await xcWrite('pref-err', new Uint8Array([3])), true);
+    files.set('.pref-err.ord', new TextEncoder().encode('10:0'));
     files.set('.pref-old.seq', new TextEncoder().encode('1'));
     files.set('.pref-keep.seq', new TextEncoder().encode('1'));
     const opfsStaleOrdA = await xcCaptureOrder('pref-old');
+    lockNamesSeen.length = 0;
+    injectReadErrorOn = '.pref-err.ord';
     const pruned = await xcPrune('pref-', 'pref-keep');
-    assert.equal(pruned, 1);
+    injectReadErrorOn = null;
+    assert.equal(pruned, 1, 'valid stale key pruned while unreadable key skipped fail-closed');
+    assert.ok(lockNamesSeen.includes('gex-xcache-pref-old'), 'OPFS prune must acquire exact per-key writer lock');
+    assert.ok(!lockNamesSeen.includes('gex-xcache-prune-pref-'), 'OPFS prune must not rely on an unrelated prefix lock');
+    // Unreadable `.pref-err.ord` caused fail-closed skip: payload & `.ord` preserved!
+    assert.equal(files.has('pref-err'), true, 'fail-closed OPFS prune must preserve payload on .ord error');
+    assert.equal(new TextDecoder().decode(files.get('.pref-err.ord')), '10:0', 'fail-closed OPFS prune must not reset .ord');
     assert.equal(files.has('pref-keep'), true);
     assert.equal(files.has('.pref-keep.ord'), true);
     assert.equal(files.has('pref-old'), false, 'stale OPFS payload must be removed');
@@ -590,15 +671,12 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
 test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalidates on input changes', async () => {
   await withTempXcacheDir(async (dir) => {
     const keep = 'android17-keep0001';
-    writeFileSync(join(dir, keep), 'ok');
-    writeFileSync(join(dir, `.${keep}.ord`), '4');
+    assert.equal(await xcWrite(keep, new Uint8Array([1, 2, 3, 4])), true);
+    assert.equal(await xcWrite('android17-old00001', new Uint8Array([5, 6, 7, 8])), true);
     writeFileSync(join(dir, `.${keep}.seq`), '2');
-    mkdirSync(join(dir, `.${keep}.lock.d`), { recursive: true });
-    writeFileSync(join(dir, 'android17-old00001'), 'stale');
-    writeFileSync(join(dir, '.android17-old00001.ord'), '1');
     writeFileSync(join(dir, '.android17-old00001.seq'), '1');
-    mkdirSync(join(dir, '.android17-old00001.lock.d'), { recursive: true });
-    writeFileSync(join(dir, '.android17-old00001.lock.d', '1.lock'), '123:0:abc');
+    // Indeterminate corrupt sibling must fail closed and be preserved rather than blindly pruned.
+    writeFileSync(join(dir, 'android17-corrupt01'), 'stale');
     const oldTmp = join(dir, 'android17-keep0001.1234.9999.tmp');
     const liveTmp = join(dir, 'android17-keep0001.5678.live.tmp');
     writeFileSync(oldTmp, 'orphan');
@@ -608,11 +686,9 @@ test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalida
     utimesSync(oldTmp, staleDate, staleDate);
 
     const removed = await xcPrune('android17-', keep);
-    assert.equal(removed, 2, 'stale sibling + aged .tmp removed; live .tmp preserved');
-    // Stale sibling payload & legacy `.seq` removed; `.android17-old00001.lock.d`
-    // retains its tiny immutable `.floor` marker so in-flight captures cannot
-    // reset monotonic ordering or resurrect the pruned sibling.
+    assert.equal(removed, 2, 'valid stale sibling + aged .tmp removed; live .tmp & indeterminate file preserved');
     assert.equal(existsSync(join(dir, 'android17-old00001')), false);
+    assert.equal(existsSync(join(dir, 'android17-corrupt01')), true, 'indeterminate sibling must fail closed on prune');
     assert.equal(existsSync(join(dir, '.android17-old00001.seq')), false);
     assert.equal(existsSync(join(dir, `.${keep}.seq`)), false);
     assert.equal(existsSync(join(dir, keep)), true);

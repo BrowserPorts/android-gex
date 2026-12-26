@@ -187,6 +187,15 @@ async function readNodeFileCommittedOrder(fs, filePath, expectedOrder = null) {
   try {
     const { buf, bytesRead } = await readExactBytes(fh, ENV_HEADER_V2_BYTES);
     const order = parseCommittedOrderHeader(buf, bytesRead, filePath);
+    if (order === 0n) {
+      // Confirmed legacy GEXXCE01 magic: validate the complete envelope
+      // (declared length + both FNV-1a checksum lanes) before accepting 0n.
+      const st = await fh.stat();
+      const { buf: fullRaw, bytesRead: fullRead } = await readExactBytes(fh, st.size);
+      if (fullRead !== st.size || !unwrapEnvelopeWithOrder(fullRaw)) {
+        throw new Error(`indeterminate xcache header for ${filePath}: malformed GEXXCE01 envelope`);
+      }
+    }
     if (expectedOrder !== null && order !== expectedOrder) {
       throw new Error(`indeterminate xcache generation header for ${filePath}: expected order ${expectedOrder}, got ${order}`);
     }
@@ -207,7 +216,7 @@ async function readNodeLegacyOrdFloor(fs, ordPath, key) {
   if (!/^\d+$/.test(txt)) {
     throw new Error(`corrupt xcache order file for ${key}`);
   }
-  return assertValidFloor(BigInt(txt), `legacy order file for ${key}`);
+  return assertValidOrder(BigInt(txt), `legacy order file for ${key}`);
 }
 
 async function scanLockFrontier(fs, lockDir) {
@@ -303,8 +312,7 @@ async function inspectLockEpoch(fs, lockDir, epoch) {
  *  terminated same-PID Workers, PID reuse, and corrupt locks recover cleanly
  *  by racing to link `<k+1>.lock`, followed by frontier verification.
  *  Note: relies on same-directory POSIX hard links (`fs.link`). */
-async function withNodeFileLock(dir, name, fn, lockOpts = undefined) {
-  const strictMainHeader = lockOpts?.strictMainHeader !== false;
+async function withNodeFileLock(dir, name, fn) {
   return withNodeWriteQueue(name, async () => {
     const fs = await import('node:fs/promises');
     const crypto = await import('node:crypto');
@@ -336,15 +344,8 @@ async function withNodeFileLock(dir, name, fn, lockOpts = undefined) {
       let seedFloor = maxK > maxFloor ? maxK : maxFloor;
       const { maxGen } = await scanNodeGenerations(fs, genDir, false);
       if (maxGen > seedFloor) seedFloor = maxGen;
-      if (strictMainHeader) {
-        const mainOrder = await readNodeFileCommittedOrder(fs, `${dir}/${name}`);
-        if (mainOrder > seedFloor) seedFloor = mainOrder;
-      } else {
-        try {
-          const mainOrder = await readNodeFileCommittedOrder(fs, `${dir}/${name}`);
-          if (mainOrder > seedFloor) seedFloor = mainOrder;
-        } catch {}
-      }
+      const mainOrder = await readNodeFileCommittedOrder(fs, `${dir}/${name}`);
+      if (mainOrder > seedFloor) seedFloor = mainOrder;
       const legacyOrd = await readNodeLegacyOrdFloor(fs, `${dir}/.${name}.ord`, name);
       if (legacyOrd > seedFloor) seedFloor = legacyOrd;
 
@@ -450,7 +451,16 @@ async function readOpfsCommittedOrder(dir, name) {
   const file = await fh.getFile();
   const want = Math.min(file.size, ENV_HEADER_V2_BYTES);
   const head = new Uint8Array(await file.slice(0, want).arrayBuffer());
-  return parseCommittedOrderHeader(head, head.byteLength, name);
+  const order = parseCommittedOrderHeader(head, head.byteLength, name);
+  if (order === 0n) {
+    // Confirmed legacy GEXXCE01 magic: validate the complete envelope
+    // (declared length + both FNV-1a checksum lanes) before accepting 0n.
+    const fullRaw = new Uint8Array(await file.arrayBuffer());
+    if (!unwrapEnvelopeWithOrder(fullRaw)) {
+      throw new Error(`indeterminate xcache header for ${name}: malformed GEXXCE01 envelope`);
+    }
+  }
+  return order;
 }
 
 async function readOpfsOrdState(dir, ordName, key) {
@@ -466,7 +476,7 @@ async function readOpfsOrdState(dir, ordName, key) {
   if (!m) {
     throw new Error(`corrupt xcache order file for ${key}`);
   }
-  const allocated = assertValidFloor(BigInt(m[1]), `OPFS order for ${key}`);
+  const allocated = assertValidOrder(BigInt(m[1]), `OPFS order for ${key}`);
   const floor = m[2] !== undefined ? assertValidFloor(BigInt(m[2]), `OPFS prune floor for ${key}`) : 0n;
   return { allocated, floor };
 }
@@ -549,44 +559,61 @@ export async function xcRead(name) {
     const d = nodeDir();
     if (d) {
       const fs = await import('node:fs/promises');
-      // If the active cache entry `${d}/${key}` is absent (e.g. explicitly
-      // deleted by user/test or pruned), do not resurrect stale generations.
-      let mainRaw = null;
-      try {
-        mainRaw = new Uint8Array(await fs.readFile(`${d}/${key}`));
-      } catch {
-        return null;
-      }
-      let maxFloor = 0n;
-      try {
-        ({ maxFloor } = await scanLockFrontier(fs, `${d}/.${key}.lock.d`));
-      } catch {}
-      // Prefer the highest-order valid immutable generation in `.${key}.gen/`
-      // above any prune floor over the compatibility hard-link `${d}/${key}` so
-      // even a suspended owner that later overwrites `${d}/${key}` can never
-      // downgrade readers to an older snapshot.
-      let best = null;
-      const mainParsed = unwrapEnvelopeWithOrder(mainRaw);
-      if (mainParsed && (mainParsed.order === 0n || mainParsed.order > maxFloor)) {
-        best = mainParsed;
-      }
-      try {
-        const { gens } = await scanNodeGenerations(fs, `${d}/.${key}.gen`, false);
-        gens.sort((a, b) => (a.ord > b.ord ? -1 : a.ord < b.ord ? 1 : 0));
-        for (const g of gens) {
-          if (g.ord <= maxFloor) break;
-          if (best && g.ord <= best.order) break;
-          try {
-            const genRaw = new Uint8Array(await fs.readFile(`${d}/.${key}.gen/${g.entry}`));
-            const parsed = unwrapEnvelopeWithOrder(genRaw);
-            if (parsed && parsed.order === g.ord) {
-              best = parsed;
-              break;
-            }
-          } catch {}
+      // Authoritative read order under Node:
+      // 1. Fail closed on non-ENOENT lock-frontier errors so prune floors can
+      //    never be silently dropped.
+      // 2. Prefer immutable `.${key}.gen/<max>` above `maxFloor` directly
+      //    (independent of whether a suspended pruner unlinked `${d}/${key}`).
+      // 3. If the highest observed generation vanishes (`ENOENT`) due to a
+      //    concurrent newer publication's cleanup, retry discovery rather than
+      //    ever falling back to an older generation or stale compatibility link.
+      // 4. Only consult `${d}/${key}` when no immutable generation above
+      //    `maxFloor` exists (legacy pre-generation files).
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let maxFloor = 0n;
+        try {
+          ({ maxFloor } = await scanLockFrontier(fs, `${d}/.${key}.lock.d`));
+        } catch (err) {
+          if (!isNotFoundErr(err)) return null;
         }
-      } catch {}
-      return best ? best.payload : null;
+        let gens = [];
+        try {
+          ({ gens } = await scanNodeGenerations(fs, `${d}/.${key}.gen`, false));
+        } catch (err) {
+          if (!isNotFoundErr(err)) return null;
+        }
+        const liveGens = gens.filter((g) => g.ord > maxFloor);
+        if (liveGens.length > 0) {
+          liveGens.sort((a, b) => (a.ord > b.ord ? -1 : a.ord < b.ord ? 1 : 0));
+          const top = liveGens[0];
+          let genRaw;
+          try {
+            genRaw = new Uint8Array(await fs.readFile(`${d}/.${key}.gen/${top.entry}`));
+          } catch (err) {
+            if (isNotFoundErr(err)) continue;
+            return null;
+          }
+          const parsed = unwrapEnvelopeWithOrder(genRaw);
+          if (parsed && parsed.order === top.ord) return parsed.payload;
+          // Higher generation existed but failed validation: never downgrade
+          // to an older generation or compatibility link.
+          return null;
+        }
+        // No immutable generation above `maxFloor`: check legacy `${d}/${key}`.
+        let mainRaw;
+        try {
+          mainRaw = new Uint8Array(await fs.readFile(`${d}/${key}`));
+        } catch {
+          return null;
+        }
+        const mainParsed = unwrapEnvelopeWithOrder(mainRaw);
+        if (!mainParsed) return null;
+        if (mainParsed.order === 0n) {
+          return maxFloor === 0n ? mainParsed.payload : null;
+        }
+        return mainParsed.order > maxFloor ? mainParsed.payload : null;
+      }
+      return null;
     }
   } catch {
     // Nothing saved yet.
@@ -638,9 +665,9 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
     return withNodeFileLock(d, key, async (fs, crypto) => {
       const targetPath = `${d}/${key}`;
       const genDir = `${d}/.${key}.gen`;
-      await fs.mkdir(genDir, { recursive: true });
       const before = await readNodeEffectiveCommitted(fs, d, key);
       if (before.committed >= order) return 'superseded';
+      await fs.mkdir(genDir, { recursive: true });
 
       let tmp = '';
       let aliasTmp = '';
@@ -772,15 +799,11 @@ export async function xcPrune(prefix, keepName) {
         try {
           await withWriteLock(staleKey, async () => {
             const ordName = `.${staleKey}.ord`;
-            let committed = 0n;
-            try {
-              committed = await readOpfsCommittedOrder(dir, staleKey);
-            } catch {}
-            let allocated = 0n;
-            let floor = 0n;
-            try {
-              ({ allocated, floor } = await readOpfsOrdState(dir, ordName, staleKey));
-            } catch {}
+            // Fail closed: if committed header or `.ord` state cannot be read
+            // authoritatively, abort pruning for `staleKey` so existing
+            // coordination state and payloads remain intact.
+            const committed = await readOpfsCommittedOrder(dir, staleKey);
+            const { allocated, floor } = await readOpfsOrdState(dir, ordName, staleKey);
             let base = committed;
             if (allocated > base) base = allocated;
             if (floor > base) base = floor;
@@ -836,10 +859,15 @@ export async function xcPrune(prefix, keepName) {
         for (const staleKey of staleKeys) {
           try {
             await withNodeFileLock(d, staleKey, async (fsLocked, _crypto, myK, lockDir) => {
-              // Record an immutable prune floor `${myK}.floor` inside
-              // `.${staleKey}.lock.d` so active lock coordination and monotonic
-              // order floors are never destroyed or reset across pruning.
-              await fsLocked.writeFile(`${lockDir}/${myK}.floor`, '', { flag: 'wx' }).catch(() => {});
+              // Fail closed: persist the immutable prune floor `${myK}.floor`
+              // BEFORE removing any older floor or payload. Any non-EEXIST
+              // error aborts pruning for `staleKey`, leaving existing floors
+              // and payloads intact.
+              try {
+                await fsLocked.writeFile(`${lockDir}/${myK}.floor`, '', { flag: 'wx' });
+              } catch (err) {
+                if (err?.code !== 'EEXIST') throw err;
+              }
               try {
                 const lockEntries = await fsLocked.readdir(lockDir);
                 for (const le of lockEntries) {
@@ -850,7 +878,10 @@ export async function xcPrune(prefix, keepName) {
                 }
               } catch {}
               // Remove all multi-MiB cache payloads for `staleKey` (`.gen/*`
-              // up to `myK` and `${d}/${staleKey}`).
+              // up to `myK` and `${d}/${staleKey}`). Because `xcRead` reads
+              // `.gen/<max>` authoritatively above `maxFloor`, even a suspended
+              // pruner later unlinking `${d}/${staleKey}` cannot hide a newer
+              // post-prune generation `> myK`.
               const genDir = `${d}/.${staleKey}.gen`;
               try {
                 const { gens } = await scanNodeGenerations(fsLocked, genDir, false);
@@ -865,7 +896,7 @@ export async function xcPrune(prefix, keepName) {
                 await fsLocked.unlink(`${d}/${staleKey}`);
                 removed++;
               } catch {}
-            }, { strictMainHeader: false });
+            });
           } catch {}
         }
       }
