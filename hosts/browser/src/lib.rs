@@ -3755,6 +3755,10 @@ fn mount_devices(kernel: &mut Kernel) -> Option<crate::wl::WaylandDevice> {
         }
         unsafe { host_random(buf.as_mut_ptr() as usize, buf.len() as u32) != 0 }
     });
+    fn random_warn_sink(s: &str) {
+        warn_line(&format!("{s}\n"));
+    }
+    gex_kernel::vfs::devfs::set_random_warn_sink(random_warn_sink);
     let mut devfs = gex_kernel::vfs::DevFs::new();
     devfs.add("tty", Arc::new(Tty));
     if unsafe { k_present() } != 0 {

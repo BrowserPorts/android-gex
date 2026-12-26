@@ -38,9 +38,10 @@
 //!   pipe rather than a qemud service: each message both ways is a 32-bit
 //!   length in the guest's byte order and that many bytes (`qemu-props`'s
 //!   `sendMessage`). `heartbeat` and `bootcomplete` answer `OK` and a NUL,
-//!   `get_random=<n>` that many random bytes (the kernel's), anything else
-//!   `KO` and a NUL. The emulator's work on boot completion (its adb
-//!   scripts, the display's cutout) is not done here.
+//!   `get_random=<n>` that many random bytes from the host CSPRNG (or `KO`
+//!   and a NUL if the host CSPRNG fails), anything else `KO` and a NUL. The
+//!   emulator's work on boot completion (its adb scripts, the display's
+//!   cutout) is not done here.
 //!
 //! The emulator's other services (`gps`, the camera and the rest) are not
 //! here.

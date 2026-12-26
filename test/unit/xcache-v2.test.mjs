@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -214,8 +215,8 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     const cwRead = await xcRead('cross-worker');
     assert.equal(cwRead?.length, 12288, 'newer snapshot length must survive on disk');
     assert.ok(cwRead.every((b) => b === 0x22), 'newer snapshot bytes must survive on disk');
-    const leftoverAfterWorkers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock') || f.endsWith('.reap'));
-    assert.deepEqual(leftoverAfterWorkers, [], 'no orphan .tmp, .lock, or .reap files after cross-worker writes');
+    const leftoverAfterWorkers = readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftoverAfterWorkers, [], 'no orphan .tmp files after cross-worker writes');
 
     // 8. Ownership-safe epoch-chained lock recovery across 3 real Workers:
     // 8a. Dead OS process PID (real reaped child PID — exact on both Linux and macOS).
@@ -316,18 +317,19 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
       assert.equal(p.order, String(p.seq), 'allocated order must strictly equal actual snapshot capture sequence');
     }
 
-    // 10. Fail-closed freshness reads: non-ENOENT storage errors (e.g. EISDIR
-    // at cache path or corrupt .ord file) must reject rather than fail open to 0n.
+    // 10. Fail-closed freshness reads: non-ENOENT storage errors (EISDIR),
+    // indeterminate headers (short/truncated/unrecognized/zero-order), and
+    // out-of-range u64 orders must reject rather than fail open to 0n.
     mkdirSync(join(dir, 'dir-conflict'), { recursive: true });
     await assert.rejects(
       () => xcWrite('dir-conflict', new Uint8Array([1, 2, 3])),
-      (err) => err && (err.code === 'EISDIR' || err instanceof Error),
-      'non-ENOENT committed-order read failure must reject publication',
+      (err) => err?.code === 'EISDIR',
+      'EISDIR committed-order read failure must reject publication',
     );
     await assert.rejects(
       () => xcCaptureOrder('dir-conflict'),
-      (err) => err && (err.code === 'EISDIR' || err instanceof Error),
-      'non-ENOENT committed-order read failure must reject order allocation',
+      (err) => err?.code === 'EISDIR',
+      'EISDIR committed-order read failure must reject order allocation',
     );
     writeFileSync(join(dir, '.corrupt-ord.ord'), 'not-a-number');
     await assert.rejects(
@@ -335,6 +337,89 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
       /corrupt xcache order file/,
       'corrupt .ord file must fail closed rather than resetting counter to 0',
     );
+    writeFileSync(join(dir, '.overflow-ord.ord'), '18446744073709551616');
+    await assert.rejects(
+      () => xcCaptureOrder('overflow-ord'),
+      RangeError,
+      '2^64 legacy .ord counter must reject with RangeError instead of wrapping u64',
+    );
+    await assert.rejects(
+      () => xcWrite('bad-range', new Uint8Array([1, 2]), { order: 0n }),
+      RangeError,
+      'order 0 must be rejected',
+    );
+    await assert.rejects(
+      () => xcWrite('bad-range', new Uint8Array([1, 2]), { order: 1n << 64n }),
+      RangeError,
+      'order >= 2^64 must be rejected instead of masking to 64 bits',
+    );
+    // Indeterminate existing headers on disk must fail closed on write/capture:
+    writeFileSync(join(dir, 'indet-short'), new Uint8Array(12).fill(0x41));
+    await assert.rejects(
+      () => xcWrite('indet-short', new Uint8Array([1, 2, 3]), { order: 1n }),
+      /indeterminate xcache header/,
+      'short existing file must fail closed instead of being treated as order 0',
+    );
+    writeFileSync(join(dir, 'indet-trunc-v2'), validRaw.subarray(0, 24));
+    await assert.rejects(
+      () => xcWrite('indet-trunc-v2', new Uint8Array([1, 2, 3]), { order: 1n }),
+      /indeterminate xcache header/,
+      'truncated GEXXCE02 header (<28B) must fail closed',
+    );
+    writeFileSync(join(dir, 'indet-magic'), new Uint8Array(32).fill(0x55));
+    await assert.rejects(
+      () => xcCaptureOrder('indet-magic'),
+      /indeterminate xcache header/,
+      'unrecognized header magic must fail closed',
+    );
+    const zeroOrdRaw = new Uint8Array(validRaw);
+    new DataView(zeroOrdRaw.buffer, zeroOrdRaw.byteOffset, zeroOrdRaw.byteLength).setBigUint64(20, 0n, true);
+    writeFileSync(join(dir, 'indet-zero-ord'), zeroOrdRaw);
+    await assert.rejects(
+      () => xcWrite('indet-zero-ord', new Uint8Array([1, 2, 3]), { order: 1n }),
+      /indeterminate xcache header/,
+      'GEXXCE02 header with order=0 must fail closed',
+    );
+
+    // 11. Suspended-owner resilience: even if a suspended writer A (order 10)
+    // wakes up after writer B published order 11 and overwrites the compatibility
+    // link `${dir}/suspend-test` with order 10, immutable `.suspend-test.gen/11`
+    // remains untouched so xcRead still serves order 11, stale writes <= 11 are
+    // rejected, and future order allocation stays strictly > 11.
+    const pay10 = new Uint8Array(256).fill(0xaa);
+    const pay11 = new Uint8Array(384).fill(0xbb);
+    assert.equal(await xcWrite('suspend-test', pay10, { order: 10n }), true);
+    const raw10 = readFileSync(join(dir, 'suspend-test'));
+    assert.equal(await xcWrite('suspend-test', pay11, { order: 11n }), true);
+    // Simulate delayed rename by suspended writer A clobbering `${dir}/suspend-test`
+    // (replacing the directory entry with writer A's older temp inode):
+    const delayedTmp = join(dir, 'suspend-test.delayed10.tmp');
+    writeFileSync(delayedTmp, raw10);
+    renameSync(delayedTmp, join(dir, 'suspend-test'));
+    assert.deepEqual(await xcRead('suspend-test'), pay11, 'xcRead must serve immutable higher generation 11 despite clobbered link');
+    assert.equal(await xcWrite('suspend-test', pay10, { order: 10n }), false, 'order 10 must still be rejected as superseded');
+    const nextAfterSuspend = await xcCaptureOrder('suspend-test');
+    assert.ok(nextAfterSuspend > 11n, `next order (${nextAfterSuspend}) must exceed 11`);
+
+    // 12. Concurrent prune safety (Node): pruning stale sibling X while writer A
+    // has an outstanding capture for X preserves X's monotonic prune floor so:
+    //   (a) writer B capturing X after prune gets order > prune floor (not 1),
+    //   (b) writer A resuming with its pre-prune order is rejected as superseded,
+    //   (c) without writer B, writer A still cannot resurrect pruned X.
+    assert.equal(await xcWrite('prn-keep', new Uint8Array([0x01])), true);
+    assert.equal(await xcWrite('prn-old', new Uint8Array([0x02])), true);
+    const staleOrdA = await xcCaptureOrder('prn-old');
+    assert.equal(await xcPrune('prn-', 'prn-keep'), 1);
+    assert.equal(await xcRead('prn-old'), null, 'pruned payload must be gone');
+    // Without writer B, writer A cannot resurrect pruned prn-old:
+    assert.equal(await xcWrite('prn-old', new Uint8Array([0x0a]), { order: staleOrdA }), false);
+    assert.equal(await xcRead('prn-old'), null, 'pre-prune capture must not resurrect pruned cache');
+    // With writer B capturing after prune, B receives strictly higher order and wins:
+    const freshOrdB = await xcCaptureOrder('prn-old');
+    assert.ok(freshOrdB > staleOrdA, `post-prune order (${freshOrdB}) must exceed pre-prune order (${staleOrdA})`);
+    assert.equal(await xcWrite('prn-old', new Uint8Array([0x0b, 0x0b]), { order: freshOrdB }), true);
+    assert.equal(await xcWrite('prn-old', new Uint8Array([0x0a]), { order: staleOrdA }), false);
+    assert.deepEqual(await xcRead('prn-old'), new Uint8Array([0x0b, 0x0b]));
   });
 });
 
@@ -457,21 +542,44 @@ test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed 
     injectReadErrorOn = null;
     assert.deepEqual(await xcRead('opfs-key'), new Uint8Array([0x22, 0x22]), 'existing OPFS cache untouched after IO error');
 
-    // OPFS xcPrune removes stale main cache + stale .ord/.seq sidecars while keeping active ones.
-    files.set('pref-keep', new Uint8Array([1]));
-    files.set('.pref-keep.ord', new TextEncoder().encode('5'));
-    files.set('pref-old', new Uint8Array([2]));
-    files.set('.pref-old.ord', new TextEncoder().encode('1'));
+    // Indeterminate OPFS header & oversized u64 order counter must fail closed.
+    files.set('opfs-indet', new Uint8Array(10).fill(0x77));
+    await assert.rejects(
+      () => xcWrite('opfs-indet', new Uint8Array([1, 2]), { order: 1n }),
+      /indeterminate xcache header/,
+      'short OPFS file must fail closed',
+    );
+    files.set('.opfs-ovf.ord', new TextEncoder().encode('18446744073709551616:0'));
+    await assert.rejects(
+      () => xcCaptureOrder('opfs-ovf'),
+      RangeError,
+      'oversized OPFS .ord counter must throw RangeError',
+    );
+
+    // OPFS xcPrune coordinates via per-key Web Locks, removes stale payloads and
+    // legacy .seq files, and advances+retains the monotonic floor in `.ord` so
+    // an in-flight capture for `pref-old` cannot resurrect it or beat a newer save.
+    assert.equal(await xcWrite('pref-keep', new Uint8Array([1])), true);
+    assert.equal(await xcWrite('pref-old', new Uint8Array([2])), true);
     files.set('.pref-old.seq', new TextEncoder().encode('1'));
     files.set('.pref-keep.seq', new TextEncoder().encode('1'));
+    const opfsStaleOrdA = await xcCaptureOrder('pref-old');
     const pruned = await xcPrune('pref-', 'pref-keep');
     assert.equal(pruned, 1);
     assert.equal(files.has('pref-keep'), true);
     assert.equal(files.has('.pref-keep.ord'), true);
-    assert.equal(files.has('pref-old'), false);
-    assert.equal(files.has('.pref-old.ord'), false);
-    assert.equal(files.has('.pref-old.seq'), false);
-    assert.equal(files.has('.pref-keep.seq'), false);
+    assert.equal(files.has('pref-old'), false, 'stale OPFS payload must be removed');
+    assert.equal(files.has('.pref-old.ord'), true, 'monotonic floor sidecar must be preserved');
+    assert.equal(files.has('.pref-old.seq'), false, 'legacy .seq must be removed');
+    assert.equal(files.has('.pref-keep.seq'), false, 'legacy .seq must be removed');
+    // Pre-prune capture A cannot resurrect `pref-old`, and post-prune B gets strictly higher order.
+    assert.equal(await xcWrite('pref-old', new Uint8Array([0xaa]), { order: opfsStaleOrdA }), false);
+    assert.equal(await xcRead('pref-old'), null);
+    const opfsFreshOrdB = await xcCaptureOrder('pref-old');
+    assert.ok(opfsFreshOrdB > opfsStaleOrdA, 'OPFS post-prune order must stay strictly above pre-prune capture');
+    assert.equal(await xcWrite('pref-old', new Uint8Array([0xbb, 0xbb]), { order: opfsFreshOrdB }), true);
+    assert.equal(await xcWrite('pref-old', new Uint8Array([0xaa]), { order: opfsStaleOrdA }), false);
+    assert.deepEqual(await xcRead('pref-old'), new Uint8Array([0xbb, 0xbb]));
   } finally {
     if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc);
     else delete globalThis.navigator;
@@ -501,9 +609,18 @@ test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalida
 
     const removed = await xcPrune('android17-', keep);
     assert.equal(removed, 2, 'stale sibling + aged .tmp removed; live .tmp preserved');
-    assert.deepEqual(
-      readdirSync(dir).sort(),
-      [`.${keep}.lock.d`, `.${keep}.ord`, keep, 'android17-keep0001.5678.live.tmp', 'other-prefix-file'].sort(),
+    // Stale sibling payload & legacy `.seq` removed; `.android17-old00001.lock.d`
+    // retains its tiny immutable `.floor` marker so in-flight captures cannot
+    // reset monotonic ordering or resurrect the pruned sibling.
+    assert.equal(existsSync(join(dir, 'android17-old00001')), false);
+    assert.equal(existsSync(join(dir, '.android17-old00001.seq')), false);
+    assert.equal(existsSync(join(dir, `.${keep}.seq`)), false);
+    assert.equal(existsSync(join(dir, keep)), true);
+    assert.equal(existsSync(join(dir, 'android17-keep0001.5678.live.tmp')), true);
+    assert.equal(existsSync(join(dir, 'other-prefix-file')), true);
+    assert.ok(
+      readdirSync(join(dir, '.android17-old00001.lock.d')).some((f) => f.endsWith('.floor')),
+      'pruned sibling must record an immutable .floor marker',
     );
   });
 

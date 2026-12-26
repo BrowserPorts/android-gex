@@ -56,7 +56,26 @@ function hashChunks(chunks) {
   return { a: st.a >>> 0, b: st.b >>> 0, total };
 }
 
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+
+function assertValidOrder(val, label = 'xcache order') {
+  const n = typeof val === 'bigint' ? val : BigInt(val);
+  if (n < 1n || n > MAX_U64) {
+    throw new RangeError(`${label} out of u64 range [1, 2^64-1]: ${n}`);
+  }
+  return n;
+}
+
+function assertValidFloor(val, label = 'xcache floor') {
+  const n = typeof val === 'bigint' ? val : BigInt(val);
+  if (n < 0n || n > MAX_U64) {
+    throw new RangeError(`${label} out of u64 range [0, 2^64-1]: ${n}`);
+  }
+  return n;
+}
+
 function makeEnvelopeHeader(chunks, order) {
+  const ord = assertValidOrder(order, 'envelope order');
   const { a, b, total } = hashChunks(chunks);
   const hdr = new Uint8Array(ENV_HEADER_V2_BYTES);
   hdr.set(ENV_MAGIC_V2, 0);
@@ -64,23 +83,36 @@ function makeEnvelopeHeader(chunks, order) {
   dv.setUint32(8, total >>> 0, true);
   dv.setUint32(12, a, true);
   dv.setUint32(16, b, true);
-  dv.setBigUint64(20, BigInt(order) & 0xffff_ffff_ffff_ffffn, true);
+  dv.setBigUint64(20, ord, true);
   return { hdr, total };
 }
 
-function parseEnvelopeOrder(head) {
-  if (!head || head.byteLength < ENV_HEADER_V2_BYTES) return 0n;
-  if (!eqBytes(head, ENV_MAGIC_V2)) return 0n;
-  const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
-  return dv.getBigUint64(20, true);
+function parseCommittedOrderHeader(head, bytesRead, label) {
+  if (bytesRead >= ENV_HEADER_V2_BYTES && eqBytes(head, ENV_MAGIC_V2)) {
+    const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    const order = dv.getBigUint64(20, true);
+    if (order === 0n) {
+      throw new Error(`indeterminate xcache header for ${label}: v2 order is 0`);
+    }
+    return order;
+  }
+  if (bytesRead >= ENV_HEADER_V1_BYTES && eqBytes(head, ENV_MAGIC_V1)) {
+    // Confirmed legacy GEXXCE01 envelope without an embedded order.
+    return 0n;
+  }
+  throw new Error(`indeterminate xcache header for ${label} (${bytesRead} bytes)`);
 }
 
-function unwrapEnvelope(raw) {
+function unwrapEnvelopeWithOrder(raw) {
   if (!raw || raw.byteLength < ENV_HEADER_V1_BYTES) return null;
   let hdrBytes = 0;
+  let order = 0n;
   if (eqBytes(raw, ENV_MAGIC_V2)) {
     if (raw.byteLength < ENV_HEADER_V2_BYTES) return null;
     hdrBytes = ENV_HEADER_V2_BYTES;
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    order = dv.getBigUint64(20, true);
+    if (order === 0n) return null;
   } else if (eqBytes(raw, ENV_MAGIC_V1)) {
     hdrBytes = ENV_HEADER_V1_BYTES;
   } else {
@@ -94,7 +126,11 @@ function unwrapEnvelope(raw) {
   const payload = raw.subarray(hdrBytes);
   const { a, b } = hashChunks([payload]);
   if (a !== wantA || b !== wantB) return null;
-  return payload;
+  return { payload, order };
+}
+
+function unwrapEnvelope(raw) {
+  return unwrapEnvelopeWithOrder(raw)?.payload ?? null;
 }
 
 const nodeWriteQueues = new Map();
@@ -129,21 +165,115 @@ function isPidAlive(pid) {
   }
 }
 
+async function readExactBytes(fh, len) {
+  const buf = new Uint8Array(len);
+  let off = 0;
+  while (off < len) {
+    const { bytesRead } = await fh.read(buf, off, len - off, off);
+    if (bytesRead <= 0) break;
+    off += bytesRead;
+  }
+  return { buf, bytesRead: off };
+}
+
+async function readNodeFileCommittedOrder(fs, filePath, expectedOrder = null) {
+  let fh = null;
+  try {
+    fh = await fs.open(filePath, 'r');
+  } catch (err) {
+    if (isNotFoundErr(err)) return 0n;
+    throw err;
+  }
+  try {
+    const { buf, bytesRead } = await readExactBytes(fh, ENV_HEADER_V2_BYTES);
+    const order = parseCommittedOrderHeader(buf, bytesRead, filePath);
+    if (expectedOrder !== null && order !== expectedOrder) {
+      throw new Error(`indeterminate xcache generation header for ${filePath}: expected order ${expectedOrder}, got ${order}`);
+    }
+    return order;
+  } finally {
+    try { await fh.close(); } catch {}
+  }
+}
+
+async function readNodeLegacyOrdFloor(fs, ordPath, key) {
+  let txt;
+  try {
+    txt = (await fs.readFile(ordPath, 'utf8')).trim();
+  } catch (err) {
+    if (isNotFoundErr(err)) return 0n;
+    throw err;
+  }
+  if (!/^\d+$/.test(txt)) {
+    throw new Error(`corrupt xcache order file for ${key}`);
+  }
+  return assertValidFloor(BigInt(txt), `legacy order file for ${key}`);
+}
+
 async function scanLockFrontier(fs, lockDir) {
   const entries = await fs.readdir(lockDir);
   let maxK = 0n;
+  let maxFloor = 0n;
   const doneSet = new Set();
   for (const entry of entries) {
     let m = /^(\d+)\.lock$/.exec(entry);
     if (m) {
-      const k = BigInt(m[1]);
+      const k = assertValidOrder(BigInt(m[1]), `${lockDir}/${entry}`);
       if (k > maxK) maxK = k;
       continue;
     }
     m = /^(\d+)\.done$/.exec(entry);
-    if (m) doneSet.add(BigInt(m[1]));
+    if (m) {
+      doneSet.add(assertValidOrder(BigInt(m[1]), `${lockDir}/${entry}`));
+      continue;
+    }
+    m = /^(\d+)\.floor$/.exec(entry);
+    if (m) {
+      const f = assertValidOrder(BigInt(m[1]), `${lockDir}/${entry}`);
+      if (f > maxFloor) maxFloor = f;
+    }
   }
-  return { maxK, doneSet, entries };
+  return { maxK, maxFloor, doneSet, entries };
+}
+
+async function scanNodeGenerations(fs, genDir, verifyHeaders = false) {
+  let entries;
+  try {
+    entries = await fs.readdir(genDir);
+  } catch (err) {
+    if (isNotFoundErr(err)) return { maxGen: 0n, gens: [] };
+    throw err;
+  }
+  let maxGen = 0n;
+  const gens = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const ord = assertValidOrder(BigInt(entry), `${genDir}/${entry}`);
+    if (verifyHeaders) {
+      await readNodeFileCommittedOrder(fs, `${genDir}/${entry}`, ord);
+    }
+    gens.push({ ord, entry });
+    if (ord > maxGen) maxGen = ord;
+  }
+  return { maxGen, gens };
+}
+
+async function readNodeEffectiveCommitted(fs, dir, key) {
+  const lockDir = `${dir}/.${key}.lock.d`;
+  const genDir = `${dir}/.${key}.gen`;
+  const targetPath = `${dir}/${key}`;
+  const mainOrder = await readNodeFileCommittedOrder(fs, targetPath);
+  const { maxGen, gens } = await scanNodeGenerations(fs, genDir, true);
+  let maxFloor = 0n;
+  try {
+    ({ maxFloor } = await scanLockFrontier(fs, lockDir));
+  } catch (err) {
+    if (!isNotFoundErr(err)) throw err;
+  }
+  let committed = mainOrder;
+  if (maxGen > committed) committed = maxGen;
+  if (maxFloor > committed) committed = maxFloor;
+  return { committed, mainOrder, maxGen, maxFloor, gens };
 }
 
 async function inspectLockEpoch(fs, lockDir, epoch) {
@@ -171,8 +301,10 @@ async function inspectLockEpoch(fs, lockDir, epoch) {
  *  and is never unlinked by non-owners (eliminating check-then-unlink recovery
  *  races). Active owners refresh `<k>.lock` mtime on a heartbeat; dead PIDs,
  *  terminated same-PID Workers, PID reuse, and corrupt locks recover cleanly
- *  by racing to link `<k+1>.lock`, followed by frontier verification. */
-async function withNodeFileLock(dir, name, fn) {
+ *  by racing to link `<k+1>.lock`, followed by frontier verification.
+ *  Note: relies on same-directory POSIX hard links (`fs.link`). */
+async function withNodeFileLock(dir, name, fn, lockOpts = undefined) {
+  const strictMainHeader = lockOpts?.strictMainHeader !== false;
   return withNodeWriteQueue(name, async () => {
     const fs = await import('node:fs/promises');
     const crypto = await import('node:crypto');
@@ -182,11 +314,12 @@ async function withNodeFileLock(dir, name, fn) {
       threadId = wt.threadId ?? 0;
     } catch {}
     const lockDir = `${dir}/.${name}.lock.d`;
+    const genDir = `${dir}/.${name}.gen`;
     await fs.mkdir(lockDir, { recursive: true });
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
     let myK = 0n;
     while (myK === 0n) {
-      const { maxK, doneSet } = await scanLockFrontier(fs, lockDir);
+      const { maxK, maxFloor, doneSet } = await scanLockFrontier(fs, lockDir);
       if (maxK > 0n && !doneSet.has(maxK)) {
         const state = await inspectLockEpoch(fs, lockDir, maxK);
         if (state === 'retry') continue;
@@ -198,7 +331,24 @@ async function withNodeFileLock(dir, name, fn) {
           continue;
         }
       }
-      const nextK = maxK + 1n;
+      // Ensure allocated epoch strictly exceeds all lock epochs, prune floors,
+      // published generations, legacy main header, and any legacy `.ord` file.
+      let seedFloor = maxK > maxFloor ? maxK : maxFloor;
+      const { maxGen } = await scanNodeGenerations(fs, genDir, false);
+      if (maxGen > seedFloor) seedFloor = maxGen;
+      if (strictMainHeader) {
+        const mainOrder = await readNodeFileCommittedOrder(fs, `${dir}/${name}`);
+        if (mainOrder > seedFloor) seedFloor = mainOrder;
+      } else {
+        try {
+          const mainOrder = await readNodeFileCommittedOrder(fs, `${dir}/${name}`);
+          if (mainOrder > seedFloor) seedFloor = mainOrder;
+        } catch {}
+      }
+      const legacyOrd = await readNodeLegacyOrdFloor(fs, `${dir}/.${name}.ord`, name);
+      if (legacyOrd > seedFloor) seedFloor = legacyOrd;
+
+      const nextK = assertValidOrder(seedFloor + 1n, `lock epoch for ${name}`);
       const claimTmp = `${lockDir}/.${process.pid}.${threadId}.${crypto.randomBytes(8).toString('hex')}.tmp`;
       const targetLock = `${lockDir}/${nextK}.lock`;
       const token = `${process.pid}:${threadId}:${crypto.randomBytes(8).toString('hex')}`;
@@ -225,8 +375,15 @@ async function withNodeFileLock(dir, name, fn) {
         continue;
       }
       // Post-link frontier check: reject stale resurrection if another
-      // contender already advanced past `nextK`.
-      const after = await scanLockFrontier(fs, lockDir);
+      // contender already advanced past `nextK`. Mark `.done` on throw so
+      // an error here never leaves a live-PID frontier lock behind.
+      let after;
+      try {
+        after = await scanLockFrontier(fs, lockDir);
+      } catch (err) {
+        await fs.writeFile(`${lockDir}/${nextK}.done`, '', { flag: 'wx' }).catch(() => {});
+        throw err;
+      }
       if (after.maxK > nextK) continue;
       myK = nextK;
     }
@@ -241,15 +398,8 @@ async function withNodeFileLock(dir, name, fn) {
     }, LOCK_HEARTBEAT_MS);
     hb.unref?.();
 
-    const assertStillOwner = async () => {
-      const cur = await scanLockFrontier(fs, lockDir);
-      if (cur.maxK > myK) {
-        throw new Error(`xcache lock lost for ${name} (epoch ${myK} superseded by ${cur.maxK})`);
-      }
-    };
-
     try {
-      return await fn(fs, crypto, assertStillOwner);
+      return await fn(fs, crypto, myK, lockDir);
     } finally {
       heartbeatActive = false;
       clearInterval(hb);
@@ -289,23 +439,6 @@ function withWriteLock(name, fn) {
   return withNodeWriteQueue(name, fn);
 }
 
-async function readNodeCommittedOrder(fs, filePath) {
-  let fh = null;
-  try {
-    fh = await fs.open(filePath, 'r');
-  } catch (err) {
-    if (isNotFoundErr(err)) return 0n;
-    throw err;
-  }
-  try {
-    const head = new Uint8Array(ENV_HEADER_V2_BYTES);
-    const { bytesRead } = await fh.read(head, 0, ENV_HEADER_V2_BYTES, 0);
-    return bytesRead >= ENV_HEADER_V2_BYTES ? parseEnvelopeOrder(head) : 0n;
-  } finally {
-    try { await fh.close(); } catch {}
-  }
-}
-
 async function readOpfsCommittedOrder(dir, name) {
   let fh;
   try {
@@ -315,87 +448,62 @@ async function readOpfsCommittedOrder(dir, name) {
     throw err;
   }
   const file = await fh.getFile();
-  if (file.size < ENV_HEADER_V2_BYTES) return 0n;
-  const head = new Uint8Array(await file.slice(0, ENV_HEADER_V2_BYTES).arrayBuffer());
-  return parseEnvelopeOrder(head);
+  const want = Math.min(file.size, ENV_HEADER_V2_BYTES);
+  const head = new Uint8Array(await file.slice(0, want).arrayBuffer());
+  return parseCommittedOrderHeader(head, head.byteLength, name);
 }
 
-async function readNodeOrd(fs, ordPath, key) {
-  let txt;
-  try {
-    txt = (await fs.readFile(ordPath, 'utf8')).trim();
-  } catch (err) {
-    if (isNotFoundErr(err)) return 0n;
-    throw err;
-  }
-  if (!/^\d+$/.test(txt)) {
-    throw new Error(`corrupt xcache order file for ${key}`);
-  }
-  return BigInt(txt);
-}
-
-async function readOpfsOrd(dir, ordName, key) {
+async function readOpfsOrdState(dir, ordName, key) {
   let ofh;
   try {
     ofh = await dir.getFileHandle(ordName);
   } catch (err) {
-    if (isNotFoundErr(err)) return 0n;
+    if (isNotFoundErr(err)) return { allocated: 0n, floor: 0n };
     throw err;
   }
   const txt = (await (await ofh.getFile()).text()).trim();
-  if (!/^\d+$/.test(txt)) {
+  const m = /^(\d+)(?::(\d+))?$/.exec(txt);
+  if (!m) {
     throw new Error(`corrupt xcache order file for ${key}`);
   }
-  return BigInt(txt);
+  const allocated = assertValidFloor(BigInt(m[1]), `OPFS order for ${key}`);
+  const floor = m[2] !== undefined ? assertValidFloor(BigInt(m[2]), `OPFS prune floor for ${key}`) : 0n;
+  return { allocated, floor };
+}
+
+async function writeOpfsOrdState(dir, ordName, allocated, floor) {
+  const a = assertValidOrder(allocated, `OPFS order for ${ordName}`);
+  const f = assertValidFloor(floor, `OPFS prune floor for ${ordName}`);
+  const ofh = await dir.getFileHandle(ordName, { create: true });
+  const w = await ofh.createWritable();
+  try {
+    await w.write(`${a}:${f}`);
+    await w.close();
+  } catch (err) {
+    try { await w.abort(); } catch {}
+    throw err;
+  }
 }
 
 async function allocateOpfsOrderLocked(key) {
   const dir = await navigator.storage.getDirectory();
   const ordName = `.${key}.ord`;
   const committed = await readOpfsCommittedOrder(dir, key);
-  const stored = await readOpfsOrd(dir, ordName, key);
-  const next = (stored > committed ? stored : committed) + 1n;
-  const ofh = await dir.getFileHandle(ordName, { create: true });
-  const w = await ofh.createWritable();
-  try {
-    await w.write(next.toString());
-    await w.close();
-  } catch (err) {
-    try { await w.abort(); } catch {}
-    throw err;
-  }
+  const { allocated, floor } = await readOpfsOrdState(dir, ordName, key);
+  let cur = committed;
+  if (allocated > cur) cur = allocated;
+  if (floor > cur) cur = floor;
+  const next = assertValidOrder(cur + 1n, `OPFS order for ${key}`);
+  await writeOpfsOrdState(dir, ordName, next, floor);
   return next;
-}
-
-async function allocateNodeOrderLocked(fs, crypto, dir, key, assertStillOwner) {
-  const ordPath = `${dir}/.${key}.ord`;
-  const committed = await readNodeCommittedOrder(fs, `${dir}/${key}`);
-  const stored = await readNodeOrd(fs, ordPath, key);
-  const next = (stored > committed ? stored : committed) + 1n;
-  const tmp = `${ordPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  let fh = null;
-  try {
-    fh = await fs.open(tmp, 'wx');
-    await fh.writeFile(next.toString(), 'utf8');
-    await fh.datasync();
-    await fh.close();
-    fh = null;
-    await assertStillOwner();
-    await fs.rename(tmp, ordPath);
-    return next;
-  } catch (err) {
-    if (fh) { try { await fh.close(); } catch {} }
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
 }
 
 /** Run `captureFn` and allocate the strictly monotonic snapshot order inside
  *  the SAME cross-isolate lock acquisition for `name`.
  *  `captureFn` returns `{ ok: boolean, value?: T }`: if `!ok`, no order is
- *  allocated; if `ok`, `order` is persisted before releasing the lock so
- *  snapshot capture order strictly equals publication order across independent
- *  Workers, OS processes, and browser tabs. */
+ *  allocated; if `ok`, `order` is durably persisted before releasing the lock
+ *  so snapshot capture order strictly equals publication order across
+ *  independent Workers, OS processes, and browser tabs. */
 export async function xcCaptureOrdered(name, captureFn) {
   const key = String(name);
   if (hasOpfs()) {
@@ -408,11 +516,13 @@ export async function xcCaptureOrdered(name, captureFn) {
   }
   const d = nodeDir();
   if (d) {
-    return withNodeFileLock(d, key, async (fs, crypto, assertStillOwner) => {
+    // Under Node, the immutable `fs.link`-published epoch `myK` in
+    // `.${key}.lock.d` IS the durable monotonic order (no mutable `.ord`
+    // rename that a suspended owner could later regress).
+    return withNodeFileLock(d, key, async (_fs, _crypto, myK) => {
       const captured = await captureFn();
       if (!captured?.ok) return { ok: false, value: captured?.value, order: 0n };
-      const order = await allocateNodeOrderLocked(fs, crypto, d, key, assertStillOwner);
-      return { ok: true, value: captured.value, order };
+      return { ok: true, value: captured.value, order: myK };
     });
   }
   const captured = await captureFn();
@@ -428,20 +538,56 @@ export async function xcCaptureOrder(name) {
 
 /** The validated saved payload bytes for `name`, or null if missing or corrupt. */
 export async function xcRead(name) {
+  const key = String(name);
   try {
-    let raw = null;
     if (hasOpfs()) {
       const dir = await navigator.storage.getDirectory();
-      const fh = await dir.getFileHandle(name);
-      raw = new Uint8Array(await (await fh.getFile()).arrayBuffer());
-    } else {
-      const d = nodeDir();
-      if (d) {
-        const fs = await import('node:fs/promises');
-        raw = new Uint8Array(await fs.readFile(`${d}/${name}`));
-      }
+      const fh = await dir.getFileHandle(key);
+      const raw = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+      return unwrapEnvelope(raw);
     }
-    return unwrapEnvelope(raw);
+    const d = nodeDir();
+    if (d) {
+      const fs = await import('node:fs/promises');
+      // If the active cache entry `${d}/${key}` is absent (e.g. explicitly
+      // deleted by user/test or pruned), do not resurrect stale generations.
+      let mainRaw = null;
+      try {
+        mainRaw = new Uint8Array(await fs.readFile(`${d}/${key}`));
+      } catch {
+        return null;
+      }
+      let maxFloor = 0n;
+      try {
+        ({ maxFloor } = await scanLockFrontier(fs, `${d}/.${key}.lock.d`));
+      } catch {}
+      // Prefer the highest-order valid immutable generation in `.${key}.gen/`
+      // above any prune floor over the compatibility hard-link `${d}/${key}` so
+      // even a suspended owner that later overwrites `${d}/${key}` can never
+      // downgrade readers to an older snapshot.
+      let best = null;
+      const mainParsed = unwrapEnvelopeWithOrder(mainRaw);
+      if (mainParsed && (mainParsed.order === 0n || mainParsed.order > maxFloor)) {
+        best = mainParsed;
+      }
+      try {
+        const { gens } = await scanNodeGenerations(fs, `${d}/.${key}.gen`, false);
+        gens.sort((a, b) => (a.ord > b.ord ? -1 : a.ord < b.ord ? 1 : 0));
+        for (const g of gens) {
+          if (g.ord <= maxFloor) break;
+          if (best && g.ord <= best.order) break;
+          try {
+            const genRaw = new Uint8Array(await fs.readFile(`${d}/.${key}.gen/${g.entry}`));
+            const parsed = unwrapEnvelopeWithOrder(genRaw);
+            if (parsed && parsed.order === g.ord) {
+              best = parsed;
+              break;
+            }
+          } catch {}
+        }
+      } catch {}
+      return best ? best.payload : null;
+    }
   } catch {
     // Nothing saved yet.
   }
@@ -449,18 +595,26 @@ export async function xcRead(name) {
 }
 
 /** Atomically write `chunks` (array of Uint8Arrays) wrapped in a validated
- *  GEXXCE02 length+checksum+order envelope to `name`. The order is embedded in
- *  the file header so a single atomic close/rename commits payload and
- *  freshness metadata together. Returns `'ok'`, `'superseded'`, or `'disabled'`. */
+ *  GEXXCE02 length+checksum+order envelope to `name`. Under OPFS, Web Locks
+ *  and `createWritable().close()` commit payload + order atomically. Under
+ *  Node, each generation is published immutably via `fs.link()` into
+ *  `.${name}.gen/${order}` before updating the compatibility hard-link
+ *  `${name}`, so even a suspended owner resuming after lock expiration can
+ *  never overwrite or supplant a newer generation. Returns `'ok'`,
+ *  `'superseded'`, or `'disabled'`. */
 async function xcWriteChunksStatus(name, chunks, opts = undefined) {
   const key = String(name);
-  const order = opts?.order !== undefined ? BigInt(opts.order) : await xcCaptureOrder(key);
+  const order = opts?.order !== undefined
+    ? assertValidOrder(opts.order, `write order for ${key}`)
+    : await xcCaptureOrder(key);
   const { hdr, total } = makeEnvelopeHeader(chunks, order);
   if (hasOpfs()) {
     return withWriteLock(key, async () => {
       const dir = await navigator.storage.getDirectory();
       const committedOrder = await readOpfsCommittedOrder(dir, key);
-      if (committedOrder >= order) return 'superseded';
+      const { floor } = await readOpfsOrdState(dir, `.${key}.ord`, key);
+      const effectiveCommitted = floor > committedOrder ? floor : committedOrder;
+      if (effectiveCommitted >= order) return 'superseded';
       const fh = await dir.getFileHandle(key, { create: true });
       // `createWritable()` writes into a browser-managed swap file and replaces
       // the target atomically on `close()`, committing payload + embedded order
@@ -481,11 +635,15 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
   }
   const d = nodeDir();
   if (d) {
-    return withNodeFileLock(d, key, async (fs, crypto, assertStillOwner) => {
+    return withNodeFileLock(d, key, async (fs, crypto) => {
       const targetPath = `${d}/${key}`;
-      const committedOrder = await readNodeCommittedOrder(fs, targetPath);
-      if (committedOrder >= order) return 'superseded';
+      const genDir = `${d}/.${key}.gen`;
+      await fs.mkdir(genDir, { recursive: true });
+      const before = await readNodeEffectiveCommitted(fs, d, key);
+      if (before.committed >= order) return 'superseded';
+
       let tmp = '';
+      let aliasTmp = '';
       let fh = null;
       for (let attempt = 0; attempt < 8; attempt++) {
         const uniq = crypto.randomBytes(8).toString('hex');
@@ -506,6 +664,8 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
           off += bytesWritten;
         }
       };
+      const genPath = `${genDir}/${order}`;
+      let linkedGen = false;
       try {
         await writeAll(hdr);
         for (const c of chunks) {
@@ -514,13 +674,57 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
         await fh.datasync();
         await fh.close();
         fh = null;
-        await assertStillOwner();
-        await fs.rename(tmp, targetPath);
+
+        // Publish immutably into `.${key}.gen/${order}` via atomic `fs.link`.
+        // Even if this process was suspended and another writer already
+        // published a higher generation, this link CANNOT overwrite it.
+        try {
+          await fs.link(tmp, genPath);
+          linkedGen = true;
+        } catch (err) {
+          if (err?.code === 'EEXIST') return 'superseded';
+          throw err;
+        }
+        await fs.unlink(tmp).catch(() => {});
         tmp = '';
+
+        // Post-link dominance check: if any higher generation or prune floor
+        // exists, remove only our own superseded generation and never touch
+        // `${targetPath}`.
+        const after = await readNodeEffectiveCommitted(fs, d, key);
+        if (after.committed > order) {
+          await fs.unlink(genPath).catch(() => {});
+          return 'superseded';
+        }
+
+        // Atomically update the compatibility hard-link `${targetPath}` (0 extra
+        // disk bytes: shares the exact same inode as `${genPath}`). Even if
+        // suspended before this rename, `xcRead` and `readNodeEffectiveCommitted`
+        // still prefer any newer `.${key}.gen/<higher>` inode.
+        const aliasUniq = crypto.randomBytes(8).toString('hex');
+        aliasTmp = `${d}/${key}.${process.pid}.${aliasUniq}.link.tmp`;
+        await fs.link(genPath, aliasTmp);
+        await fs.rename(aliasTmp, targetPath);
+        aliasTmp = '';
+
+        // Re-verify after rename; only clean up strictly older generations if
+        // our generation is still the highest committed.
+        const post = await readNodeEffectiveCommitted(fs, d, key);
+        if (post.committed > order) {
+          await fs.unlink(genPath).catch(() => {});
+          return 'superseded';
+        }
+        for (const g of post.gens) {
+          if (g.ord < order) {
+            await fs.unlink(`${genDir}/${g.entry}`).catch(() => {});
+          }
+        }
         return 'ok';
       } catch (err) {
         if (fh) { try { await fh.close(); } catch {} }
         if (tmp) { try { await fs.unlink(tmp); } catch {} }
+        if (aliasTmp) { try { await fs.unlink(aliasTmp); } catch {} }
+        if (linkedGen) { try { await fs.unlink(genPath); } catch {} }
         throw err;
       }
     });
@@ -541,64 +745,128 @@ export async function xcWrite(name, bytes, opts = undefined) {
   return xcWriteChunks(name, [bytes], opts);
 }
 
-/** Prune stale cache files sharing `prefix` (other than `keepName`) and
- *  orphaned `.tmp` files under Node. Only call after a confirmed save. */
+/** Prune stale cache payloads sharing `prefix` (other than `keepName`) and
+ *  orphaned `.tmp` / legacy sidecar files. Coordinated with per-key writers
+ *  while preserving each key's tiny monotonic order floor so in-flight
+ *  captures cannot resurrect pruned caches or reset snapshot ordering. */
 export async function xcPrune(prefix, keepName) {
   if (!prefix) return 0;
   let removed = 0;
-  const keepOrd = `.${keepName}.ord`;
-  const keepLockDir = `.${keepName}.lock.d`;
   try {
     if (hasOpfs()) {
-      await withWriteLock(`prune-${prefix}`, async () => {
-        const dir = await navigator.storage.getDirectory();
-        if (typeof dir.keys !== 'function') return;
-        for await (const entryName of dir.keys()) {
-          const isStaleMain = entryName.startsWith(prefix) && entryName !== keepName;
-          const isStaleSidecar = entryName.startsWith(`.${prefix}`)
-            && ((entryName.endsWith('.ord') && entryName !== keepOrd) || entryName.endsWith('.seq'));
-          if (isStaleMain || isStaleSidecar) {
-            try {
-              await dir.removeEntry(entryName);
-              if (isStaleMain) removed++;
-            } catch {}
-          }
+      const dir = await navigator.storage.getDirectory();
+      if (typeof dir.keys !== 'function') return 0;
+      const staleKeys = [];
+      const legacySeqs = [];
+      for await (const entryName of dir.keys()) {
+        if (entryName.startsWith(prefix) && entryName !== keepName) {
+          staleKeys.push(entryName);
+        } else if (entryName.startsWith(`.${prefix}`) && entryName.endsWith('.seq')) {
+          legacySeqs.push(entryName);
         }
-      });
+      }
+      for (const seq of legacySeqs) {
+        await dir.removeEntry(seq).catch(() => {});
+      }
+      for (const staleKey of staleKeys) {
+        try {
+          await withWriteLock(staleKey, async () => {
+            const ordName = `.${staleKey}.ord`;
+            let committed = 0n;
+            try {
+              committed = await readOpfsCommittedOrder(dir, staleKey);
+            } catch {}
+            let allocated = 0n;
+            let floor = 0n;
+            try {
+              ({ allocated, floor } = await readOpfsOrdState(dir, ordName, staleKey));
+            } catch {}
+            let base = committed;
+            if (allocated > base) base = allocated;
+            if (floor > base) base = floor;
+            const newFloor = assertValidOrder(base + 1n, `OPFS prune floor for ${staleKey}`);
+            // Advance & retain the tiny monotonic floor so any in-flight capture
+            // for `staleKey` is rejected as superseded rather than resurrecting it.
+            await writeOpfsOrdState(dir, ordName, newFloor, newFloor);
+            try {
+              await dir.removeEntry(staleKey);
+              removed++;
+            } catch {}
+          });
+        } catch {}
+      }
     } else {
       const d = nodeDir();
       if (d) {
         const fs = await import('node:fs/promises');
         const entries = await fs.readdir(d);
         const now = Date.now();
+        const staleKeys = new Set();
         for (const entryName of entries) {
           if (entryName.startsWith(`.${prefix}`)) {
             if (entryName.endsWith('.seq')
-              || (entryName.endsWith('.ord') && entryName !== keepOrd)
-              || (entryName.endsWith('.lock.d') && entryName !== keepLockDir)) {
-              await fs.rm(`${d}/${entryName}`, { recursive: true, force: true }).catch(() => {});
+              || entryName.endsWith('.lock')
+              || entryName.endsWith('.lock.reap')) {
+              await fs.unlink(`${d}/${entryName}`).catch(() => {});
+            } else if (entryName.endsWith('.tmp')) {
+              try {
+                const st = await fs.stat(`${d}/${entryName}`);
+                if (now - st.mtimeMs >= 120_000) {
+                  await fs.unlink(`${d}/${entryName}`).catch(() => {});
+                }
+              } catch {}
+            } else if (entryName.endsWith('.gen')) {
+              const k = entryName.slice(1, -'.gen'.length);
+              if (k && k !== keepName) staleKeys.add(k);
             }
             continue;
           }
           if (!entryName.startsWith(prefix)) continue;
-          const isTmp = entryName.endsWith('.tmp');
-          const isStaleVersion = entryName !== keepName && !isTmp;
-          if (isTmp) {
+          if (entryName.endsWith('.tmp')) {
             try {
               const st = await fs.stat(`${d}/${entryName}`);
               if (now - st.mtimeMs < 120_000) continue;
               await fs.unlink(`${d}/${entryName}`);
               removed++;
             } catch {}
-          } else if (isStaleVersion) {
-            try {
-              await fs.unlink(`${d}/${entryName}`);
-              await fs.unlink(`${d}/.${entryName}.ord`).catch(() => {});
-              await fs.unlink(`${d}/.${entryName}.seq`).catch(() => {});
-              await fs.rm(`${d}/.${entryName}.lock.d`, { recursive: true, force: true }).catch(() => {});
-              removed++;
-            } catch {}
+          } else if (entryName !== keepName) {
+            staleKeys.add(entryName);
           }
+        }
+        for (const staleKey of staleKeys) {
+          try {
+            await withNodeFileLock(d, staleKey, async (fsLocked, _crypto, myK, lockDir) => {
+              // Record an immutable prune floor `${myK}.floor` inside
+              // `.${staleKey}.lock.d` so active lock coordination and monotonic
+              // order floors are never destroyed or reset across pruning.
+              await fsLocked.writeFile(`${lockDir}/${myK}.floor`, '', { flag: 'wx' }).catch(() => {});
+              try {
+                const lockEntries = await fsLocked.readdir(lockDir);
+                for (const le of lockEntries) {
+                  const fm = /^(\d+)\.floor$/.exec(le);
+                  if (fm && BigInt(fm[1]) < myK) {
+                    await fsLocked.unlink(`${lockDir}/${le}`).catch(() => {});
+                  }
+                }
+              } catch {}
+              // Remove all multi-MiB cache payloads for `staleKey` (`.gen/*`
+              // up to `myK` and `${d}/${staleKey}`).
+              const genDir = `${d}/.${staleKey}.gen`;
+              try {
+                const { gens } = await scanNodeGenerations(fsLocked, genDir, false);
+                for (const g of gens) {
+                  if (g.ord <= myK) {
+                    await fsLocked.unlink(`${genDir}/${g.entry}`).catch(() => {});
+                  }
+                }
+                await fsLocked.rmdir(genDir).catch(() => {});
+              } catch {}
+              try {
+                await fsLocked.unlink(`${d}/${staleKey}`);
+                removed++;
+              } catch {}
+            }, { strictMainHeader: false });
+          } catch {}
         }
       }
     }

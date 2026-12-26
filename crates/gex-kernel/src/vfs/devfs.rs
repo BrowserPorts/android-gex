@@ -567,10 +567,12 @@ impl FileHandle for DevDir {
 /// reads MUST come from this backend (failing loud with `EIO` rather than silently
 /// downgrading to SplitMix64 if the host CSPRNG fails).
 static HOST_RANDOM: std::sync::OnceLock<fn(&mut [u8]) -> bool> = std::sync::OnceLock::new();
+static RANDOM_WARN_SINK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_RANDOM: std::cell::Cell<Option<fn(&mut [u8]) -> bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WARN_SINK: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -581,6 +583,12 @@ pub(crate) fn set_test_host_random(f: Option<fn(&mut [u8]) -> bool>) {
 /// Register the host CSPRNG backend for `/dev/urandom` and `getrandom`.
 pub fn set_host_random(f: fn(&mut [u8]) -> bool) {
     let _ = HOST_RANDOM.set(f);
+}
+
+/// Register a host diagnostic sink for one-time entropy warnings (used by the
+/// WebAssembly browser shim where `eprintln!` is a no-op).
+pub fn set_random_warn_sink(f: fn(&str)) {
+    let _ = RANDOM_WARN_SINK.set(f);
 }
 
 fn fill_splitmix_fallback(buf: &mut [u8]) {
@@ -640,14 +648,25 @@ pub(crate) fn try_fill_random(buf: &mut [u8]) -> Result<(), Errno> {
 }
 
 /// Best-effort random fill for internal non-cryptographic kernel callers
-/// (virtual MAC addresses, netlink/vsock cookies, etc.); logs once and falls
-/// back to SplitMix64 rather than leaving `buf` untouched as zeros if host
-/// CSPRNG is temporarily unavailable.
+/// (virtual MAC addresses, netlink/vsock cookies, etc.); logs once via the
+/// registered host diagnostic sink (or `eprintln!` natively) and falls back to
+/// SplitMix64 rather than leaving `buf` untouched as zeros if host CSPRNG fails.
 pub(crate) fn fill_random(buf: &mut [u8]) {
     if try_fill_random(buf).is_err() {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        const MSG: &str = "[gex-kernel] host CSPRNG failed for internal non-crypto random caller; using SplitMix64 fallback";
+        #[cfg(test)]
+        if let Some(sink) = TEST_WARN_SINK.with(|c| c.get()) {
+            sink(MSG);
+            fill_splitmix_fallback(buf);
+            return;
+        }
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("[gex-kernel] host CSPRNG failed for internal non-crypto random caller; using SplitMix64 fallback");
+            if let Some(sink) = RANDOM_WARN_SINK.get() {
+                sink(MSG);
+            } else {
+                eprintln!("{MSG}");
+            }
         }
         fill_splitmix_fallback(buf);
     }
@@ -690,6 +709,7 @@ mod tests {
         impl Drop for Reset {
             fn drop(&mut self) {
                 TEST_HOST_RANDOM.with(|c| c.set(None));
+                TEST_WARN_SINK.with(|c| c.set(None));
             }
         }
         let _reset = Reset;
@@ -708,11 +728,18 @@ mod tests {
         assert_eq!(dev.read_at(0, &mut out2), Err(Errno::EIO));
         assert_eq!(out2, [0u8; 8], "buffer must remain untouched on host CSPRNG failure");
 
-        // 3. Internal best-effort `fill_random` (MAC/cookie callers) still fills
-        // non-zero bytes via SplitMix64 rather than leaving all-zero output.
+        // 3. Internal best-effort `fill_random` (MAC/cookie callers) emits through
+        // the host warning sink and still fills non-zero bytes via SplitMix64.
+        static WARN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn count_warn(msg: &str) {
+            assert!(msg.contains("SplitMix64 fallback"));
+            WARN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        TEST_WARN_SINK.with(|c| c.set(Some(count_warn)));
         let mut internal = [0u8; 16];
         fill_random(&mut internal);
         assert_ne!(internal, [0u8; 16], "internal best-effort fill_random must populate non-zero bytes");
+        assert!(WARN_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= 1, "host diagnostic sink must receive fallback warning");
     }
 
     #[test]
