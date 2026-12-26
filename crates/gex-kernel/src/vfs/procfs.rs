@@ -1411,8 +1411,7 @@ impl ProcFs {
             // an id made once for the boot, a new one at every read, and
             // the pool's size and fill, which are both 256 since Linux
             // 5.18.
-            "sys/kernel/random/boot_id" => format!("{}\n", uuid_text(boot_id())).into_bytes(),
-            "sys/kernel/random/uuid" => format!("{}\n", uuid_text(random_uuid())).into_bytes(),
+            "sys/kernel/random/boot_id" | "sys/kernel/random/uuid" => Vec::new(),
             "sys/kernel/random/entropy_avail" | "sys/kernel/random/poolsize" => b"256\n".to_vec(),
             // What a socket's buffers start as and the most a process may
             // ask for without privilege (crate::netlink keeps to them).
@@ -1523,6 +1522,14 @@ impl FileSystem for ProcFs {
                 }
             }
             return Ok(Arc::new(super::kmsg::ProcKmsg));
+        }
+        if path == "sys/kernel/random/boot_id" {
+            let data = format!("{}\n", uuid_text(boot_id()?)).into_bytes();
+            return Ok(Arc::new(Generated { data }));
+        }
+        if path == "sys/kernel/random/uuid" {
+            let data = format!("{}\n", uuid_text(random_uuid()?)).into_bytes();
+            return Ok(Arc::new(Generated { data }));
         }
         if let Some(data) = self.generate(&path, tid) {
             return Ok(Arc::new(Generated { data }));
@@ -1772,12 +1779,12 @@ pub fn set_bootconfig(text: String) {
 
 /// A random UUID as the kernel makes one (`generate_random_uuid`):
 /// sixteen random bytes, marked version 4 of the DCE variant.
-fn random_uuid() -> [u8; 16] {
+fn random_uuid() -> Result<[u8; 16], Errno> {
     let mut id = [0u8; 16];
-    super::devfs::fill_random(&mut id);
+    super::devfs::try_fill_random(&mut id)?;
     id[6] = id[6] & 0x0f | 0x40;
     id[8] = id[8] & 0x3f | 0x80;
-    id
+    Ok(id)
 }
 
 /// `/proc/sys/kernel/random/boot_id`: one id for as long as the kernel
@@ -1785,9 +1792,15 @@ fn random_uuid() -> [u8; 16] {
 /// every process's, as it has to be; a host whose processes are each a
 /// kernel of their own (the page's) would give each its own, and has to
 /// hand one down instead before anything there compares them.
-fn boot_id() -> [u8; 16] {
-    static ID: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
-    *ID.get_or_init(random_uuid)
+fn boot_id() -> Result<[u8; 16], Errno> {
+    static ID: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
+    let mut guard = ID.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = *guard {
+        return Ok(id);
+    }
+    let id = random_uuid()?;
+    *guard = Some(id);
+    Ok(id)
 }
 
 /// An id as `%pU` prints it: 8-4-4-4-12 hex digits.

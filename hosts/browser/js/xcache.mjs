@@ -7,13 +7,27 @@ const hasOpfs = () => !!globalThis.navigator?.storage?.getDirectory;
 const nodeDir = () => (typeof process !== 'undefined' ? process.env?.GEX_XCACHE_DIR : undefined);
 
 // Validated envelope wrapped around every saved cache file:
-//   [0..8)   "GEXXCE01" (envelope magic)
-//   [8..12)  payload byte length (u32 LE)
-//   [12..16) payload FNV-1a lane A (u32 LE)
-//   [16..20) payload FNV-1a lane B (u32 LE)
-//   [20..)   raw kernel xcache payload
-const ENV_MAGIC = new Uint8Array([0x47, 0x45, 0x58, 0x58, 0x43, 0x45, 0x30, 0x31]);
-const ENV_HEADER_BYTES = 20;
+//   v2 ("GEXXCE02", 28-byte header):
+//     [0..8)   "GEXXCE02" (envelope magic)
+//     [8..12)  payload byte length (u32 LE)
+//     [12..16) payload FNV-1a lane A (u32 LE)
+//     [16..20) payload FNV-1a lane B (u32 LE)
+//     [20..28) monotonic snapshot order (u64 LE) — committed atomically with payload
+//     [28..)   raw kernel xcache payload
+//   v1 ("GEXXCE01", 20-byte header, read-compatible):
+//     [0..8)   "GEXXCE01", [8..20) len + hashA + hashB, [20..) payload (order = 0)
+const ENV_MAGIC_V1 = new Uint8Array([0x47, 0x45, 0x58, 0x58, 0x43, 0x45, 0x30, 0x31]);
+const ENV_MAGIC_V2 = new Uint8Array([0x47, 0x45, 0x58, 0x58, 0x43, 0x45, 0x30, 0x32]);
+const ENV_HEADER_V1_BYTES = 20;
+const ENV_HEADER_V2_BYTES = 28;
+
+function eqBytes(buf, magic) {
+  if (!buf || buf.byteLength < magic.length) return false;
+  for (let i = 0; i < magic.length; i++) {
+    if (buf[i] !== magic[i]) return false;
+  }
+  return true;
+}
 
 function hashInit() {
   return { a: 0x811c9dc5, b: 0x01000193 ^ 0x5bd1e995 };
@@ -42,28 +56,42 @@ function hashChunks(chunks) {
   return { a: st.a >>> 0, b: st.b >>> 0, total };
 }
 
-function makeEnvelopeHeader(chunks) {
+function makeEnvelopeHeader(chunks, order) {
   const { a, b, total } = hashChunks(chunks);
-  const hdr = new Uint8Array(ENV_HEADER_BYTES);
-  hdr.set(ENV_MAGIC, 0);
+  const hdr = new Uint8Array(ENV_HEADER_V2_BYTES);
+  hdr.set(ENV_MAGIC_V2, 0);
   const dv = new DataView(hdr.buffer);
   dv.setUint32(8, total >>> 0, true);
   dv.setUint32(12, a, true);
   dv.setUint32(16, b, true);
+  dv.setBigUint64(20, BigInt(order) & 0xffff_ffff_ffff_ffffn, true);
   return { hdr, total };
 }
 
+function parseEnvelopeOrder(head) {
+  if (!head || head.byteLength < ENV_HEADER_V2_BYTES) return 0n;
+  if (!eqBytes(head, ENV_MAGIC_V2)) return 0n;
+  const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  return dv.getBigUint64(20, true);
+}
+
 function unwrapEnvelope(raw) {
-  if (!raw || raw.byteLength < ENV_HEADER_BYTES) return null;
-  for (let i = 0; i < ENV_MAGIC.length; i++) {
-    if (raw[i] !== ENV_MAGIC[i]) return null;
+  if (!raw || raw.byteLength < ENV_HEADER_V1_BYTES) return null;
+  let hdrBytes = 0;
+  if (eqBytes(raw, ENV_MAGIC_V2)) {
+    if (raw.byteLength < ENV_HEADER_V2_BYTES) return null;
+    hdrBytes = ENV_HEADER_V2_BYTES;
+  } else if (eqBytes(raw, ENV_MAGIC_V1)) {
+    hdrBytes = ENV_HEADER_V1_BYTES;
+  } else {
+    return null;
   }
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const expectedLen = dv.getUint32(8, true);
   const wantA = dv.getUint32(12, true);
   const wantB = dv.getUint32(16, true);
-  if (raw.byteLength !== ENV_HEADER_BYTES + expectedLen) return null;
-  const payload = raw.subarray(ENV_HEADER_BYTES);
+  if (raw.byteLength !== hdrBytes + expectedLen) return null;
+  const payload = raw.subarray(hdrBytes);
   const { a, b } = hashChunks([payload]);
   if (a !== wantA || b !== wantB) return null;
   return payload;
@@ -82,16 +110,59 @@ function withNodeWriteQueue(name, fn) {
   return next;
 }
 
-let lastLocalOrder = 0n;
-function nextSnapshotOrder() {
-  const nowNs = BigInt(Date.now()) * 1_000_000n;
-  lastLocalOrder = nowNs > lastLocalOrder ? nowNs : lastLocalOrder + 1n;
-  return lastLocalOrder;
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists under another UID; ESRCH means dead.
+    return err?.code === 'EPERM';
+  }
 }
 
-async function withNodeFileLock(dir, name, opts, fn) {
-  const staleMs = opts?.lockStaleMs ?? 15_000;
-  const timeoutMs = opts?.lockTimeoutMs ?? 30_000;
+async function tryRecoverDeadLock(fs, lockPath) {
+  const reapPath = `${lockPath}.reap`;
+  let reapFh = null;
+  try {
+    // Serialize dead-lock recovery across contenders so two processes cannot
+    // race to reap a dead lock and accidentally remove a fresh live lock.
+    reapFh = await fs.open(reapPath, 'wx');
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      // Clean an orphaned reap lock only if its holder PID is dead.
+      try {
+        const reapPid = Number((await fs.readFile(reapPath, 'utf8')).trim().split(':')[0]);
+        if (reapPid > 0 && !isPidAlive(reapPid)) {
+          await fs.unlink(reapPath).catch(() => {});
+        }
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    await reapFh.writeFile(`${process.pid}`, 'utf8');
+    await reapFh.close();
+    reapFh = null;
+    // Re-read the lockfile inside the reap lock: unlink ONLY if its owner PID
+    // is proven dead (never steal a lock owned by a live process).
+    const raw = (await fs.readFile(lockPath, 'utf8')).trim();
+    const ownerPid = Number(raw.split(':')[0]);
+    if (ownerPid > 0 && !isPidAlive(ownerPid)) {
+      await fs.unlink(lockPath).catch(() => {});
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (reapFh) { try { await reapFh.close(); } catch {} }
+    await fs.unlink(reapPath).catch(() => {});
+  }
+}
+
+async function withNodeFileLock(dir, name, fn) {
+  const timeoutMs = 30_000;
   return withNodeWriteQueue(name, async () => {
     const fs = await import('node:fs/promises');
     const crypto = await import('node:crypto');
@@ -114,16 +185,10 @@ async function withNodeFileLock(dir, name, opts, fn) {
         if (fh) { try { await fh.close(); } catch {} }
         if (err?.code !== 'EEXIST') throw err;
         try {
-          const st = await fs.stat(lockPath);
-          if (Date.now() - st.mtimeMs >= staleMs) {
-            // Atomic rename guarantees only one contender breaks a stale lock
-            // without unlinking a live replacement lock created after stat().
-            const stolen = `${lockPath}.stale.${crypto.randomBytes(6).toString('hex')}`;
-            try {
-              await fs.rename(lockPath, stolen);
-              await fs.unlink(stolen).catch(() => {});
-              continue;
-            } catch {}
+          const raw = (await fs.readFile(lockPath, 'utf8')).trim();
+          const ownerPid = Number(raw.split(':')[0]);
+          if (ownerPid > 0 && !isPidAlive(ownerPid)) {
+            if (await tryRecoverDeadLock(fs, lockPath)) continue;
           }
         } catch {}
         if (Date.now() >= deadline) {
@@ -132,20 +197,11 @@ async function withNodeFileLock(dir, name, opts, fn) {
         await xcSleep(5 + Math.floor(Math.random() * 10));
       }
     }
-    const ownsLock = async () => {
-      try {
-        return (await fs.readFile(lockPath, 'utf8')) === token;
-      } catch {
-        return false;
-      }
-    };
     try {
-      return await fn(fs, crypto, ownsLock);
+      return await fn(fs, crypto);
     } finally {
-      // Only unlink the lockfile if our ownership token is still in place so a
-      // delayed writer whose lock was recovered never removes a new owner's lock.
       try {
-        if (await ownsLock()) {
+        if ((await fs.readFile(lockPath, 'utf8')) === token) {
           await fs.unlink(lockPath);
         }
       } catch {}
@@ -158,6 +214,91 @@ function withWriteLock(name, fn) {
     return navigator.locks.request(`gex-xcache-${name}`, { mode: 'exclusive' }, fn);
   }
   return withNodeWriteQueue(name, fn);
+}
+
+async function readNodeCommittedOrder(fs, filePath) {
+  let fh = null;
+  try {
+    fh = await fs.open(filePath, 'r');
+    const head = new Uint8Array(ENV_HEADER_V2_BYTES);
+    const { bytesRead } = await fh.read(head, 0, ENV_HEADER_V2_BYTES, 0);
+    return bytesRead >= ENV_HEADER_V2_BYTES ? parseEnvelopeOrder(head) : 0n;
+  } catch {
+    return 0n;
+  } finally {
+    if (fh) { try { await fh.close(); } catch {} }
+  }
+}
+
+async function readOpfsCommittedOrder(dir, name) {
+  try {
+    const fh = await dir.getFileHandle(name);
+    const file = await fh.getFile();
+    if (file.size < ENV_HEADER_V2_BYTES) return 0n;
+    const head = new Uint8Array(await file.slice(0, ENV_HEADER_V2_BYTES).arrayBuffer());
+    return parseEnvelopeOrder(head);
+  } catch {
+    return 0n;
+  }
+}
+
+/** Allocate a strictly monotonic, clock-independent snapshot order shared
+ *  across all Workers, OS processes (Node), and tabs (OPFS) targeting `name`.
+ *  Call right when a snapshot is captured (before copying/hashing/writing). */
+export async function xcCaptureOrder(name) {
+  const key = String(name);
+  if (hasOpfs()) {
+    return withWriteLock(key, async () => {
+      const dir = await navigator.storage.getDirectory();
+      const ordName = `.${key}.ord`;
+      let cur = await readOpfsCommittedOrder(dir, key);
+      try {
+        const ofh = await dir.getFileHandle(ordName);
+        const txt = (await (await ofh.getFile()).text()).trim();
+        if (txt) {
+          const parsed = BigInt(txt);
+          if (parsed > cur) cur = parsed;
+        }
+      } catch {}
+      const next = cur + 1n;
+      const ofh = await dir.getFileHandle(ordName, { create: true });
+      const w = await ofh.createWritable();
+      try {
+        await w.write(next.toString());
+        await w.close();
+      } catch (err) {
+        try { await w.abort(); } catch {}
+        throw err;
+      }
+      return next;
+    });
+  }
+  const d = nodeDir();
+  if (d) {
+    return withNodeFileLock(d, key, async (fs, crypto) => {
+      const ordPath = `${d}/.${key}.ord`;
+      let cur = await readNodeCommittedOrder(fs, `${d}/${key}`);
+      try {
+        const txt = (await fs.readFile(ordPath, 'utf8')).trim();
+        if (txt) {
+          const parsed = BigInt(txt);
+          if (parsed > cur) cur = parsed;
+        }
+      } catch {}
+      const next = cur + 1n;
+      const tmp = `${ordPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      const fh = await fs.open(tmp, 'wx');
+      try {
+        await fh.writeFile(next.toString(), 'utf8');
+        await fh.datasync();
+      } finally {
+        await fh.close();
+      }
+      await fs.rename(tmp, ordPath);
+      return next;
+    });
+  }
+  return 1n;
 }
 
 /** The validated saved payload bytes for `name`, or null if missing or corrupt. */
@@ -183,18 +324,22 @@ export async function xcRead(name) {
 }
 
 /** Atomically write `chunks` (array of Uint8Arrays) wrapped in a validated
- *  length+checksum envelope to `name`. Returns true on confirmed write, or
- *  false if disabled or superseded by a newer committed snapshot (`order`). */
-export async function xcWriteChunks(name, chunks, opts = undefined) {
-  const order = opts?.order !== undefined ? BigInt(opts.order) : nextSnapshotOrder();
-  const { hdr, total } = makeEnvelopeHeader(chunks);
+ *  GEXXCE02 length+checksum+order envelope to `name`. The order is embedded in
+ *  the file header so a single atomic close/rename commits payload and
+ *  freshness metadata together. Returns `'ok'`, `'superseded'`, or `'disabled'`. */
+async function xcWriteChunksStatus(name, chunks, opts = undefined) {
+  const key = String(name);
+  const order = opts?.order !== undefined ? BigInt(opts.order) : await xcCaptureOrder(key);
+  const { hdr, total } = makeEnvelopeHeader(chunks, order);
   if (hasOpfs()) {
-    return withWriteLock(name, async () => {
+    return withWriteLock(key, async () => {
       const dir = await navigator.storage.getDirectory();
-      const fh = await dir.getFileHandle(name, { create: true });
+      const committedOrder = await readOpfsCommittedOrder(dir, key);
+      if (committedOrder >= order) return 'superseded';
+      const fh = await dir.getFileHandle(key, { create: true });
       // `createWritable()` writes into a browser-managed swap file and replaces
-      // the target atomically on `close()`, preserving any previous valid cache
-      // if the tab is killed mid-write.
+      // the target atomically on `close()`, committing payload + embedded order
+      // together while preserving any previous valid cache if killed mid-write.
       const w = await fh.createWritable();
       try {
         await w.write(hdr);
@@ -202,7 +347,7 @@ export async function xcWriteChunks(name, chunks, opts = undefined) {
           if (c && c.byteLength > 0) await w.write(c);
         }
         await w.close();
-        return true;
+        return 'ok';
       } catch (err) {
         try { await w.abort(); } catch {}
         throw err;
@@ -211,21 +356,15 @@ export async function xcWriteChunks(name, chunks, opts = undefined) {
   }
   const d = nodeDir();
   if (d) {
-    return withNodeFileLock(d, name, opts, async (fs, crypto, ownsLock) => {
-      const seqPath = `${d}/.${name}.seq`;
-      // Freshness check across independent Workers/processes: never allow an
-      // older snapshot that completed late to overwrite a newer committed cache.
-      try {
-        const curRaw = (await fs.readFile(seqPath, 'utf8')).trim();
-        if (curRaw && BigInt(curRaw) > order) {
-          return false;
-        }
-      } catch {}
+    return withNodeFileLock(d, key, async (fs, crypto) => {
+      const targetPath = `${d}/${key}`;
+      const committedOrder = await readNodeCommittedOrder(fs, targetPath);
+      if (committedOrder >= order) return 'superseded';
       let tmp = '';
       let fh = null;
       for (let attempt = 0; attempt < 8; attempt++) {
         const uniq = crypto.randomBytes(8).toString('hex');
-        tmp = `${d}/${name}.${process.pid}.${uniq}.tmp`;
+        tmp = `${d}/${key}.${process.pid}.${uniq}.tmp`;
         try {
           fh = await fs.open(tmp, 'wx');
           break;
@@ -250,36 +389,9 @@ export async function xcWriteChunks(name, chunks, opts = undefined) {
         await fh.datasync();
         await fh.close();
         fh = null;
-        if (opts?.beforeRename) await opts.beforeRename();
-        // Verify lock ownership and freshness immediately before publication so
-        // a delayed writer whose lock was recovered never clobbers a newer cache.
-        if (!(await ownsLock())) {
-          await fs.unlink(tmp).catch(() => {});
-          return false;
-        }
-        try {
-          const curRaw = (await fs.readFile(seqPath, 'utf8')).trim();
-          if (curRaw && BigInt(curRaw) > order) {
-            await fs.unlink(tmp).catch(() => {});
-            return false;
-          }
-        } catch {}
-        await fs.rename(tmp, `${d}/${name}`);
+        await fs.rename(tmp, targetPath);
         tmp = '';
-        const seqTmp = `${seqPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-        try {
-          const sfh = await fs.open(seqTmp, 'wx');
-          try {
-            await sfh.writeFile(order.toString(), 'utf8');
-            await sfh.datasync();
-          } finally {
-            await sfh.close();
-          }
-          await fs.rename(seqTmp, seqPath);
-        } catch {
-          await fs.unlink(seqTmp).catch(() => {});
-        }
-        return true;
+        return 'ok';
       } catch (err) {
         if (fh) { try { await fh.close(); } catch {} }
         if (tmp) { try { await fs.unlink(tmp); } catch {} }
@@ -288,7 +400,14 @@ export async function xcWriteChunks(name, chunks, opts = undefined) {
     });
   }
   void total;
-  return false;
+  return 'disabled';
+}
+
+/** Atomically write `chunks` wrapped in a validated GEXXCE02 envelope to `name`.
+ *  Returns true on confirmed write, or false if disabled or superseded by a newer
+ *  committed snapshot. */
+export async function xcWriteChunks(name, chunks, opts = undefined) {
+  return (await xcWriteChunksStatus(name, chunks, opts)) === 'ok';
 }
 
 /** Replace what is saved for `name` atomically. */
@@ -335,7 +454,7 @@ export async function xcPrune(prefix, keepName) {
           } else if (isStaleVersion) {
             try {
               await fs.unlink(`${d}/${entryName}`);
-              await fs.unlink(`${d}/.${entryName}.seq`).catch(() => {});
+              await fs.unlink(`${d}/.${entryName}.ord`).catch(() => {});
               removed++;
             } catch {}
           }
@@ -405,7 +524,7 @@ export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate 
       if (metaLen === -1) return { saved: false, reason: 'busy', bytes: 0 };
       if (metaLen === -3) return { saved: false, reason: 'over_mark_limit', bytes: 0 };
       if (metaLen === -2 || metaLen < 0) return { saved: false, reason: 'oom', bytes: 0 };
-      const snapshotOrder = nextSnapshotOrder();
+      const snapshotOrder = await xcCaptureOrder(String(name));
 
       // Refresh view in case another Worker grew `kernelMemory`.
       try { kernelMemory.grow(0); } catch {}
@@ -430,14 +549,14 @@ export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate 
           totalBytes += len;
         }
       }
-      const wrote = await xcWriteChunks(String(name), chunks, { order: snapshotOrder });
-      if (wrote) {
+      const status = await xcWriteChunksStatus(String(name), chunks, { order: snapshotOrder });
+      if (status === 'ok') {
         kExp.k_store_save_commit?.();
         const ms = Math.round(performance.now() - t0);
         console.log(`[gex] xcache ${name}: checkpoint saved ${(totalBytes / 1048576).toFixed(1)} MiB in ${ms} ms${label ? ` (${label})` : ''}`);
         return { saved: true, reason: 'ok', bytes: totalBytes, ms };
       }
-      return { saved: false, reason: 'disabled', bytes: 0 };
+      return { saved: false, reason: status, bytes: 0 };
     } catch (err) {
       console.log(`[gex] xcache ${name}: checkpoint failed: ${err?.message ?? err}`);
       return { saved: false, reason: 'error', error: err?.message ?? String(err), bytes: 0 };

@@ -1081,7 +1081,7 @@ impl MemoryMap {
             }
         };
         let text = |w: &mut crate::snap::W, s: Option<&str>| w.opt(s, |w, s| w.str(s));
-        w.section(SNAP_MAP, 1, |w| {
+        w.section(SNAP_MAP, 2, |w| {
             w.len_of(self.vmas.len());
             for v in &self.vmas {
                 w.u64(v.start);
@@ -1103,6 +1103,7 @@ impl MemoryMap {
                 text(w, v.shown.as_deref());
                 w.bool(v.never_write);
                 w.bool(v.shared_anon);
+                w.bool(v.interp);
             }
             w.u64(self.start_stack);
             w.u64(self.brk_start);
@@ -1144,7 +1145,17 @@ impl MemoryMap {
     /// allocators, in this map's own view and with its own host hooks, and
     /// its protection table to be written again whole.
     pub fn unsnap(&mut self, r: &mut crate::snap::R<'_>) -> Result<(), crate::snap::Refused> {
-        let mut b = r.expect(SNAP_MAP, 1, "memory map")?;
+        let (tag, ver, mut b) = r.section()?;
+        if tag != SNAP_MAP {
+            return Err(crate::snap::Refused::new(format!(
+                "memory map: section {tag:#x} where {SNAP_MAP:#x} was expected"
+            )));
+        }
+        if ver != 1 && ver != 2 {
+            return Err(crate::snap::Refused::new(format!(
+                "memory map: version {ver}, and this build reads versions 1..=2"
+            )));
+        }
         let ranges = |b: &mut crate::snap::R<'_>| -> Result<Vec<(u64, u64)>, crate::snap::Refused> {
             let n = b.len_of()?;
             (0..n).map(|_| Ok((b.u64()?, b.u64()?))).collect()
@@ -1166,12 +1177,7 @@ impl MemoryMap {
             let shown = text(&mut b)?;
             let never_write = b.bool()?;
             let shared_anon = b.bool()?;
-            let interp_end = gex_abi::STACK_TOP - gex_abi::STACK_SIZE;
-            let interp = (gex_abi::INTERP_BASE..interp_end).contains(&start)
-                && origin.is_none()
-                && (prot & prot::EXEC) != 0
-                && (prot & prot::WRITE) == 0
-                && code.as_ref().is_some_and(|(id, _)| !id.starts_with(CONTENT_ID));
+            let interp = if ver >= 2 { b.bool()? } else { false };
             vmas.push(Vma {
                 start,
                 end,
@@ -2063,9 +2069,26 @@ impl MemoryMap {
         name: &str,
         code: Option<(String, u64)>,
     ) {
-        let interp_end = gex_abi::STACK_TOP - gex_abi::STACK_SIZE;
-        let is_interp = (gex_abi::INTERP_BASE..interp_end).contains(&start)
-            && (prot & prot::EXEC) != 0
+        self.insert_from(start, end, prot, name, code);
+        if let Some(v) = self.vmas.iter_mut().find(|v| v.start == page_align_down(start)) {
+            v.origin = None;
+            v.interp = false;
+        }
+    }
+
+    /// As [`Self::insert_loaded`], specifically for segments placed from the
+    /// program's ELF interpreter (`PT_INTERP`). Marks read-only executable
+    /// interpreter text with `v.interp = true` so loader-only entropy seeding
+    /// cannot be reached by guest mappings or non-interpreter executables.
+    pub fn insert_loaded_interp(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: u32,
+        name: &str,
+        code: Option<(String, u64)>,
+    ) {
+        let is_interp = (prot & prot::EXEC) != 0
             && (prot & prot::WRITE) == 0
             && code.as_ref().is_some_and(|(id, _)| !id.starts_with(CONTENT_ID));
         self.insert_from(start, end, prot, name, code);
@@ -4409,5 +4432,64 @@ mod tests {
         while m.mmap(0, 0x1fff_f000, prot::NONE, 0, "res").is_ok() {}
         assert_eq!(m.take_short(), 0x1fff_f000);
         assert_eq!(m.take_short(), 0);
+    }
+
+    #[test]
+    fn interp_vma_provenance_survives_snap_and_cannot_be_forged_by_guest() {
+        let mut m = MemoryMap::new(0x40_0000);
+        let interp_lo = gex_abi::INTERP_BASE;
+        // 1. Actual interpreter text segment gets interp=true.
+        m.insert_loaded_interp(
+            interp_lo,
+            interp_lo + 0x2000,
+            prot::READ | prot::EXEC,
+            "/system/bin/linker64",
+            Some(("/system/bin/linker64".into(), 0)),
+        );
+        assert!(m.vma_at(interp_lo).unwrap().interp);
+
+        // 2. Non-interpreter executable segment even inside INTERP_BASE range stays interp=false.
+        let non_interp = interp_lo + 0x4000;
+        m.insert_loaded(
+            non_interp,
+            non_interp + 0x1000,
+            prot::READ | prot::EXEC,
+            "/bin/static_exe",
+            Some(("/bin/static_exe".into(), 0)),
+        );
+        assert!(!m.vma_at(non_interp).unwrap().interp);
+
+        // 3. Guest file-backed MAP_FIXED r-x mapping in the same address range stays interp=false,
+        // even after mprotect clears its origin.
+        let guest_lo = interp_lo + 0x6000;
+        m.insert_from(
+            guest_lo,
+            guest_lo + 0x1000,
+            prot::READ | prot::EXEC,
+            "/tmp/evil.so",
+            Some(("/tmp/evil.so".into(), 0)),
+        );
+        assert!(!m.vma_at(guest_lo).unwrap().interp);
+        m.protect(guest_lo, 0x1000, prot::READ | prot::WRITE).unwrap();
+        m.protect(guest_lo, 0x1000, prot::READ | prot::EXEC).unwrap();
+        assert!(!m.vma_at(guest_lo).unwrap().interp);
+
+        // 4. Making an interpreter page writable clears interp permanently (even if re-protected r-x).
+        m.protect(interp_lo + 0x1000, 0x1000, prot::READ | prot::WRITE).unwrap();
+        m.protect(interp_lo + 0x1000, 0x1000, prot::READ | prot::EXEC).unwrap();
+        assert!(m.vma_at(interp_lo).unwrap().interp, "untouched interpreter page keeps interp=true");
+        assert!(!m.vma_at(interp_lo + 0x1000).unwrap().interp, "writable-patched interpreter page clears interp permanently");
+
+        // 5. SNAP_MAP v2 round-trip preserves exact interp provenance with zero heuristics.
+        let mut w = crate::snap::W::new();
+        m.snap(&mut w).unwrap();
+        let bytes = w.into_bytes();
+        let mut r = crate::snap::R::new(&bytes);
+        let mut m2 = MemoryMap::new(0x40_0000);
+        m2.unsnap(&mut r).unwrap();
+        assert!(m2.vma_at(interp_lo).unwrap().interp, "unsnap must preserve interp=true");
+        assert!(!m2.vma_at(interp_lo + 0x1000).unwrap().interp, "unsnap must NOT re-enable interp on patched page");
+        assert!(!m2.vma_at(non_interp).unwrap().interp, "unsnap must keep non-interp exe interp=false");
+        assert!(!m2.vma_at(guest_lo).unwrap().interp, "unsnap must keep guest MAP_FIXED interp=false");
     }
 }

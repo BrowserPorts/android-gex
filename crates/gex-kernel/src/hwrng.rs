@@ -88,7 +88,7 @@ impl FileHandle for Rng {
         if !lock().current {
             return Err(Errno::ENODEV);
         }
-        crate::vfs::devfs::fill_random(buf);
+        crate::vfs::devfs::try_fill_random(buf)?;
         Ok(buf.len() as u64)
     }
 

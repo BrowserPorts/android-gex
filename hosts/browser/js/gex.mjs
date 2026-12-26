@@ -15,7 +15,7 @@ import { kernelThread, lazyFetch, lazyReady, processMemories, wasmMemory, wasmMe
 import { blockIo } from './blocks.mjs';
 import { SP_CODE } from './mode.mjs';
 import { pageFs, pageFsSuspending } from './page-fs.mjs';
-import { xcEnter, xcLeave, xcRead, xcSleep, xcWrite } from "./xcache.mjs";
+import { xcCaptureOrder, xcEnter, xcLeave, xcRead, xcSleep, xcWrite } from "./xcache.mjs";
 import { single, sched } from "./single.mjs";
 import { logNamed, logOn, logRoutine } from "./log.mjs";
 import { frameOf } from './dgram-frames.mjs';
@@ -4312,9 +4312,10 @@ export class Gex {
       try { this.#kernelSpec.memory.grow(0); } catch {}
       const at = k.k_store_save_ptr() >>> 0;
       const bytes = new Uint8Array(this.#kernelSpec.memory.buffer, at, n).slice();
+      const order = await xcCaptureOrder(String(name));
       // A test's stand-in for a slow disk (run-node GEX_XCACHE_DELAY_MS).
       if (delayMs) await xcSleep(delayMs);
-      const wrote = await xcWrite(String(name), bytes);
+      const wrote = await xcWrite(String(name), bytes, { order });
       if (wrote) {
         k.k_store_save_commit?.();
         console.log(`[gex] xcache ${name}: saved ${(n / 1048576).toFixed(1)} MiB in ${Math.round(performance.now() - t0)} ms${pid ? `, pid ${pid}` : ''}`);

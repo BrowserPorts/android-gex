@@ -8736,13 +8736,24 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
             (!w.is_empty()).then(|| w.clone())
         });
         let map_name = from.unwrap_or(&kernel.exe_path);
-        kernel.mem.lock().insert_loaded(
-            seg.vaddr,
-            seg.vaddr + seg.mem_size,
-            p,
-            map_name,
-            whose.map(|f| (f, seg.vaddr)),
-        );
+        let mut mm = kernel.mem.lock();
+        if from.is_some() {
+            mm.insert_loaded_interp(
+                seg.vaddr,
+                seg.vaddr + seg.mem_size,
+                p,
+                map_name,
+                whose.map(|f| (f, seg.vaddr)),
+            );
+        } else {
+            mm.insert_loaded(
+                seg.vaddr,
+                seg.vaddr + seg.mem_size,
+                p,
+                map_name,
+                whose.map(|f| (f, seg.vaddr)),
+            );
+        }
     }
 
     // The environment pid 1 starts with, inherited by the whole run. Debian's
@@ -15638,13 +15649,24 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
         // cannot be re-read and a snapshot carries its bytes. It does get a code
         // identity -- this program's segment at this address -- which lets two
         // processes share a translation instead of each re-lifting its own text.
-        h.kernel.mem.lock().insert_loaded(
-            seg.vaddr,
-            seg.vaddr + seg.mem_size,
-            prot,
-            "[image]",
-            Some((from.unwrap_or(path).to_string(), seg.vaddr)),
-        );
+        let mut mm = h.kernel.mem.lock();
+        if from.is_some() {
+            mm.insert_loaded_interp(
+                seg.vaddr,
+                seg.vaddr + seg.mem_size,
+                prot,
+                "[image]",
+                Some((from.unwrap_or(path).to_string(), seg.vaddr)),
+            );
+        } else {
+            mm.insert_loaded(
+                seg.vaddr,
+                seg.vaddr + seg.mem_size,
+                prot,
+                "[image]",
+                Some((from.unwrap_or(path).to_string(), seg.vaddr)),
+            );
+        }
     }
 
     // A wasm32 program is published before it runs: its magic, read where

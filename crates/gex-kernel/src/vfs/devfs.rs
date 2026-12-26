@@ -578,25 +578,7 @@ pub fn set_host_random(f: fn(&mut [u8]) -> bool) {
     let _ = HOST_RANDOM.set(f);
 }
 
-/// Fill `buf` for `/dev/urandom` and `getrandom`:
-/// 1. If deterministic `crate::entropy` applies (explicit `GEX_FIXED_RANDOM` or
-///    loader-only dynamic-linker placement draw), serve that stream.
-/// 2. If a host CSPRNG backend is registered via [`set_host_random`], fill from
-///    it or return `Err(Errno::EIO)` (never silently downgrading to SplitMix64).
-/// 3. Only when no host backend is registered (e.g., standalone unit tests),
-///    fall back to a per-thread SplitMix64 generator.
-pub(crate) fn try_fill_random(buf: &mut [u8]) -> Result<(), Errno> {
-    // A run made to repeat reads its own stream (`crate::entropy`).
-    if crate::entropy::fill(buf) {
-        return Ok(());
-    }
-    #[cfg(test)]
-    if let Some(test_fn) = TEST_HOST_RANDOM.with(|c| c.get()) {
-        return if test_fn(buf) { Ok(()) } else { Err(Errno::EIO) };
-    }
-    if let Some(host_fn) = HOST_RANDOM.get() {
-        return if host_fn(buf) { Ok(()) } else { Err(Errno::EIO) };
-    }
+fn fill_splitmix_fallback(buf: &mut [u8]) {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
     const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -625,13 +607,39 @@ pub(crate) fn try_fill_random(buf: &mut [u8]) -> Result<(), Errno> {
         }
         s.set(x);
     });
+}
+
+/// Fill `buf` for guest-visible random interfaces (`/dev/urandom`, `/dev/random`,
+/// `getrandom`, `/dev/hw_random`, `/proc/sys/kernel/random/{uuid,boot_id}`):
+/// 1. If deterministic `crate::entropy` applies (explicit `GEX_FIXED_RANDOM` or
+///    loader-only dynamic-linker placement draw), serve that stream.
+/// 2. If a host CSPRNG backend is registered via [`set_host_random`], fill from
+///    it or return `Err(Errno::EIO)` (never silently downgrading to SplitMix64).
+/// 3. Only when no host backend is registered (e.g., standalone unit tests),
+///    fall back to a per-thread SplitMix64 generator.
+pub(crate) fn try_fill_random(buf: &mut [u8]) -> Result<(), Errno> {
+    // A run made to repeat reads its own stream (`crate::entropy`).
+    if crate::entropy::fill(buf) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(test_fn) = TEST_HOST_RANDOM.with(|c| c.get()) {
+        return if test_fn(buf) { Ok(()) } else { Err(Errno::EIO) };
+    }
+    if let Some(host_fn) = HOST_RANDOM.get() {
+        return if host_fn(buf) { Ok(()) } else { Err(Errno::EIO) };
+    }
+    fill_splitmix_fallback(buf);
     Ok(())
 }
 
 /// Best-effort random fill for internal non-cryptographic kernel callers
-/// (MAC addresses, boot UUIDs, etc.).
+/// (virtual MAC addresses, netlink/vsock cookies, etc.); never leaves `buf`
+/// untouched as zeros if host CSPRNG is temporarily unavailable.
 pub(crate) fn fill_random(buf: &mut [u8]) {
-    let _ = try_fill_random(buf);
+    if try_fill_random(buf).is_err() {
+        fill_splitmix_fallback(buf);
+    }
 }
 
 #[cfg(test)]
