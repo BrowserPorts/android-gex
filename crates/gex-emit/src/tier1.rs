@@ -551,7 +551,7 @@ pub fn tbi() -> bool {
 }
 
 /// The bits of an address that name memory under [`tbi`].
-const TBI_ADDR_MASK: u64 = (1 << 56) - 1;
+pub const TBI_ADDR_MASK: u64 = (1 << 56) - 1;
 
 pub fn set_guard_limit(limit: u64) {
     GUARD_LIMIT.store(limit.min(GUEST_LIMIT), Ordering::Relaxed);

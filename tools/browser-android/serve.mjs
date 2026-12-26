@@ -31,6 +31,9 @@ let displayWidth = 1080;
 let displayHeight = 1920;
 let displayDpi = 420;
 let useModem = true;
+let artUseJit = process.env.GEX_ART_USEJIT !== '0';
+let cgenDir = process.env.GEX_CGEN_DIR ? path.resolve(process.env.GEX_CGEN_DIR) : '';
+let elfUnits = process.env.GEX_ELF_UNITS || '';
 
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
@@ -39,12 +42,39 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === '--sysroot' && argv[i + 1]) sysroot = path.resolve(argv[++i]);
   else if (a === '--modem' && argv[i + 1]) modemDir = path.resolve(argv[++i]);
   else if (a === '--no-modem') useModem = false;
+  else if (a === '--no-art-jit') artUseJit = false;
+  else if (a === '--cgen-dir' && argv[i + 1]) cgenDir = path.resolve(argv[++i]);
+  else if (a === '--elf-units' && argv[i + 1]) elfUnits = argv[++i];
   else if (a === '--gl-addon' && argv[i + 1]) glAddonPath = path.resolve(argv[++i]);
   else if (a === '--size' && argv[i + 1]) {
     const [w, h] = argv[++i].split('x').map(Number);
     if (w > 0 && h > 0) { displayWidth = w; displayHeight = h; }
   } else if (a === '--dpi' && argv[i + 1]) displayDpi = Number(argv[++i]) || 420;
 }
+
+const cgenLoggedHits = new Set();
+const CGEN_REAL = cgenDir && fs.existsSync(cgenDir) ? fs.realpathSync(cgenDir) : '';
+const CGEN_DIGEST = (() => {
+  if (!CGEN_REAL) return '';
+  const h = crypto.createHash('sha256');
+  const entries = fs.readdirSync(CGEN_REAL).sort();
+  for (const name of entries) {
+    const full = path.join(CGEN_REAL, name);
+    try {
+      const st = fs.statSync(full);
+      if (st.isDirectory()) {
+        for (const sub of ['c.wasm', 'c.entries']) {
+          const sf = path.join(full, sub);
+          if (fs.existsSync(sf)) {
+            const sst = fs.statSync(sf);
+            h.update(`${name}/${sub}:${sst.size}:${Math.trunc(sst.mtimeMs)}\n`);
+          }
+        }
+      }
+    } catch {}
+  }
+  return h.digest('hex').slice(0, 16);
+})();
 
 const SYSROOT_REAL = fs.realpathSync(sysroot);
 if (!fs.existsSync(path.join(SYSROOT_REAL, 'system/bin'))) {
@@ -282,7 +312,11 @@ const OPENGLES_RE = /androidboot\.opengles\.version\s*=\s*"\d+"/;
 if (!OPENGLES_RE.test(baseBootconfig)) {
   throw new Error(`Missing androidboot.opengles.version in ${path.join(ORACLE_DIR, 'bootconfig')}`);
 }
-const browserBootconfig = baseBootconfig.replace(OPENGLES_RE, 'androidboot.opengles.version = "196608"');
+let browserBootconfig = baseBootconfig.replace(OPENGLES_RE, 'androidboot.opengles.version = "196608"');
+if (!artUseJit) {
+  if (!browserBootconfig.endsWith('\n')) browserBootconfig += '\n';
+  browserBootconfig += 'androidboot.gex.usejit = "false"\n';
+}
 const fstabKeepPath = path.join(ORACLE_DIR, 'fstab.gex-keep');
 const fstabKeepBytes = fs.readFileSync(fstabKeepPath);
 const fstabKeepMtime = Math.trunc(fs.statSync(fstabKeepPath).mtimeMs / 1000);
@@ -632,6 +666,9 @@ const server = http.createServer((req, res) => {
         modem: configuredVports.has('modem'),
         bluetooth: configuredVports.has('bluetooth'),
       },
+      cgenUrl: CGEN_REAL ? '/cgen' : '',
+      cgenDigest: CGEN_DIGEST,
+      elfUnits: CGEN_REAL ? elfUnits : '',
     });
     res.writeHead(200, {
       ...COOP_HEADERS,
@@ -680,6 +717,50 @@ const server = http.createServer((req, res) => {
       return;
     }
     serveFileRange(req, res, real, 'application/octet-stream', 'no-cache');
+    return;
+  }
+
+  if (pathname.startsWith('/cgen/')) {
+    if (!CGEN_REAL) {
+      res.writeHead(404, COOP_HEADERS);
+      res.end('not found');
+      return;
+    }
+    const rel = pathname.slice('/cgen/'.length).replace(/^\/+/, '');
+    const candidate = path.resolve(CGEN_REAL, rel);
+    if (candidate !== CGEN_REAL && !candidate.startsWith(CGEN_REAL + path.sep)) {
+      res.writeHead(404, COOP_HEADERS);
+      res.end('not found');
+      return;
+    }
+    let real;
+    try { real = fs.realpathSync(candidate); } catch {
+      res.writeHead(404, COOP_HEADERS);
+      res.end('not found');
+      return;
+    }
+    if (real !== CGEN_REAL && !real.startsWith(CGEN_REAL + path.sep)) {
+      res.writeHead(404, COOP_HEADERS);
+      res.end('not found');
+      return;
+    }
+    let st;
+    try { st = fs.statSync(real); } catch {
+      res.writeHead(404, COOP_HEADERS);
+      res.end('not found');
+      return;
+    }
+    if (!st.isFile()) {
+      res.writeHead(404, COOP_HEADERS);
+      res.end('not found');
+      return;
+    }
+    const ct = real.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
+    if (real.endsWith('.wasm') && !cgenLoggedHits.has(rel)) {
+      cgenLoggedHits.add(rel);
+      console.log(`[browser-android] Served AOT unit /cgen/${rel} (${(st.size / 1048576).toFixed(2)} MiB)`);
+    }
+    serveFileRange(req, res, real, ct, 'no-cache');
     return;
   }
 

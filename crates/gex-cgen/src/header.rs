@@ -207,35 +207,75 @@ typedef uint64_t __attribute__((may_alias)) gex_a64;
 /// lock takes a 64-bit address. The wasm32 text is untouched, so wasm32
 /// units, their keys and their objects do not change.
 fn mem64_helpers() -> String {
+    let tbi = gex_emit::tier1::tbi();
     let mut s = String::from("#define GEX_MEM64 1\n");
+    if tbi {
+        let _ = writeln!(s, "#define GEX_TBI(a) ((uint64_t)(a) & 0x{:x}ull)", gex_emit::tier1::TBI_ADDR_MASK);
+    }
     let mut b = BODY_HELPERS.to_string();
-    let subs: &[(&str, &str)] = &[
-        (
-            "GEX_INLINE uint32_t gex_g(uint64_t a) {\n    return a < GEX_GUEST_LIMIT ? (uint32_t)a : GEX_POISON_ADDR;\n}",
-            "GEX_INLINE uint64_t gex_g(uint64_t a) {\n    return a;\n}",
-        ),
-        (
-            "    return (char *)(uintptr_t)(a < GEX_GUEST_LIMIT ? (uint32_t)a : (uint32_t)GEX_GUEST_LIMIT);",
-            "    return (char *)(uintptr_t)a;",
-        ),
-        (
-            "    uint64_t e = (uint64_t)gex_g(base) + off;\n    return (char *)(uintptr_t)(e < 0x100000000ull ? (uint32_t)e : GEX_POISON_ADDR);",
-            "    return (char *)(uintptr_t)(base + off);",
-        ),
-        (
-            "int64_t pc, uint32_t ea, uint32_t bytes,",
-            "int64_t pc, uint64_t ea, uint32_t bytes,",
-        ),
-        ("        uint32_t wa = ea & ~7u;", "        uint64_t wa = ea & ~7ull;"),
-        ("        uint32_t sh = (ea & 7u) * 8u;", "        uint32_t sh = (uint32_t)(ea & 7u) * 8u;"),
-    ];
+    let subs: &[(&str, &str)] = if tbi {
+        &[
+            (
+                "GEX_INLINE uint32_t gex_g(uint64_t a) {\n    return a < GEX_GUEST_LIMIT ? (uint32_t)a : GEX_POISON_ADDR;\n}",
+                "GEX_INLINE uint64_t gex_g(uint64_t a) {\n    return GEX_TBI(a);\n}",
+            ),
+            (
+                "    return (char *)(uintptr_t)(a < GEX_GUEST_LIMIT ? (uint32_t)a : (uint32_t)GEX_GUEST_LIMIT);",
+                "    return (char *)(uintptr_t)GEX_TBI(a);",
+            ),
+            (
+                "    uint64_t e = (uint64_t)gex_g(base) + off;\n    return (char *)(uintptr_t)(e < 0x100000000ull ? (uint32_t)e : GEX_POISON_ADDR);",
+                "    return (char *)(uintptr_t)GEX_TBI(base + off);",
+            ),
+            (
+                "#define GEX_P(a) ((char *)(uintptr_t)(a))",
+                "#define GEX_P(a) ((char *)(uintptr_t)GEX_TBI(a))",
+            ),
+            (
+                "int64_t pc, uint32_t ea, uint32_t bytes,",
+                "int64_t pc, uint64_t ea, uint32_t bytes,",
+            ),
+            ("        uint32_t wa = ea & ~7u;", "        uint64_t wa = ea & ~7ull;"),
+            ("        uint32_t sh = (ea & 7u) * 8u;", "        uint32_t sh = (uint32_t)(ea & 7u) * 8u;"),
+        ]
+    } else {
+        &[
+            (
+                "GEX_INLINE uint32_t gex_g(uint64_t a) {\n    return a < GEX_GUEST_LIMIT ? (uint32_t)a : GEX_POISON_ADDR;\n}",
+                "GEX_INLINE uint64_t gex_g(uint64_t a) {\n    return a;\n}",
+            ),
+            (
+                "    return (char *)(uintptr_t)(a < GEX_GUEST_LIMIT ? (uint32_t)a : (uint32_t)GEX_GUEST_LIMIT);",
+                "    return (char *)(uintptr_t)a;",
+            ),
+            (
+                "    uint64_t e = (uint64_t)gex_g(base) + off;\n    return (char *)(uintptr_t)(e < 0x100000000ull ? (uint32_t)e : GEX_POISON_ADDR);",
+                "    return (char *)(uintptr_t)(base + off);",
+            ),
+            (
+                "int64_t pc, uint32_t ea, uint32_t bytes,",
+                "int64_t pc, uint64_t ea, uint32_t bytes,",
+            ),
+            ("        uint32_t wa = ea & ~7u;", "        uint64_t wa = ea & ~7ull;"),
+            ("        uint32_t sh = (ea & 7u) * 8u;", "        uint32_t sh = (uint32_t)(ea & 7u) * 8u;"),
+        ]
+    };
     for (from, to) in subs {
         assert!(b.contains(from), "the M64 header no longer matches BODY_HELPERS: {from}");
         b = b.replace(from, to);
     }
     if null_on() {
         b = with_subs(b, &NULL_SUBS[2..]);
-        b.push_str(&NULL_HELPER.replace("uint32_t", "uint64_t"));
+        if tbi {
+            // Mask after subtracting GEX_NULL_GUARD so an address below the
+            // guard wraps just below 2^56 and traps even if clang does not
+            // fold the static offset into the memarg.
+            b.push_str(
+                "GEX_INLINE char *gex_n(uint64_t a) {\n    uint64_t b = GEX_TBI(a - GEX_NULL_GUARD);\n    __asm__(\"\" : \"+r\"(b));\n    return (char *)(uintptr_t)b;\n}\n",
+            );
+        } else {
+            b.push_str(&NULL_HELPER.replace("uint32_t", "uint64_t"));
+        }
     }
     s.push_str(&b);
     s
@@ -312,13 +352,34 @@ const NULL_HELPER: &str = r#"GEX_INLINE char *gex_n(uint32_t a) {
 }
 "#;
 
-/// [`BODY_HELPERS`], with the null guard's when it is on.
+/// [`BODY_HELPERS`], with the null guard's and AArch64 TBI masking when on.
 fn body_helpers() -> String {
-    if !null_on() {
-        return BODY_HELPERS.to_string();
+    let tbi = gex_emit::tier1::tbi();
+    let mut b = if null_on() {
+        let mut h = with_subs(BODY_HELPERS.to_string(), NULL_SUBS);
+        h.push_str(NULL_HELPER);
+        h
+    } else {
+        BODY_HELPERS.to_string()
+    };
+    if tbi {
+        let mut s = format!("#define GEX_TBI(a) ((uint64_t)(a) & 0x{:x}ull)\n", gex_emit::tier1::TBI_ADDR_MASK);
+        b = with_subs(
+            b,
+            &[
+                (
+                    "GEX_INLINE uint32_t gex_g(uint64_t a) {\n",
+                    "GEX_INLINE uint32_t gex_g(uint64_t a) {\n    a = GEX_TBI(a);\n",
+                ),
+                (
+                    "GEX_INLINE char *gex_gb(uint64_t a) {\n",
+                    "GEX_INLINE char *gex_gb(uint64_t a) {\n    a = GEX_TBI(a);\n",
+                ),
+            ],
+        );
+        s.push_str(&b);
+        return s;
     }
-    let mut b = with_subs(BODY_HELPERS.to_string(), NULL_SUBS);
-    b.push_str(NULL_HELPER);
     b
 }
 

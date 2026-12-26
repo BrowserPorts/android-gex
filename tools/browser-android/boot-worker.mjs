@@ -103,12 +103,14 @@ self.onmessage = async (ev) => {
     if (xcacheTimer) { clearInterval(xcacheTimer); xcacheTimer = null; }
     if (host && hostKExp && activeXcacheName && !xcacheInFlight && !xcacheDisabled) {
       xcacheInFlight = true;
+      let cpTimer = null;
       try {
         await Promise.race([
           host.xcacheCheckpoint(hostKExp, { name: activeXcacheName, minBytes: 2 << 20, label: 'stop' }),
-          new Promise((r) => setTimeout(r, 5000)),
+          new Promise((r) => { cpTimer = setTimeout(r, 5000); }),
         ]);
       } catch {} finally {
+        if (cpTimer) clearTimeout(cpTimer);
         xcacheInFlight = false;
       }
     }
@@ -239,12 +241,18 @@ self.onmessage = async (ev) => {
     // Deterministic, auto-invalidating OPFS xcache key derived from actual
     // runtime emission options (disabled if manifestEtag is absent or opted out).
     const XCACHE_PREFIX = 'android17-';
+    const cgenMode = bootConfig.cgenUrl ? (1 | 4) : 0;
+    const cgenUrlAbs = bootConfig.cgenUrl ? `${root}${bootConfig.cgenUrl}` : '';
+    const elfUnitsStr = bootConfig.elfUnits || '';
     const xcacheSwitches = [
       `m64=${globalThis.GEX_MEM64 ? 1 : 0}`,
       `big64=${globalThis.GEX_BIG64 ? 1 : 0}`,
       'ng=1',
       'dense=1',
       `fjit=${msg.fjit ?? 0}`,
+      `cgen=${cgenMode}`,
+      `cgend=${bootConfig.cgenDigest ?? ''}`,
+      `elfu=${elfUnitsStr}`,
     ].join(':');
     activeXcacheName = (msg.xcache !== false && bootConfig.manifestEtag)
       ? xcCacheName({
@@ -293,6 +301,10 @@ self.onmessage = async (ev) => {
         mem64HardMax,
         mem64SpawnTimeoutMs: 60000,
         unitCache: 1,
+        fjit: msg.fjit || undefined,
+        coldEvictMs: msg.coldEvictMs || undefined,
+        cgen: cgenMode ? { mode: cgenMode, url: cgenUrlAbs } : undefined,
+        elfUnits: elfUnitsStr || undefined,
         xcache: activeXcacheName || undefined,
         xcacheHostManaged: activeXcacheName ? true : undefined,
         gfxstreamChannel,

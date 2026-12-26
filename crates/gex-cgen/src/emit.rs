@@ -833,6 +833,7 @@ impl<'a> Emitter<'a> {
         if gex_abi::mem64() {
             if let Some(c) = self.value_const[addr.0 as usize] {
                 let ea = c.wrapping_add(offset as u64);
+                let ea = if gex_emit::tier1::tbi() { ea & gex_emit::tier1::TBI_ADDR_MASK } else { ea };
                 let ea = if ea < g && on { u64::MAX - 15 } else { ea };
                 return format!("GEX_P(0x{ea:x}ull)");
             }
@@ -898,6 +899,7 @@ impl<'a> Emitter<'a> {
         }
         if let Some(c) = self.value_const[addr.0 as usize] {
             let ea = c.wrapping_add(offset as u64);
+            let ea = if gex_emit::tier1::tbi() { ea & gex_emit::tier1::TBI_ADDR_MASK } else { ea };
             return if ea < GUEST_LIMIT && (ea >= g || !on) {
                 format!("GEX_P(0x{ea:x}u)")
             } else {
