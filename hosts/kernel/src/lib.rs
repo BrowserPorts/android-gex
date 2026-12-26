@@ -1804,15 +1804,18 @@ pub extern "C" fn k_store_checkpoint(min_bytes: u32) -> i32 {
     if x.saving || m.mods.len() <= x.saved_mods {
         return if x.saving { -1 } else { 0 };
     }
-    let mark = slot_mark().load(core::sync::atomic::Ordering::SeqCst);
-    if mark > xc_max_mark() {
-        return -3;
-    }
     let fresh = restorable_fresh_bytes(&m, &x);
     if fresh < min_bytes as usize {
         return 0;
     }
     let Ok(sl) = slots().try_lock() else { return -1 };
+    // Load and validate `slot_mark` AFTER acquiring `sl`: every `k_slot_alloc`
+    // advances `slot_mark` before `k_slot_put*` inserts under `sl`, so `mark`
+    // is guaranteed to bound every entry serialized from `sl`.
+    let mark = slot_mark().load(core::sync::atomic::Ordering::SeqCst);
+    if mark > xc_max_mark() {
+        return -3;
+    }
     let Ok(pl) = places().try_lock() else { return -1 };
     let Ok((meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl, mark) else {
         return -2;
@@ -1849,15 +1852,17 @@ pub extern "C" fn k_store_save(min_bytes: u32) -> u32 {
     if x.saving || m.mods.len() <= x.saved_mods {
         return 0;
     }
-    let mark = slot_mark().load(core::sync::atomic::Ordering::SeqCst);
-    if mark > xc_max_mark() {
-        return 0;
-    }
     let fresh = restorable_fresh_bytes(&m, &x);
     if fresh < min_bytes as usize {
         return 0;
     }
     let sl = slots().lock().unwrap_or_else(|e| e.into_inner());
+    // Load and validate `slot_mark` AFTER acquiring `sl` so `mark` strictly
+    // bounds every slot entry serialized from `sl`.
+    let mark = slot_mark().load(core::sync::atomic::Ordering::SeqCst);
+    if mark > xc_max_mark() {
+        return 0;
+    }
     let pl = places().lock().unwrap_or_else(|e| e.into_inner());
     let Ok((mut meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl, mark) else {
         return 0;
@@ -2036,6 +2041,10 @@ pub extern "C" fn k_store_restore() -> i32 {
             reject_code = -4;
             return None;
         }
+        if sl.values().any(|&entry| entry_to_flat_slot(entry) >= mark) {
+            reject_code = -4;
+            return None;
+        }
         let nm = r.u32()? as usize;
         if nm > r.rem() / 16 {
             return None;
@@ -2149,15 +2158,18 @@ pub extern "C" fn k_store_restore() -> i32 {
             }
         }
         if seed != 0 {
-            // Restoring an xcache seed scopes determinism to the dynamic linker
-            // unless the host explicitly opted into full deterministic entropy.
-            if ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            // Preserve an explicitly configured GEX_FIXED_RANDOM seed; otherwise
+            // adopt the cache's seed in loader-only mode for repeatable `.so`
+            // placement while keeping ordinary guest randomness host-backed.
+            let cur_seed = ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed);
+            let cur_loader_only = ENTROPY_LOADER_ONLY.load(core::sync::atomic::Ordering::Relaxed);
+            if cur_seed == 0 || cur_loader_only {
                 ENTROPY_LOADER_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
+                ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
+                let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+                e.execs.clear();
+                e.procs.clear();
             }
-            ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
-            let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
-            e.execs.clear();
-            e.procs.clear();
         }
         slot_mark().fetch_max(mark, core::sync::atomic::Ordering::SeqCst);
         {

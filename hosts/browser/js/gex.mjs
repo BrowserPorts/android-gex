@@ -48,9 +48,6 @@ const LIMIT64_BYTES = ((globalThis.GEX_BIG64 || globalThis.process?.env?.GEX_BIG
 /** The smallest module a Worker hands its siblings compiled (`Gex#offerModule`).
  *  Below it a sibling compiles the bytes itself: at most a few milliseconds. */
 const RELAY_MIN_BYTES = 256 * 1024;
-/** Minimum size for page-wide translated unit (`u:`) sharing: V8's
- *  process-wide NativeModuleCache deduplicates smaller zero-base units across
- *  all Workers, so the host relay only holds large units to skip decode CPU. */
 function parseSeedBigInt(val) {
   if (typeof val === 'bigint') return val & 0xffff_ffff_ffff_ffffn;
   if (typeof val === 'number') {
@@ -69,6 +66,9 @@ function parseSeedBigInt(val) {
   return 0n;
 }
 
+/** Minimum size for page-wide translated unit (`u:`) sharing: V8's
+ *  process-wide NativeModuleCache deduplicates smaller zero-base units across
+ *  all Workers, so the host relay only holds large units to skip decode CPU. */
 function unitRelayMinBytes() {
   const raw = globalThis.GEX_UNIT_RELAY_MIN_KB ?? globalThis.process?.env?.GEX_UNIT_RELAY_MIN_KB;
   if (raw !== undefined && raw !== '') {
@@ -2619,6 +2619,25 @@ export class Gex {
         // The clock's hot path (lib.rs `host_now_ns`): an f64 per call, the
         // BigInt origin once per thread. `hostNowNs` is the same sum.
         perf_now: () => perf.now(),
+        host_random: (ptr, len) => {
+          const n = len >>> 0;
+          if (n === 0) return 1;
+          const cryptoObj = globalThis.crypto;
+          if (!cryptoObj?.getRandomValues) return 0;
+          const dst = this.#bytes();
+          const base = Number(ptr);
+          if (base < 0 || base + n > dst.byteLength) return 0;
+          const tmp = new Uint8Array(Math.min(n, 65536));
+          let off = 0;
+          while (off < n) {
+            const chunk = Math.min(n - off, tmp.byteLength);
+            const view = chunk === tmp.byteLength ? tmp : tmp.subarray(0, chunk);
+            cryptoObj.getRandomValues(view);
+            dst.set(view, base + off);
+            off += chunk;
+          }
+          return 1;
+        },
         clock_origin: () => ORIGIN_NS,
         // The function table's fallback (cgen.rs `gex_ftab_fallback`): tier-1
         // runs nested until the guest returns to the function body that

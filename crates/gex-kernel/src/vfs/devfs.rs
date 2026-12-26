@@ -577,10 +577,25 @@ impl FileHandle for DevDir {
 /// shared by the threads of this kernel, and every read mixes that counter
 /// in again. Not a cryptographic generator: the host's entropy is not
 /// reachable from here.
+/// Optional host-provided cryptographic RNG callback (e.g., `crypto.getRandomValues`
+/// in browser/Node hosts). Used for ordinary `/dev/urandom` and `getrandom` reads
+/// whenever deterministic `crate::entropy` seeding is off or declined.
+static HOST_RANDOM: std::sync::OnceLock<fn(&mut [u8]) -> bool> = std::sync::OnceLock::new();
+
+/// Register the host CSPRNG backend for `/dev/urandom` and `getrandom`.
+pub fn set_host_random(f: fn(&mut [u8]) -> bool) {
+    let _ = HOST_RANDOM.set(f);
+}
+
 pub(crate) fn fill_random(buf: &mut [u8]) {
     // A run made to repeat reads its own stream (`crate::entropy`).
     if crate::entropy::fill(buf) {
         return;
+    }
+    if let Some(host_fn) = HOST_RANDOM.get() {
+        if host_fn(buf) {
+            return;
+        }
     }
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -629,6 +644,23 @@ mod tests {
         assert_ne!(a, b, "two threads read the same bytes");
         assert_ne!(b, c, "two threads read the same bytes");
         assert_ne!(read(), a, "one thread read the same bytes twice");
+    }
+
+    #[test]
+    fn host_random_backend_is_used_when_registered() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn fake_csprng(buf: &mut [u8]) -> bool {
+            let seq = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u8;
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = 0xA0u8.wrapping_add(seq.wrapping_mul(37)).wrapping_add(i as u8);
+            }
+            true
+        }
+        set_host_random(fake_csprng);
+        let mut out = [0u8; 8];
+        fill_random(&mut out);
+        assert!(CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        assert_eq!(out[1].wrapping_sub(out[0]), 1);
     }
 
     #[test]

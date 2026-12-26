@@ -82,6 +82,41 @@ function withNodeWriteQueue(name, fn) {
   return next;
 }
 
+async function withNodeFileLock(dir, name, fn) {
+  return withNodeWriteQueue(name, async () => {
+    const fs = await import('node:fs/promises');
+    await fs.mkdir(dir, { recursive: true });
+    const lockPath = `${dir}/.${name}.lock`;
+    const deadline = Date.now() + 30_000;
+    let lockFh = null;
+    while (!lockFh) {
+      try {
+        lockFh = await fs.open(lockPath, 'wx');
+        break;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        try {
+          const st = await fs.stat(lockPath);
+          if (Date.now() - st.mtimeMs > 60_000) {
+            await fs.unlink(lockPath).catch(() => {});
+            continue;
+          }
+        } catch {}
+        if (Date.now() >= deadline) {
+          throw new Error(`xcache lock timeout for ${name}`);
+        }
+        await xcSleep(5 + Math.floor(Math.random() * 10));
+      }
+    }
+    try {
+      return await fn(fs);
+    } finally {
+      try { await lockFh.close(); } catch {}
+      try { await fs.unlink(lockPath); } catch {}
+    }
+  });
+}
+
 function withWriteLock(name, fn) {
   if (!globalThis.process?.versions?.node && typeof navigator !== 'undefined' && navigator.locks?.request) {
     return navigator.locks.request(`gex-xcache-${name}`, { mode: 'exclusive' }, fn);
@@ -138,10 +173,8 @@ export async function xcWriteChunks(name, chunks) {
   }
   const d = nodeDir();
   if (d) {
-    return withNodeWriteQueue(name, async () => {
-      const fs = await import('node:fs/promises');
+    return withNodeFileLock(d, name, async (fs) => {
       const crypto = await import('node:crypto');
-      await fs.mkdir(d, { recursive: true });
       let tmp = '';
       let fh = null;
       for (let attempt = 0; attempt < 8; attempt++) {

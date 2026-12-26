@@ -88,6 +88,9 @@ extern "C" {
     /// clock read's cost (Chrome: about 650 ns of a 757 ns
     /// QueryPerformanceCounter).
     fn perf_now() -> f64;
+    /// Fill `len` bytes at `ptr` in linear memory from the host CSPRNG
+    /// (`crypto.getRandomValues`). Returns 1 on success, 0 if unavailable.
+    fn host_random(ptr: usize, len: u32) -> i32;
     /// The epoch `now` counts from in this Worker, in ns (`ORIGIN_NS`):
     /// `now() == clock_origin() + round(perf_now() * 1e6)`. Read once per
     /// thread.
@@ -3746,6 +3749,12 @@ impl FileHandle for StdinQueue {
 /// process `gex_load` places and every child `gex_adopt_child` adopts, since a
 /// child with only the root filesystem has no `/dev/null` and no GPU.
 fn mount_devices(kernel: &mut Kernel) -> Option<crate::wl::WaylandDevice> {
+    gex_kernel::vfs::devfs::set_host_random(|buf| {
+        if buf.is_empty() {
+            return true;
+        }
+        unsafe { host_random(buf.as_mut_ptr() as usize, buf.len() as u32) != 0 }
+    });
     let mut devfs = gex_kernel::vfs::DevFs::new();
     devfs.add("tty", Arc::new(Tty));
     if unsafe { k_present() } != 0 {

@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import {
   xcCacheName,
   xcPrune,
@@ -127,8 +128,46 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     assert.ok(results.every((r) => r === true));
     const finalPayload = await xcRead('concurrent');
     assert.deepEqual(finalPayload, payloads[payloads.length - 1], 'serialized concurrent writes must land newest payload intact');
-    const leftoverTmps = readdirSync(dir).filter((f) => f.endsWith('.tmp'));
-    assert.deepEqual(leftoverTmps, [], 'no orphan .tmp files after concurrent writes');
+    const leftoverTmps = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
+    assert.deepEqual(leftoverTmps, [], 'no orphan .tmp or .lock files after concurrent writes');
+
+    // 7. Real multi-Worker concurrent writers across separate JS isolates
+    // (separate module instances / queues) serialize via the directory lockfile
+    // and never collide or leave corrupt output or orphan temp/lock files.
+    const xcacheUrl = new URL('../../hosts/browser/js/xcache.mjs', import.meta.url).href;
+    const spawnWriter = (byteVal, size, delayMs) => new Promise((resolve, reject) => {
+      const code = `
+        import { workerData, parentPort } from 'node:worker_threads';
+        import { xcWriteChunks } from ${JSON.stringify(xcacheUrl)};
+        const { byteVal, size, delayMs } = workerData;
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        const buf = new Uint8Array(size);
+        buf.fill(byteVal);
+        const ok = await xcWriteChunks('cross-worker', [buf.subarray(0, 2048), buf.subarray(2048)]);
+        parentPort.postMessage({ ok });
+      `;
+      const w = new Worker(code, {
+        eval: true,
+        workerData: { byteVal, size, delayMs },
+        env: { ...process.env, GEX_XCACHE_DIR: dir },
+      });
+      w.once('message', resolve);
+      w.once('error', reject);
+      w.once('exit', (c) => { if (c !== 0) reject(new Error(`worker exited ${c}`)); });
+    });
+    const [wRes1, wRes2, wRes3] = await Promise.all([
+      spawnWriter(0x11, 8192, 0),
+      spawnWriter(0x22, 12288, 5),
+      spawnWriter(0x33, 16384, 10),
+    ]);
+    assert.equal(wRes1.ok, true);
+    assert.equal(wRes2.ok, true);
+    assert.equal(wRes3.ok, true);
+    const cwRead = await xcRead('cross-worker');
+    assert.ok(cwRead && (cwRead.length === 8192 || cwRead.length === 12288 || cwRead.length === 16384), 'cross-worker cache must be valid and uncorrupted');
+    assert.ok(cwRead.every((b) => b === cwRead[0]), 'cross-worker payload must be intact from a single writer (no torn bytes)');
+    const leftoverAfterWorkers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
+    assert.deepEqual(leftoverAfterWorkers, [], 'no orphan .tmp or .lock files after cross-worker writes');
   });
 });
 
@@ -218,13 +257,17 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     const wasmPayload = new Uint8Array(256);
     for (let i = 0; i < wasmPayload.length; i++) wasmPayload[i] = (i * 13 + 7) & 0xff;
     new Uint8Array(procMem.buffer, 0x2000, wasmPayload.length).set(wasmPayload);
-    // dirs: one 12-byte (page u64, base u32) entry.
+    // dirs: one 12-byte (page u64, packed dispatch entry u32) entry.
+    // Encode flat slotBase as packed (table << 24) | offset matching entry_to_flat_slot
+    // where slots_per_table = floor(DISPATCH_TABLE_MAX_SLOTS=10_000_000 / 1024) * 1024 = 9_999_360.
+    const SLOTS_PER_TABLE = Math.floor(10_000_000 / 1024) * 1024;
     const dirsDv = new DataView(procMem.buffer, 0x3000, 12);
     const slotBase = Number(exp.k_slot_alloc(1024n));
     assert.ok(slotBase > 0);
-    exp.k_slot_put(pageNum, pageKey, slotBase);
+    const slotEntry = (((Math.floor(slotBase / SLOTS_PER_TABLE)) << 24) | (slotBase % SLOTS_PER_TABLE)) >>> 0;
+    exp.k_slot_put(pageNum, pageKey, slotEntry);
     dirsDv.setBigUint64(0, pageNum, true);
-    dirsDv.setUint32(8, slotBase, true);
+    dirsDv.setUint32(8, slotEntry, true);
 
     const modId = exp.k_mod_store(0x2000n, wasmPayload.length, BigInt(slotBase + 1024), 0x3000n, 12);
     assert.ok(modId >= 2);
@@ -272,7 +315,8 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     assert.equal(k2.exp.k_entropy_seed(), seed, 'entropy seed must be restored');
     assert.equal(k2.exp.k_entropy_is_loader_only(), 1, 'ordinary xcache restore must scope seed to loader-only mode (B1)');
 
-    // Explicit GEX_FIXED_RANDOM before restore keeps full deterministic mode (loader_only === 0).
+    // Explicit GEX_FIXED_RANDOM before restore keeps full deterministic mode
+    // AND preserves the user's explicit seed instead of overwriting with cache seed.
     const kExplicit = await instantiateKernel64();
     kExplicit.exp.k_entropy_fix(0x9999n);
     assert.equal(kExplicit.exp.k_entropy_is_loader_only(), 0);
@@ -281,6 +325,35 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     new Uint8Array(kExplicit.kMem.buffer).set(rawRestored, atExp);
     assert.equal(kExplicit.exp.k_store_restore(), 1);
     assert.equal(kExplicit.exp.k_entropy_is_loader_only(), 0, 'explicit fixedRandom must stay full deterministic after restore');
+    assert.equal(kExplicit.exp.k_entropy_seed(), 0x9999n, 'explicit fixedRandom seed must not be overwritten by cache seed');
+
+    // R1: Every restored slot entry must strictly lie below the restored mark,
+    // and a crafted cache whose slot entry has base >= mark must be rejected (-4)
+    // with the slot map cleared.
+    const nextSlot = Number(k2.exp.k_slot_alloc(1024n));
+    assert.ok(nextSlot > slotBase, `fresh allocation (${nextSlot}) must be strictly above restored slotBase (${slotBase})`);
+    // Locate the serialized slot entry (pageNum u64 LE, pageKey u64 LE, slotEntry u32 LE)
+    // followed immediately by mark (u64 LE) in rawRestored and corrupt mark down to slotBase!
+    const badMarkPayload = new Uint8Array(rawRestored);
+    const bmdv = new DataView(badMarkPayload.buffer, badMarkPayload.byteOffset, badMarkPayload.byteLength);
+    let foundMarkOff = -1;
+    for (let o = 0; o + 28 <= badMarkPayload.length; o++) {
+      if (bmdv.getBigUint64(o, true) === pageNum
+        && bmdv.getBigUint64(o + 8, true) === pageKey
+        && bmdv.getUint32(o + 16, true) === slotEntry) {
+        foundMarkOff = o + 20;
+        break;
+      }
+    }
+    assert.ok(foundMarkOff > 0, 'must locate serialized slot entry + mark in v2 payload');
+    assert.ok(bmdv.getBigUint64(foundMarkOff, true) > BigInt(slotBase), 'saved mark must strictly exceed every serialized slot base');
+    bmdv.setBigUint64(foundMarkOff, BigInt(slotBase), true);
+    const kBadMark = await instantiateKernel64();
+    const atBm = kBadMark.exp.k_store_restore_buf(badMarkPayload.length) >>> 0;
+    try { kBadMark.kMem.grow(0); } catch {}
+    new Uint8Array(kBadMark.kMem.buffer).set(badMarkPayload, atBm);
+    assert.equal(kBadMark.exp.k_store_restore(), -4, 'slot entry with base >= mark must be rejected with -4');
+    assert.equal(kBadMark.exp.k_slot_get(pageNum, pageKey), 0, 'rejected restore must clear slot map');
 
     // Legacy k_store_save failure retry (B2): k_store_save must NOT advance
     // saved_mods until k_store_save_commit() is called.
@@ -315,7 +388,7 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     assert.equal(kLeg.exp.k_store_save(1) >>> 0, 0, 'no redundant save after commit');
     assert.equal(k2.exp.k_place(pinKey, 0x20000n), pinBase, 'pre-existing pin must survive restore');
     assert.equal(k2.exp.k_place(objKey, 0x20000n), overrideBase, 'pre-existing pin must take precedence over restored place');
-    assert.equal(k2.exp.k_slot_get(pageNum, pageKey), slotBase, 'slot map must be restored');
+    assert.equal(k2.exp.k_slot_get(pageNum, pageKey), slotEntry, 'slot map must be restored');
     assert.equal(k2.exp.k_mod_for(pageNum, pageKey, 0), modId, 'by_page claim must be restored');
     assert.equal(k2.exp.k_mod_len(modId), wasmPayload.length, 'module payload length must match');
 
