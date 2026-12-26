@@ -4491,5 +4491,51 @@ mod tests {
         assert!(!m2.vma_at(interp_lo + 0x1000).unwrap().interp, "unsnap must NOT re-enable interp on patched page");
         assert!(!m2.vma_at(non_interp).unwrap().interp, "unsnap must keep non-interp exe interp=false");
         assert!(!m2.vma_at(guest_lo).unwrap().interp, "unsnap must keep guest MAP_FIXED interp=false");
+
+        // 6. Legacy SNAP_MAP v1 fixture (no interp bool serialized) restores
+        // conservatively with interp=false even for INTERP_BASE mappings.
+        let mut wv1 = crate::snap::W::new();
+        wv1.section(SNAP_MAP, 1, |w| {
+            w.len_of(1);
+            w.u64(interp_lo);
+            w.u64(interp_lo + 0x1000);
+            w.u32(prot::READ | prot::EXEC);
+            w.str("/system/bin/linker64");
+            w.opt(Some(("/system/bin/linker64", 0u64)), |w, (p, o)| {
+                w.str(p);
+                w.u64(o);
+            });
+            w.opt(None::<(&str, u64)>, |_, _| {});
+            w.u32(0);
+            w.bool(false);
+            w.opt(None::<&str>, |_, _| {});
+            w.opt(None::<u64>, |_, _| {});
+            w.opt(None::<&str>, |_, _| {});
+            w.bool(false);
+            w.bool(false);
+            // Trailing MemoryMap fields (defaults).
+            w.u64(0);
+            w.u64(0x40_0000);
+            w.u64(0x40_0000);
+            w.u64(0x700_0000);
+            w.u64(0xf000_0000);
+            w.bool(false);
+            w.len_of(0);
+            w.u64(1);
+            w.opt(None::<(u64, u64)>, |_, _| {});
+            w.bool(false);
+            w.u64(0);
+            w.len_of(0);
+            w.opt(None::<(u64, u64)>, |_, _| {});
+            w.len_of(0);
+            w.u64(0);
+            Ok(())
+        }).unwrap();
+        wv1.section(SNAP_ALIASES, 1, |w| { w.len_of(0); Ok(()) }).unwrap();
+        let v1_bytes = wv1.into_bytes();
+        let mut rv1 = crate::snap::R::new(&v1_bytes);
+        let mut mv1 = MemoryMap::new(0x40_0000);
+        mv1.unsnap(&mut rv1).unwrap();
+        assert!(!mv1.vma_at(interp_lo).unwrap().interp, "SNAP_MAP v1 must restore interp conservatively as false");
     }
 }

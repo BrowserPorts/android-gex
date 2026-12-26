@@ -573,6 +573,11 @@ thread_local! {
     static TEST_HOST_RANDOM: std::cell::Cell<Option<fn(&mut [u8]) -> bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_host_random(f: Option<fn(&mut [u8]) -> bool>) {
+    TEST_HOST_RANDOM.with(|c| c.set(f));
+}
+
 /// Register the host CSPRNG backend for `/dev/urandom` and `getrandom`.
 pub fn set_host_random(f: fn(&mut [u8]) -> bool) {
     let _ = HOST_RANDOM.set(f);
@@ -610,7 +615,8 @@ fn fill_splitmix_fallback(buf: &mut [u8]) {
 }
 
 /// Fill `buf` for guest-visible random interfaces (`/dev/urandom`, `/dev/random`,
-/// `getrandom`, `/dev/hw_random`, `/proc/sys/kernel/random/{uuid,boot_id}`):
+/// `getrandom`, `/dev/hw_random`, `/proc/sys/kernel/random/{uuid,boot_id}`,
+/// `QemuMiscPipe get_random`):
 /// 1. If deterministic `crate::entropy` applies (explicit `GEX_FIXED_RANDOM` or
 ///    loader-only dynamic-linker placement draw), serve that stream.
 /// 2. If a host CSPRNG backend is registered via [`set_host_random`], fill from
@@ -634,10 +640,15 @@ pub(crate) fn try_fill_random(buf: &mut [u8]) -> Result<(), Errno> {
 }
 
 /// Best-effort random fill for internal non-cryptographic kernel callers
-/// (virtual MAC addresses, netlink/vsock cookies, etc.); never leaves `buf`
-/// untouched as zeros if host CSPRNG is temporarily unavailable.
+/// (virtual MAC addresses, netlink/vsock cookies, etc.); logs once and falls
+/// back to SplitMix64 rather than leaving `buf` untouched as zeros if host
+/// CSPRNG is temporarily unavailable.
 pub(crate) fn fill_random(buf: &mut [u8]) {
     if try_fill_random(buf).is_err() {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[gex-kernel] host CSPRNG failed for internal non-crypto random caller; using SplitMix64 fallback");
+        }
         fill_splitmix_fallback(buf);
     }
 }
@@ -663,6 +674,7 @@ mod tests {
 
     #[test]
     fn host_random_backend_is_used_and_failure_does_not_downgrade() {
+        let _entropy_lock = crate::entropy::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn fake_csprng(buf: &mut [u8]) -> bool {
             let seq = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u8;
@@ -695,6 +707,12 @@ mod tests {
         let mut out2 = [0u8; 8];
         assert_eq!(dev.read_at(0, &mut out2), Err(Errno::EIO));
         assert_eq!(out2, [0u8; 8], "buffer must remain untouched on host CSPRNG failure");
+
+        // 3. Internal best-effort `fill_random` (MAC/cookie callers) still fills
+        // non-zero bytes via SplitMix64 rather than leaving all-zero output.
+        let mut internal = [0u8; 16];
+        fill_random(&mut internal);
+        assert_ne!(internal, [0u8; 16], "internal best-effort fill_random must populate non-zero bytes");
     }
 
     #[test]

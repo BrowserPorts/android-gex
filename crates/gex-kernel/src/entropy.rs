@@ -213,6 +213,9 @@ pub(crate) fn fill(buf: &mut [u8]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -222,6 +225,7 @@ mod tests {
     /// own.
     #[test]
     fn a_fixed_seed_gives_each_program_its_own_stream_again() {
+        let _entropy_lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fn read(pid: i32) -> [u8; 24] {
             let mut b = [0u8; 24];
             enter(pid);

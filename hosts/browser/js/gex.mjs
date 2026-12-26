@@ -15,7 +15,7 @@ import { kernelThread, lazyFetch, lazyReady, processMemories, wasmMemory, wasmMe
 import { blockIo } from './blocks.mjs';
 import { SP_CODE } from './mode.mjs';
 import { pageFs, pageFsSuspending } from './page-fs.mjs';
-import { xcCaptureOrder, xcEnter, xcLeave, xcRead, xcSleep, xcWrite } from "./xcache.mjs";
+import { xcCaptureOrdered, xcEnter, xcLeave, xcRead, xcSleep, xcWrite } from "./xcache.mjs";
 import { single, sched } from "./single.mjs";
 import { logNamed, logOn, logRoutine } from "./log.mjs";
 import { frameOf } from './dgram-frames.mjs';
@@ -4288,9 +4288,19 @@ export class Gex {
         const t0 = performance.now();
         if (gate) Atomics.add(gate, 1, 1);
         let n = 0;
+        let handedToWrite = false;
         try {
-          n = k.k_store_save(minBytes) >>> 0;
-          if (n) await this.#xcacheWrite(name, n, t0, delayMs, pid);
+          const cap = await xcCaptureOrdered(String(name), () => {
+            n = k.k_store_save(minBytes) >>> 0;
+            return { ok: n > 0, value: n };
+          });
+          if (n) {
+            handedToWrite = true;
+            await this.#xcacheWrite(name, n, cap.order, t0, delayMs, pid);
+          }
+        } catch (err) {
+          if (n && !handedToWrite) { try { k.k_store_save_done(); } catch {} }
+          console.log(`[gex] xcache ${name}: not saved: ${err?.message ?? err}`);
         } finally {
           if (gate) Atomics.sub(gate, 1, 1);
         }
@@ -4306,13 +4316,12 @@ export class Gex {
   }
 
   /** The `n` bytes `k_store_save` took, out to the store `name`. */
-  async #xcacheWrite(name, n, t0, delayMs, pid) {
+  async #xcacheWrite(name, n, order, t0, delayMs, pid) {
     const k = this.#kernel;
     try {
       try { this.#kernelSpec.memory.grow(0); } catch {}
       const at = k.k_store_save_ptr() >>> 0;
       const bytes = new Uint8Array(this.#kernelSpec.memory.buffer, at, n).slice();
-      const order = await xcCaptureOrder(String(name));
       // A test's stand-in for a slow disk (run-node GEX_XCACHE_DELAY_MS).
       if (delayMs) await xcSleep(delayMs);
       const wrote = await xcWrite(String(name), bytes, { order });

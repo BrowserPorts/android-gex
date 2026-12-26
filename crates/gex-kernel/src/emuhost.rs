@@ -96,8 +96,9 @@ fn misc_message(msg: &[u8]) -> Vec<u8> {
         if let Ok(n) = digits.parse::<i64>() {
             if n > 0 {
                 let mut out = vec![0u8; n.min(i32::MAX as i64) as usize];
-                crate::vfs::devfs::fill_random(&mut out);
-                return out;
+                if crate::vfs::devfs::try_fill_random(&mut out).is_ok() {
+                    return out;
+                }
             }
         }
     }
@@ -450,6 +451,41 @@ mod tests {
         assert_eq!(misc_message(b"get_random=0\0"), b"KO\0");
         assert_eq!(misc_message(b"get_random=-3\0"), b"KO\0");
         assert_eq!(misc_message(b"bootcomplete\0"), b"OK\0");
+    }
+
+    #[test]
+    fn misc_get_random_returns_ko_when_host_csprng_fails() {
+        let _entropy_lock = crate::entropy::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn failing(_buf: &mut [u8]) -> bool {
+            false
+        }
+        fn fixed_host(buf: &mut [u8]) -> bool {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = 0x5Au8.wrapping_add(i as u8);
+            }
+            true
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::vfs::devfs::set_test_host_random(None);
+            }
+        }
+        let _reset = Reset;
+
+        // When the registered host CSPRNG fails, QemuMiscPipe get_random must
+        // fail loud with KO\0 instead of silently downgrading to SplitMix64.
+        crate::vfs::devfs::set_test_host_random(Some(failing));
+        assert_eq!(misc_message(b"get_random=16\0"), b"KO\0");
+        let mut m = Connection::new();
+        assert!(!m.send(b"pipe:QemuMiscPipe\0"));
+        assert!(m.send(&[&14i32.to_le_bytes()[..], b"get_random=16\0"].concat()));
+        assert_eq!(read_all(&mut m), [&3i32.to_le_bytes()[..], b"KO\0"].concat());
+
+        // Once the host CSPRNG succeeds, get_random serves host bytes directly.
+        crate::vfs::devfs::set_test_host_random(Some(fixed_host));
+        let got = misc_message(b"get_random=8\0");
+        assert_eq!(got, vec![0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61]);
     }
 
     #[test]

@@ -231,4 +231,40 @@ mod tests {
         assert_eq!(parse_u16("70000"), None);
         assert_eq!(parse_u16("x"), None);
     }
+
+    #[test]
+    fn hwrng_read_propagates_eio_when_host_csprng_fails() {
+        let _entropy_lock = crate::entropy::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn failing(_buf: &mut [u8]) -> bool {
+            false
+        }
+        fn fixed_host(buf: &mut [u8]) -> bool {
+            buf.fill(0xC3);
+            true
+        }
+        let prev_current = {
+            let mut c = lock();
+            let p = c.current;
+            c.current = true;
+            p
+        };
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::vfs::devfs::set_test_host_random(None);
+                lock().current = self.0;
+            }
+        }
+        let _reset = Reset(prev_current);
+
+        let rng = open(crate::fs::oflags::O_RDONLY, Arc::new(|| Metadata::regular(0))).unwrap();
+        let mut buf = [0u8; 16];
+
+        crate::vfs::devfs::set_test_host_random(Some(failing));
+        assert_eq!(rng.read_at(0, &mut buf), Err(Errno::EIO));
+
+        crate::vfs::devfs::set_test_host_random(Some(fixed_host));
+        assert_eq!(rng.read_at(0, &mut buf), Ok(16));
+        assert_eq!(buf, [0xC3; 16]);
+    }
 }

@@ -110,6 +110,14 @@ function withNodeWriteQueue(name, fn) {
   return next;
 }
 
+const LOCK_HEARTBEAT_MS = 1_000;
+const LOCK_STALE_MS = 15_000;
+const LOCK_TIMEOUT_MS = 30_000;
+
+function isNotFoundErr(err) {
+  return err?.code === 'ENOENT' || err?.name === 'NotFoundError';
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -121,88 +129,150 @@ function isPidAlive(pid) {
   }
 }
 
-async function tryRecoverDeadLock(fs, lockPath) {
-  const reapPath = `${lockPath}.reap`;
-  let reapFh = null;
-  try {
-    // Serialize dead-lock recovery across contenders so two processes cannot
-    // race to reap a dead lock and accidentally remove a fresh live lock.
-    reapFh = await fs.open(reapPath, 'wx');
-  } catch (err) {
-    if (err?.code === 'EEXIST') {
-      // Clean an orphaned reap lock only if its holder PID is dead.
-      try {
-        const reapPid = Number((await fs.readFile(reapPath, 'utf8')).trim().split(':')[0]);
-        if (reapPid > 0 && !isPidAlive(reapPid)) {
-          await fs.unlink(reapPath).catch(() => {});
-        }
-      } catch {}
+async function scanLockFrontier(fs, lockDir) {
+  const entries = await fs.readdir(lockDir);
+  let maxK = 0n;
+  const doneSet = new Set();
+  for (const entry of entries) {
+    let m = /^(\d+)\.lock$/.exec(entry);
+    if (m) {
+      const k = BigInt(m[1]);
+      if (k > maxK) maxK = k;
+      continue;
     }
-    return false;
+    m = /^(\d+)\.done$/.exec(entry);
+    if (m) doneSet.add(BigInt(m[1]));
   }
-  try {
-    await reapFh.writeFile(`${process.pid}`, 'utf8');
-    await reapFh.close();
-    reapFh = null;
-    // Re-read the lockfile inside the reap lock: unlink ONLY if its owner PID
-    // is proven dead (never steal a lock owned by a live process).
-    const raw = (await fs.readFile(lockPath, 'utf8')).trim();
-    const ownerPid = Number(raw.split(':')[0]);
-    if (ownerPid > 0 && !isPidAlive(ownerPid)) {
-      await fs.unlink(lockPath).catch(() => {});
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  } finally {
-    if (reapFh) { try { await reapFh.close(); } catch {} }
-    await fs.unlink(reapPath).catch(() => {});
-  }
+  return { maxK, doneSet, entries };
 }
 
+async function inspectLockEpoch(fs, lockDir, epoch) {
+  const lockPath = `${lockDir}/${epoch}.lock`;
+  let raw;
+  let st;
+  try {
+    [raw, st] = await Promise.all([fs.readFile(lockPath, 'utf8'), fs.stat(lockPath)]);
+  } catch (err) {
+    if (isNotFoundErr(err)) return 'retry';
+    throw err;
+  }
+  // Stale mtime catches PID reuse after reboot, terminated same-PID Workers,
+  // and cross-PID-namespace holders whose heartbeat stopped.
+  if (Date.now() - st.mtimeMs >= LOCK_STALE_MS) return 'dead';
+  const ownerPid = Number(raw.trim().split(':')[0]);
+  if (!Number.isInteger(ownerPid) || ownerPid <= 0) return 'dead';
+  if (ownerPid !== process.pid && !isPidAlive(ownerPid)) return 'dead';
+  return 'live';
+}
+
+/** Ownership-safe append-only epoch-chained file lock under Node.
+ *  Each lock epoch `<k>.lock` is published atomically via `fs.link()` from a
+ *  fully written and synced private temp file (eliminating empty-lock windows)
+ *  and is never unlinked by non-owners (eliminating check-then-unlink recovery
+ *  races). Active owners refresh `<k>.lock` mtime on a heartbeat; dead PIDs,
+ *  terminated same-PID Workers, PID reuse, and corrupt locks recover cleanly
+ *  by racing to link `<k+1>.lock`, followed by frontier verification. */
 async function withNodeFileLock(dir, name, fn) {
-  const timeoutMs = 30_000;
   return withNodeWriteQueue(name, async () => {
     const fs = await import('node:fs/promises');
     const crypto = await import('node:crypto');
-    await fs.mkdir(dir, { recursive: true });
-    const lockPath = `${dir}/.${name}.lock`;
-    const token = `${process.pid}:${crypto.randomBytes(8).toString('hex')}`;
-    const deadline = Date.now() + timeoutMs;
-    let acquired = false;
-    while (!acquired) {
+    let threadId = 0;
+    try {
+      const wt = await import('node:worker_threads');
+      threadId = wt.threadId ?? 0;
+    } catch {}
+    const lockDir = `${dir}/.${name}.lock.d`;
+    await fs.mkdir(lockDir, { recursive: true });
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    let myK = 0n;
+    while (myK === 0n) {
+      const { maxK, doneSet } = await scanLockFrontier(fs, lockDir);
+      if (maxK > 0n && !doneSet.has(maxK)) {
+        const state = await inspectLockEpoch(fs, lockDir, maxK);
+        if (state === 'retry') continue;
+        if (state === 'live') {
+          if (Date.now() >= deadline) {
+            throw new Error(`xcache lock timeout for ${name}`);
+          }
+          await xcSleep(5 + Math.floor(Math.random() * 10));
+          continue;
+        }
+      }
+      const nextK = maxK + 1n;
+      const claimTmp = `${lockDir}/.${process.pid}.${threadId}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+      const targetLock = `${lockDir}/${nextK}.lock`;
+      const token = `${process.pid}:${threadId}:${crypto.randomBytes(8).toString('hex')}`;
       let fh = null;
+      let linked = false;
       try {
-        fh = await fs.open(lockPath, 'wx');
+        fh = await fs.open(claimTmp, 'wx');
         await fh.writeFile(token, 'utf8');
         await fh.datasync();
         await fh.close();
         fh = null;
-        acquired = true;
-        break;
+        await fs.link(claimTmp, targetLock);
+        linked = true;
       } catch (err) {
         if (fh) { try { await fh.close(); } catch {} }
         if (err?.code !== 'EEXIST') throw err;
-        try {
-          const raw = (await fs.readFile(lockPath, 'utf8')).trim();
-          const ownerPid = Number(raw.split(':')[0]);
-          if (ownerPid > 0 && !isPidAlive(ownerPid)) {
-            if (await tryRecoverDeadLock(fs, lockPath)) continue;
-          }
-        } catch {}
+      } finally {
+        await fs.unlink(claimTmp).catch(() => {});
+      }
+      if (!linked) {
         if (Date.now() >= deadline) {
           throw new Error(`xcache lock timeout for ${name}`);
         }
-        await xcSleep(5 + Math.floor(Math.random() * 10));
+        continue;
       }
+      // Post-link frontier check: reject stale resurrection if another
+      // contender already advanced past `nextK`.
+      const after = await scanLockFrontier(fs, lockDir);
+      if (after.maxK > nextK) continue;
+      myK = nextK;
     }
+
+    const myLockPath = `${lockDir}/${myK}.lock`;
+    const myDonePath = `${lockDir}/${myK}.done`;
+    let heartbeatActive = true;
+    const hb = setInterval(() => {
+      if (!heartbeatActive) return;
+      const now = new Date();
+      fs.utimes(myLockPath, now, now).catch(() => {});
+    }, LOCK_HEARTBEAT_MS);
+    hb.unref?.();
+
+    const assertStillOwner = async () => {
+      const cur = await scanLockFrontier(fs, lockDir);
+      if (cur.maxK > myK) {
+        throw new Error(`xcache lock lost for ${name} (epoch ${myK} superseded by ${cur.maxK})`);
+      }
+    };
+
     try {
-      return await fn(fs, crypto);
+      return await fn(fs, crypto, assertStillOwner);
     } finally {
+      heartbeatActive = false;
+      clearInterval(hb);
+      await fs.writeFile(myDonePath, '', { flag: 'wx' }).catch(() => {});
+      // Safely garbage-collect only epochs strictly older than `myK - 1` so
+      // `maxK` never regresses and in-flight contenders always see the frontier.
       try {
-        if ((await fs.readFile(lockPath, 'utf8')) === token) {
-          await fs.unlink(lockPath);
+        const entries = await fs.readdir(lockDir);
+        const now = Date.now();
+        for (const entry of entries) {
+          const m = /^(\d+)\.(lock|done)$/.exec(entry);
+          if (m) {
+            if (BigInt(m[1]) + 2n <= myK) {
+              await fs.unlink(`${lockDir}/${entry}`).catch(() => {});
+            }
+          } else if (entry.endsWith('.tmp')) {
+            try {
+              const st = await fs.stat(`${lockDir}/${entry}`);
+              if (now - st.mtimeMs >= 60_000) {
+                await fs.unlink(`${lockDir}/${entry}`).catch(() => {});
+              }
+            } catch {}
+          }
         }
       } catch {}
     }
@@ -210,7 +280,10 @@ async function withNodeFileLock(dir, name, fn) {
 }
 
 function withWriteLock(name, fn) {
-  if (!globalThis.process?.versions?.node && typeof navigator !== 'undefined' && navigator.locks?.request) {
+  if (hasOpfs()) {
+    if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
+      throw new Error(`xcache requires navigator.locks for cross-isolate OPFS safety (${name})`);
+    }
     return navigator.locks.request(`gex-xcache-${name}`, { mode: 'exclusive' }, fn);
   }
   return withNodeWriteQueue(name, fn);
@@ -220,85 +293,137 @@ async function readNodeCommittedOrder(fs, filePath) {
   let fh = null;
   try {
     fh = await fs.open(filePath, 'r');
+  } catch (err) {
+    if (isNotFoundErr(err)) return 0n;
+    throw err;
+  }
+  try {
     const head = new Uint8Array(ENV_HEADER_V2_BYTES);
     const { bytesRead } = await fh.read(head, 0, ENV_HEADER_V2_BYTES, 0);
     return bytesRead >= ENV_HEADER_V2_BYTES ? parseEnvelopeOrder(head) : 0n;
-  } catch {
-    return 0n;
   } finally {
-    if (fh) { try { await fh.close(); } catch {} }
+    try { await fh.close(); } catch {}
   }
 }
 
 async function readOpfsCommittedOrder(dir, name) {
+  let fh;
   try {
-    const fh = await dir.getFileHandle(name);
-    const file = await fh.getFile();
-    if (file.size < ENV_HEADER_V2_BYTES) return 0n;
-    const head = new Uint8Array(await file.slice(0, ENV_HEADER_V2_BYTES).arrayBuffer());
-    return parseEnvelopeOrder(head);
-  } catch {
-    return 0n;
+    fh = await dir.getFileHandle(name);
+  } catch (err) {
+    if (isNotFoundErr(err)) return 0n;
+    throw err;
+  }
+  const file = await fh.getFile();
+  if (file.size < ENV_HEADER_V2_BYTES) return 0n;
+  const head = new Uint8Array(await file.slice(0, ENV_HEADER_V2_BYTES).arrayBuffer());
+  return parseEnvelopeOrder(head);
+}
+
+async function readNodeOrd(fs, ordPath, key) {
+  let txt;
+  try {
+    txt = (await fs.readFile(ordPath, 'utf8')).trim();
+  } catch (err) {
+    if (isNotFoundErr(err)) return 0n;
+    throw err;
+  }
+  if (!/^\d+$/.test(txt)) {
+    throw new Error(`corrupt xcache order file for ${key}`);
+  }
+  return BigInt(txt);
+}
+
+async function readOpfsOrd(dir, ordName, key) {
+  let ofh;
+  try {
+    ofh = await dir.getFileHandle(ordName);
+  } catch (err) {
+    if (isNotFoundErr(err)) return 0n;
+    throw err;
+  }
+  const txt = (await (await ofh.getFile()).text()).trim();
+  if (!/^\d+$/.test(txt)) {
+    throw new Error(`corrupt xcache order file for ${key}`);
+  }
+  return BigInt(txt);
+}
+
+async function allocateOpfsOrderLocked(key) {
+  const dir = await navigator.storage.getDirectory();
+  const ordName = `.${key}.ord`;
+  const committed = await readOpfsCommittedOrder(dir, key);
+  const stored = await readOpfsOrd(dir, ordName, key);
+  const next = (stored > committed ? stored : committed) + 1n;
+  const ofh = await dir.getFileHandle(ordName, { create: true });
+  const w = await ofh.createWritable();
+  try {
+    await w.write(next.toString());
+    await w.close();
+  } catch (err) {
+    try { await w.abort(); } catch {}
+    throw err;
+  }
+  return next;
+}
+
+async function allocateNodeOrderLocked(fs, crypto, dir, key, assertStillOwner) {
+  const ordPath = `${dir}/.${key}.ord`;
+  const committed = await readNodeCommittedOrder(fs, `${dir}/${key}`);
+  const stored = await readNodeOrd(fs, ordPath, key);
+  const next = (stored > committed ? stored : committed) + 1n;
+  const tmp = `${ordPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  let fh = null;
+  try {
+    fh = await fs.open(tmp, 'wx');
+    await fh.writeFile(next.toString(), 'utf8');
+    await fh.datasync();
+    await fh.close();
+    fh = null;
+    await assertStillOwner();
+    await fs.rename(tmp, ordPath);
+    return next;
+  } catch (err) {
+    if (fh) { try { await fh.close(); } catch {} }
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
   }
 }
 
-/** Allocate a strictly monotonic, clock-independent snapshot order shared
- *  across all Workers, OS processes (Node), and tabs (OPFS) targeting `name`.
- *  Call right when a snapshot is captured (before copying/hashing/writing). */
-export async function xcCaptureOrder(name) {
+/** Run `captureFn` and allocate the strictly monotonic snapshot order inside
+ *  the SAME cross-isolate lock acquisition for `name`.
+ *  `captureFn` returns `{ ok: boolean, value?: T }`: if `!ok`, no order is
+ *  allocated; if `ok`, `order` is persisted before releasing the lock so
+ *  snapshot capture order strictly equals publication order across independent
+ *  Workers, OS processes, and browser tabs. */
+export async function xcCaptureOrdered(name, captureFn) {
   const key = String(name);
   if (hasOpfs()) {
     return withWriteLock(key, async () => {
-      const dir = await navigator.storage.getDirectory();
-      const ordName = `.${key}.ord`;
-      let cur = await readOpfsCommittedOrder(dir, key);
-      try {
-        const ofh = await dir.getFileHandle(ordName);
-        const txt = (await (await ofh.getFile()).text()).trim();
-        if (txt) {
-          const parsed = BigInt(txt);
-          if (parsed > cur) cur = parsed;
-        }
-      } catch {}
-      const next = cur + 1n;
-      const ofh = await dir.getFileHandle(ordName, { create: true });
-      const w = await ofh.createWritable();
-      try {
-        await w.write(next.toString());
-        await w.close();
-      } catch (err) {
-        try { await w.abort(); } catch {}
-        throw err;
-      }
-      return next;
+      const captured = await captureFn();
+      if (!captured?.ok) return { ok: false, value: captured?.value, order: 0n };
+      const order = await allocateOpfsOrderLocked(key);
+      return { ok: true, value: captured.value, order };
     });
   }
   const d = nodeDir();
   if (d) {
-    return withNodeFileLock(d, key, async (fs, crypto) => {
-      const ordPath = `${d}/.${key}.ord`;
-      let cur = await readNodeCommittedOrder(fs, `${d}/${key}`);
-      try {
-        const txt = (await fs.readFile(ordPath, 'utf8')).trim();
-        if (txt) {
-          const parsed = BigInt(txt);
-          if (parsed > cur) cur = parsed;
-        }
-      } catch {}
-      const next = cur + 1n;
-      const tmp = `${ordPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      const fh = await fs.open(tmp, 'wx');
-      try {
-        await fh.writeFile(next.toString(), 'utf8');
-        await fh.datasync();
-      } finally {
-        await fh.close();
-      }
-      await fs.rename(tmp, ordPath);
-      return next;
+    return withNodeFileLock(d, key, async (fs, crypto, assertStillOwner) => {
+      const captured = await captureFn();
+      if (!captured?.ok) return { ok: false, value: captured?.value, order: 0n };
+      const order = await allocateNodeOrderLocked(fs, crypto, d, key, assertStillOwner);
+      return { ok: true, value: captured.value, order };
     });
   }
-  return 1n;
+  const captured = await captureFn();
+  return { ok: Boolean(captured?.ok), value: captured?.value, order: captured?.ok ? 1n : 0n };
+}
+
+/** Allocate a strictly monotonic, clock-independent snapshot order shared
+ *  across all Workers, OS processes (Node), and tabs (OPFS) targeting `name`. */
+export async function xcCaptureOrder(name) {
+  const { order } = await xcCaptureOrdered(name, () => ({ ok: true }));
+  return order;
 }
 
 /** The validated saved payload bytes for `name`, or null if missing or corrupt. */
@@ -356,7 +481,7 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
   }
   const d = nodeDir();
   if (d) {
-    return withNodeFileLock(d, key, async (fs, crypto) => {
+    return withNodeFileLock(d, key, async (fs, crypto, assertStillOwner) => {
       const targetPath = `${d}/${key}`;
       const committedOrder = await readNodeCommittedOrder(fs, targetPath);
       if (committedOrder >= order) return 'superseded';
@@ -389,6 +514,7 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
         await fh.datasync();
         await fh.close();
         fh = null;
+        await assertStillOwner();
         await fs.rename(tmp, targetPath);
         tmp = '';
         return 'ok';
@@ -420,16 +546,21 @@ export async function xcWrite(name, bytes, opts = undefined) {
 export async function xcPrune(prefix, keepName) {
   if (!prefix) return 0;
   let removed = 0;
+  const keepOrd = `.${keepName}.ord`;
+  const keepLockDir = `.${keepName}.lock.d`;
   try {
     if (hasOpfs()) {
       await withWriteLock(`prune-${prefix}`, async () => {
         const dir = await navigator.storage.getDirectory();
         if (typeof dir.keys !== 'function') return;
         for await (const entryName of dir.keys()) {
-          if (entryName.startsWith(prefix) && entryName !== keepName) {
+          const isStaleMain = entryName.startsWith(prefix) && entryName !== keepName;
+          const isStaleSidecar = entryName.startsWith(`.${prefix}`)
+            && ((entryName.endsWith('.ord') && entryName !== keepOrd) || entryName.endsWith('.seq'));
+          if (isStaleMain || isStaleSidecar) {
             try {
               await dir.removeEntry(entryName);
-              removed++;
+              if (isStaleMain) removed++;
             } catch {}
           }
         }
@@ -441,6 +572,14 @@ export async function xcPrune(prefix, keepName) {
         const entries = await fs.readdir(d);
         const now = Date.now();
         for (const entryName of entries) {
+          if (entryName.startsWith(`.${prefix}`)) {
+            if (entryName.endsWith('.seq')
+              || (entryName.endsWith('.ord') && entryName !== keepOrd)
+              || (entryName.endsWith('.lock.d') && entryName !== keepLockDir)) {
+              await fs.rm(`${d}/${entryName}`, { recursive: true, force: true }).catch(() => {});
+            }
+            continue;
+          }
           if (!entryName.startsWith(prefix)) continue;
           const isTmp = entryName.endsWith('.tmp');
           const isStaleVersion = entryName !== keepName && !isTmp;
@@ -455,6 +594,8 @@ export async function xcPrune(prefix, keepName) {
             try {
               await fs.unlink(`${d}/${entryName}`);
               await fs.unlink(`${d}/.${entryName}.ord`).catch(() => {});
+              await fs.unlink(`${d}/.${entryName}.seq`).catch(() => {});
+              await fs.rm(`${d}/.${entryName}.lock.d`, { recursive: true, force: true }).catch(() => {});
               removed++;
             } catch {}
           }
@@ -519,12 +660,15 @@ export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate 
     if (gate) Atomics.add(gate, 1, 1);
     let metaLen = 0;
     try {
-      metaLen = kExp.k_store_checkpoint(minBytes >>> 0) | 0;
+      const cap = await xcCaptureOrdered(String(name), () => {
+        metaLen = kExp.k_store_checkpoint(minBytes >>> 0) | 0;
+        return { ok: metaLen > 0, value: metaLen };
+      });
       if (metaLen === 0) return { saved: false, reason: 'unchanged', bytes: 0 };
       if (metaLen === -1) return { saved: false, reason: 'busy', bytes: 0 };
       if (metaLen === -3) return { saved: false, reason: 'over_mark_limit', bytes: 0 };
       if (metaLen === -2 || metaLen < 0) return { saved: false, reason: 'oom', bytes: 0 };
-      const snapshotOrder = await xcCaptureOrder(String(name));
+      const snapshotOrder = cap.order;
 
       // Refresh view in case another Worker grew `kernelMemory`.
       try { kernelMemory.grow(0); } catch {}

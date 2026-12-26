@@ -1,10 +1,12 @@
-// Unit & integration tests for Round 3 (P2): validated GEXXCE01 xcache envelope,
-// atomic chunked writes & pruning, non-blocking k_store_checkpoint, cross-process
-// repeatable entropy + places() persistence, and hardened k_store_restore bounds.
+// Unit & integration tests for xcache v2: validated GEXXCE02/GEXXCE01 envelopes,
+// atomic chunked writes & pruning, non-blocking k_store_checkpoint, epoch-chained
+// cross-process locking, fail-closed freshness reads, OPFS Web Locks safety,
+// repeatable loader-only entropy + places() persistence, and hardened restore.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -12,12 +14,14 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import {
   xcCacheName,
   xcCaptureOrder,
+  xcCaptureOrdered,
   xcPrune,
   xcRead,
   xcSaveCheckpoint,
@@ -118,6 +122,21 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     writeFileSync(join(dir, 'legacy'), Buffer.from('GEXXC\x00\x00\x01payload'));
     assert.equal(await xcRead('legacy'), null);
 
+    // 5b. GEXXCE01 v1 read compatibility + clean upgrade to GEXXCE02.
+    const v1Hdr = new Uint8Array(20);
+    v1Hdr.set(new TextEncoder().encode('GEXXCE01'), 0);
+    // Copy len, hashA, hashB directly from validRaw (identical payload hash).
+    v1Hdr.set(validRaw.subarray(8, 20), 8);
+    const v1File = new Uint8Array(20 + combined.length);
+    v1File.set(v1Hdr, 0);
+    v1File.set(combined, 20);
+    writeFileSync(join(dir, 'v1-compat'), v1File);
+    assert.deepEqual(await xcRead('v1-compat'), combined, 'GEXXCE01 v1 envelope must remain readable');
+    const upgraded = new Uint8Array([9, 8, 7, 6]);
+    assert.equal(await xcWrite('v1-compat', upgraded), true, 'GEXXCE01 cache must upgrade cleanly to GEXXCE02');
+    assert.deepEqual(await xcRead('v1-compat'), upgraded);
+    assert.equal(new TextDecoder().decode(readFileSync(join(dir, 'v1-compat')).subarray(0, 8)), 'GEXXCE02');
+
     // 6. Concurrent Node writes targeting the same cache name serialize cleanly
     // with unique exclusive temp files, leaving no orphan .tmp files and the
     // final payload intact.
@@ -134,10 +153,10 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     assert.deepEqual(leftoverTmps, [], 'no orphan .tmp or .lock files after concurrent writes');
 
     // 7. Deterministic multi-Worker reversed-completion freshness test using
-    // PRODUCTION `xcCaptureOrder` (synchronized via SharedArrayBuffer barrier,
+    // PRODUCTION `xcCaptureOrdered` (synchronized via SharedArrayBuffer barrier,
     // zero setTimeout races!):
-    //   - Worker A captures production order 1 first, then blocks on barrier.
-    //   - Worker B captures production order 2, publishes its payload, wakes A.
+    //   - Worker A captures snapshot & order 1 atomically, then blocks on barrier.
+    //   - Worker B captures snapshot & order 2 atomically, publishes, wakes A.
     //   - Worker A resumes and attempts to publish its older order 1 payload.
     // Worker B's newer payload MUST survive and Worker A MUST return false.
     const xcacheUrl = new URL('../../hosts/browser/js/xcache.mjs', import.meta.url).href;
@@ -146,13 +165,13 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     const spawnOrderedWorker = (role, byteVal, size) => new Promise((resolve, reject) => {
       const code = `
         const { workerData, parentPort } = await import('node:worker_threads');
-        const { xcCaptureOrder, xcWriteChunks } = await import(${JSON.stringify(xcacheUrl)});
+        const { xcCaptureOrdered, xcWriteChunks } = await import(${JSON.stringify(xcacheUrl)});
         const { role, byteVal, size, sab } = workerData;
         const gate = new Int32Array(sab);
         const buf = new Uint8Array(size);
         buf.fill(byteVal);
         if (role === 'A') {
-          const order = await xcCaptureOrder('cross-worker');
+          const { order } = await xcCaptureOrdered('cross-worker', () => ({ ok: true }));
           // Tell Worker B that A captured its older order.
           Atomics.store(gate, 0, 1);
           Atomics.notify(gate, 0, 1);
@@ -167,7 +186,7 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
           while (Atomics.load(gate, 0) === 0) {
             Atomics.wait(gate, 0, 0, 50);
           }
-          const order = await xcCaptureOrder('cross-worker');
+          const { order } = await xcCaptureOrdered('cross-worker', () => ({ ok: true }));
           const ok = await xcWriteChunks('cross-worker', [buf.subarray(0, 2048), buf.subarray(2048)], { order });
           // Wake Worker A so it attempts its late stale publish.
           Atomics.store(gate, 1, 1);
@@ -198,54 +217,280 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     const leftoverAfterWorkers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock') || f.endsWith('.reap'));
     assert.deepEqual(leftoverAfterWorkers, [], 'no orphan .tmp, .lock, or .reap files after cross-worker writes');
 
-    // 8. Concurrent dead-PID lock recovery across 2 real Workers:
-    // Pre-seed a lockfile owned by a guaranteed-dead PID (999999). Two
-    // concurrent Workers race to recover it via the serialized .reap lock;
-    // neither steals the other's live lock, both publish cleanly in order,
-    // and no .lock/.reap/.tmp files remain.
-    const deadLock = join(dir, '.dead-recover.lock');
-    writeFileSync(deadLock, '999999:deadbeef');
-    const spawnDeadRecoverWorker = (byteVal) => new Promise((resolve, reject) => {
+    // 8. Ownership-safe epoch-chained lock recovery across 3 real Workers:
+    // 8a. Dead OS process PID (real reaped child PID — exact on both Linux and macOS).
+    const deadChild = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    assert.ok(deadChild.pid > 0, 'spawned child must report a valid PID');
+    const deadLockDir = join(dir, '.dead-recover.lock.d');
+    mkdirSync(deadLockDir, { recursive: true });
+    writeFileSync(join(deadLockDir, '1.lock'), `${deadChild.pid}:0:deadbeef`);
+    const spawnDeadRecoverWorker = (cacheName, byteVal) => new Promise((resolve, reject) => {
       const code = `
         const { workerData, parentPort } = await import('node:worker_threads');
         const { xcWrite } = await import(${JSON.stringify(xcacheUrl)});
-        const ok = await xcWrite('dead-recover', new Uint8Array(4096).fill(workerData.byteVal));
+        const ok = await xcWrite(workerData.cacheName, new Uint8Array(4096).fill(workerData.byteVal));
         parentPort.postMessage({ ok });
       `;
       const w = new Worker(`(async () => { ${code} })()`, {
         eval: true,
-        workerData: { byteVal },
+        workerData: { cacheName, byteVal },
         env: { ...process.env, GEX_XCACHE_DIR: dir },
       });
       w.once('message', resolve);
       w.once('error', reject);
       w.once('exit', (c) => { if (c !== 0) reject(new Error(`worker exited ${c}`)); });
     });
-    const [r1, r2] = await Promise.all([
-      spawnDeadRecoverWorker(0x5a),
-      spawnDeadRecoverWorker(0x6b),
+    const deadResults = await Promise.all([
+      spawnDeadRecoverWorker('dead-recover', 0x5a),
+      spawnDeadRecoverWorker('dead-recover', 0x6b),
+      spawnDeadRecoverWorker('dead-recover', 0x7c),
     ]);
-    assert.equal(r1.ok, true);
-    assert.equal(r2.ok, true);
+    assert.ok(deadResults.some((r) => r.ok), 'at least one contender must publish cleanly after dead-PID recovery');
     const recPayload = await xcRead('dead-recover');
-    assert.ok(recPayload && recPayload.length === 4096 && (recPayload[0] === 0x5a || recPayload[0] === 0x6b));
+    assert.ok(recPayload && recPayload.length === 4096 && [0x5a, 0x6b, 0x7c].includes(recPayload[0]));
     assert.ok(recPayload.every((b) => b === recPayload[0]), 'recovered cache must be intact single-writer payload');
-    assert.equal(existsSync(deadLock), false, 'recovered lockfile must be released cleanly');
-    assert.equal(existsSync(`${deadLock}.reap`), false, 'reap lockfile must be cleaned up');
+    assert.deepEqual(readdirSync(deadLockDir).filter((f) => f.endsWith('.tmp')), [], 'no orphan lock temp files');
 
-    // 9. Production `xcCaptureOrder` strictly increases across independent calls.
+    // 8b. Empty/corrupt lockfile recovery (simulates interrupted/corrupted lock file).
+    const emptyLockDir = join(dir, '.empty-recover.lock.d');
+    mkdirSync(emptyLockDir, { recursive: true });
+    writeFileSync(join(emptyLockDir, '1.lock'), '');
+    assert.equal(await xcWrite('empty-recover', new Uint8Array([1, 2, 3, 4])), true);
+    assert.deepEqual(await xcRead('empty-recover'), new Uint8Array([1, 2, 3, 4]));
+
+    // 8c. Stale-mtime recovery with LIVE process.pid (simulates terminated
+    // same-PID Worker or PID reuse after reboot).
+    const staleLockDir = join(dir, '.stale-recover.lock.d');
+    mkdirSync(staleLockDir, { recursive: true });
+    const staleLockFile = join(staleLockDir, '1.lock');
+    writeFileSync(staleLockFile, `${process.pid}:99999:terminatedworker`);
+    const staleTs = new Date(Date.now() - 30_000);
+    utimesSync(staleLockFile, staleTs, staleTs);
+    assert.equal(await xcWrite('stale-recover', new Uint8Array([4, 3, 2, 1])), true);
+    assert.deepEqual(await xcRead('stale-recover'), new Uint8Array([4, 3, 2, 1]));
+
+    // 9. Production `xcCaptureOrder` strictly increases across independent calls,
+    // and concurrent multi-Worker `xcCaptureOrdered` calls serialize capture +
+    // order allocation under the SAME cross-isolate lock so capture sequence
+    // ALWAYS strictly equals allocated order (zero capture/order inversion).
     const o1 = await xcCaptureOrder('ord-check');
     const o2 = await xcCaptureOrder('ord-check');
     assert.equal(o1, 1n);
     assert.equal(o2, 2n);
+
+    const capSab = new SharedArrayBuffer(16);
+    const capWorkers = Array.from({ length: 4 }, (_, idx) => new Promise((resolve, reject) => {
+      const code = `
+        const { workerData, parentPort } = await import('node:worker_threads');
+        const { xcCaptureOrdered } = await import(${JSON.stringify(xcacheUrl)});
+        const arr = new Int32Array(workerData.sab);
+        const pairs = [];
+        for (let iter = 0; iter < 3; iter++) {
+          const res = await xcCaptureOrdered('capture-order-proof', () => {
+            // Verify mutual exclusion inside captureFn and record global capture sequence.
+            const prevIn = Atomics.exchange(arr, 1, 1);
+            const seq = Atomics.add(arr, 0, 1) + 1;
+            // Small busy spin inside captureFn to amplify any overlap bug.
+            const end = performance.now() + 2;
+            while (performance.now() < end) {}
+            Atomics.store(arr, 1, 0);
+            return { ok: true, value: { seq, overlap: prevIn !== 0 } };
+          });
+          pairs.push({ seq: res.value.seq, overlap: res.value.overlap, order: res.order.toString() });
+        }
+        parentPort.postMessage(pairs);
+      `;
+      const w = new Worker(`(async () => { ${code} })()`, {
+        eval: true,
+        workerData: { idx, sab: capSab },
+        env: { ...process.env, GEX_XCACHE_DIR: dir },
+      });
+      w.once('message', resolve);
+      w.once('error', reject);
+      w.once('exit', (c) => { if (c !== 0) reject(new Error(`worker exited ${c}`)); });
+    }));
+    const allPairs = (await Promise.all(capWorkers)).flat();
+    assert.equal(allPairs.length, 12);
+    for (const p of allPairs) {
+      assert.equal(p.overlap, false, 'captureFn must execute under strict cross-isolate mutual exclusion');
+      assert.equal(p.order, String(p.seq), 'allocated order must strictly equal actual snapshot capture sequence');
+    }
+
+    // 10. Fail-closed freshness reads: non-ENOENT storage errors (e.g. EISDIR
+    // at cache path or corrupt .ord file) must reject rather than fail open to 0n.
+    mkdirSync(join(dir, 'dir-conflict'), { recursive: true });
+    await assert.rejects(
+      () => xcWrite('dir-conflict', new Uint8Array([1, 2, 3])),
+      (err) => err && (err.code === 'EISDIR' || err instanceof Error),
+      'non-ENOENT committed-order read failure must reject publication',
+    );
+    await assert.rejects(
+      () => xcCaptureOrder('dir-conflict'),
+      (err) => err && (err.code === 'EISDIR' || err instanceof Error),
+      'non-ENOENT committed-order read failure must reject order allocation',
+    );
+    writeFileSync(join(dir, '.corrupt-ord.ord'), 'not-a-number');
+    await assert.rejects(
+      () => xcCaptureOrder('corrupt-ord'),
+      /corrupt xcache order file/,
+      'corrupt .ord file must fail closed rather than resetting counter to 0',
+    );
   });
+});
+
+test('OPFS branch enforces navigator.locks, freshness supersession, fail-closed reads, and sidecar pruning', async () => {
+  const prevDir = process.env.GEX_XCACHE_DIR;
+  delete process.env.GEX_XCACHE_DIR;
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const files = new Map();
+  let lockCalls = 0;
+  let injectReadErrorOn = null;
+  let activeLock = Promise.resolve();
+
+  const makeMockDir = () => ({
+    async getFileHandle(name, opts = {}) {
+      if (injectReadErrorOn && name === injectReadErrorOn) {
+        const err = new Error(`simulated OPFS I/O failure on ${name}`);
+        err.name = 'InvalidStateError';
+        throw err;
+      }
+      if (!files.has(name)) {
+        if (!opts.create) {
+          const err = new Error(`not found: ${name}`);
+          err.name = 'NotFoundError';
+          throw err;
+        }
+        files.set(name, new Uint8Array(0));
+      }
+      return {
+        async getFile() {
+          const bytes = files.get(name) ?? new Uint8Array(0);
+          return {
+            size: bytes.byteLength,
+            slice: (start, end) => ({
+              arrayBuffer: async () => bytes.slice(start, end).buffer,
+            }),
+            arrayBuffer: async () => bytes.slice().buffer,
+            text: async () => new TextDecoder().decode(bytes),
+          };
+        },
+        async createWritable() {
+          const parts = [];
+          let aborted = false;
+          return {
+            async write(chunk) {
+              if (typeof chunk === 'string') parts.push(new TextEncoder().encode(chunk));
+              else parts.push(new Uint8Array(chunk).slice());
+            },
+            async close() {
+              if (aborted) return;
+              const len = parts.reduce((acc, p) => acc + p.byteLength, 0);
+              const out = new Uint8Array(len);
+              let off = 0;
+              for (const p of parts) { out.set(p, off); off += p.byteLength; }
+              files.set(name, out);
+            },
+            async abort() { aborted = true; },
+          };
+        },
+      };
+    },
+    async removeEntry(name) {
+      if (!files.delete(name)) {
+        const err = new Error(`not found: ${name}`);
+        err.name = 'NotFoundError';
+        throw err;
+      }
+    },
+    async *keys() {
+      for (const k of [...files.keys()]) yield k;
+    },
+  });
+
+  const setNavigator = (val) => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: val,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  try {
+    // 1. Missing navigator.locks in OPFS environment must fail explicitly.
+    setNavigator({ storage: { getDirectory: async () => makeMockDir() } });
+    await assert.rejects(
+      () => xcWrite('opfs-nolock', new Uint8Array([1, 2, 3])),
+      /requires navigator\.locks/,
+      'OPFS without Web Locks must fail explicitly rather than using isolate-local queue',
+    );
+
+    // 2. With navigator.locks: write, read, order supersession, fail-closed IO, prune.
+    setNavigator({
+      storage: { getDirectory: async () => makeMockDir() },
+      locks: {
+        request(_name, _opts, cb) {
+          lockCalls++;
+          const run = activeLock.catch(() => {}).then(() => cb());
+          activeLock = run.catch(() => {});
+          return run;
+        },
+      },
+    });
+
+    const ord1 = await xcCaptureOrder('opfs-key');
+    const ord2 = await xcCaptureOrder('opfs-key');
+    assert.equal(ord1, 1n);
+    assert.equal(ord2, 2n);
+    assert.ok(lockCalls >= 2, 'OPFS order allocation must acquire navigator.locks');
+
+    // Newer order 2 publishes first; delayed older order 1 is rejected as superseded.
+    assert.equal(await xcWrite('opfs-key', new Uint8Array([0x22, 0x22]), { order: ord2 }), true);
+    assert.equal(await xcWrite('opfs-key', new Uint8Array([0x11, 0x11]), { order: ord1 }), false);
+    assert.deepEqual(await xcRead('opfs-key'), new Uint8Array([0x22, 0x22]));
+
+    // Non-NotFoundError on OPFS committed-order read must reject publication (fail-closed).
+    injectReadErrorOn = 'opfs-key';
+    await assert.rejects(
+      () => xcWrite('opfs-key', new Uint8Array([0x33, 0x33]), { order: 3n }),
+      /simulated OPFS I\/O failure/,
+    );
+    injectReadErrorOn = null;
+    assert.deepEqual(await xcRead('opfs-key'), new Uint8Array([0x22, 0x22]), 'existing OPFS cache untouched after IO error');
+
+    // OPFS xcPrune removes stale main cache + stale .ord/.seq sidecars while keeping active ones.
+    files.set('pref-keep', new Uint8Array([1]));
+    files.set('.pref-keep.ord', new TextEncoder().encode('5'));
+    files.set('pref-old', new Uint8Array([2]));
+    files.set('.pref-old.ord', new TextEncoder().encode('1'));
+    files.set('.pref-old.seq', new TextEncoder().encode('1'));
+    files.set('.pref-keep.seq', new TextEncoder().encode('1'));
+    const pruned = await xcPrune('pref-', 'pref-keep');
+    assert.equal(pruned, 1);
+    assert.equal(files.has('pref-keep'), true);
+    assert.equal(files.has('.pref-keep.ord'), true);
+    assert.equal(files.has('pref-old'), false);
+    assert.equal(files.has('.pref-old.ord'), false);
+    assert.equal(files.has('.pref-old.seq'), false);
+    assert.equal(files.has('.pref-keep.seq'), false);
+  } finally {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc);
+    else delete globalThis.navigator;
+    if (prevDir !== undefined) process.env.GEX_XCACHE_DIR = prevDir;
+  }
 });
 
 test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalidates on input changes', async () => {
   await withTempXcacheDir(async (dir) => {
     const keep = 'android17-keep0001';
     writeFileSync(join(dir, keep), 'ok');
+    writeFileSync(join(dir, `.${keep}.ord`), '4');
+    writeFileSync(join(dir, `.${keep}.seq`), '2');
+    mkdirSync(join(dir, `.${keep}.lock.d`), { recursive: true });
     writeFileSync(join(dir, 'android17-old00001'), 'stale');
+    writeFileSync(join(dir, '.android17-old00001.ord'), '1');
+    writeFileSync(join(dir, '.android17-old00001.seq'), '1');
+    mkdirSync(join(dir, '.android17-old00001.lock.d'), { recursive: true });
+    writeFileSync(join(dir, '.android17-old00001.lock.d', '1.lock'), '123:0:abc');
     const oldTmp = join(dir, 'android17-keep0001.1234.9999.tmp');
     const liveTmp = join(dir, 'android17-keep0001.5678.live.tmp');
     writeFileSync(oldTmp, 'orphan');
@@ -256,7 +501,10 @@ test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalida
 
     const removed = await xcPrune('android17-', keep);
     assert.equal(removed, 2, 'stale sibling + aged .tmp removed; live .tmp preserved');
-    assert.deepEqual(readdirSync(dir).sort(), [keep, 'android17-keep0001.5678.live.tmp', 'other-prefix-file'].sort());
+    assert.deepEqual(
+      readdirSync(dir).sort(),
+      [`.${keep}.lock.d`, `.${keep}.ord`, keep, 'android17-keep0001.5678.live.tmp', 'other-prefix-file'].sort(),
+    );
   });
 
   const base = {
@@ -498,5 +746,127 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     new Uint8Array(k3.kMem.buffer).set(bad, at3);
     assert.equal(k3.exp.k_store_restore(), -1);
     assert.equal(k3.exp.k_place(pinKey, 0x20000n), pinBase, 'pre-existing pin must survive failed restore');
+
+    // 6. Independent-kernel `xcSaveCheckpoint` capture+order atomicity &
+    // `'superseded'` return path (zero test seams in production xcache.mjs):
+    // kOld captures 1 module first (order 1) via `xcCaptureOrdered`. Right after
+    // its capture+order lock releases (when `k_store_save_ptr` is called),
+    // kNew captures 2 modules (order 2) and commits first. When kOld resumes
+    // and attempts to publish, `xcSaveCheckpoint` MUST return `superseded`,
+    // MUST NOT commit `saved_mods`, MUST release `k_store_save_done`, and
+    // kNew's 2-module cache MUST survive on disk.
+    const populateKernel = async (numMods) => {
+      const inst = await instantiateKernel64();
+      inst.exp.k_xcache_enable();
+      const libPath = new TextEncoder().encode('/system/lib64/libc.so');
+      new Uint8Array(inst.procMem.buffer, 0x1100, libPath.length).set(libPath);
+      const dv = new DataView(inst.procMem.buffer, 0x3000, 12);
+      for (let i = 0; i < numMods; i++) {
+        const pNum = 0x400000n + BigInt(i);
+        const pKey = 0xaa00000000000001n + BigInt(i);
+        const modBytes = new Uint8Array(128).fill(0x40 + numMods * 16 + i);
+        new Uint8Array(inst.procMem.buffer, 0x2000, modBytes.length).set(modBytes);
+        const sb = Number(inst.exp.k_slot_alloc(1024n));
+        const se = (((Math.floor(sb / SLOTS_PER_TABLE)) << 24) | (sb % SLOTS_PER_TABLE)) >>> 0;
+        inst.exp.k_slot_put(pNum, pKey, se);
+        dv.setBigUint64(0, pNum, true);
+        dv.setUint32(8, se, true);
+        const mid = inst.exp.k_mod_store(0x2000n, modBytes.length, BigInt(sb + 1024), 0x3000n, 12);
+        inst.exp.k_key_path(pKey, 0x1100n, libPath.length, 1313352n, 1700000000n);
+        inst.exp.k_mod_claim(pNum, pKey, mid);
+      }
+      return inst;
+    };
+    const kOld = await populateKernel(1);
+    let oldCommitCalled = false;
+    let oldDoneCalled = false;
+    const oldRes = await (async () => {
+      // (a) kOld captures 1 module + order 1 atomically via production `xcCaptureOrdered`.
+      // Then kNew captures 2 modules + order 2 and commits via production `xcSaveCheckpoint`.
+      // Finally kOld resumes and attempts to publish order 1 -> rejected as superseded!
+      let metaLenOld = 0;
+      const capOld = await xcCaptureOrdered('indep-kernels-rev', () => {
+        metaLenOld = kOld.exp.k_store_checkpoint(1) | 0;
+        return { ok: metaLenOld > 0, value: metaLenOld };
+      });
+      assert.equal(capOld.order, 1n, 'first independent kernel capture must receive order 1');
+      // Now kNew captures (order 2) and commits via production `xcSaveCheckpoint`!
+      const kNew2 = await populateKernel(2);
+      const resNew2 = await xcSaveCheckpoint(kNew2.exp, kNew2.kMem, 'indep-kernels-rev', 1, undefined, 'new2');
+      assert.equal(resNew2.saved, true);
+      assert.equal(resNew2.reason, 'ok');
+      // Now kOld finishes copying its older order-1 snapshot and attempts to publish!
+      try { kOld.kMem.grow(0); } catch {}
+      const mPtr = kOld.exp.k_store_save_ptr() >>> 0;
+      const pPtr = kOld.exp.k_store_plan_ptr() >>> 0;
+      const pLen = kOld.exp.k_store_plan_len() >>> 0;
+      const chunksOld = [new Uint8Array(kOld.kMem.buffer, mPtr, metaLenOld).slice()];
+      const planOld = pLen > 0 ? new Uint32Array(kOld.kMem.buffer, pPtr, pLen).slice() : new Uint32Array(0);
+      for (let i = 0; i + 1 < planOld.length; i += 2) {
+        chunksOld.push(new Uint8Array(kOld.kMem.buffer, planOld[i] >>> 0, planOld[i + 1] >>> 0).slice());
+      }
+      const oldPublished = await xcWriteChunks('indep-kernels-rev', chunksOld, { order: capOld.order });
+      kOld.exp.k_store_save_done();
+      assert.equal(oldPublished, false, 'delayed older kernel snapshot must be rejected as superseded');
+      assert.ok(kOld.exp.k_store_unsaved_bytes() > 0, 'superseded kernel must keep unsaved bytes');
+      // Restore on-disk cache into a fresh kernel and prove kNew2's 2 modules survived!
+      const survived = await xcRead('indep-kernels-rev');
+      assert.ok(survived);
+      const kCheck = await instantiateKernel64();
+      const atChk = kCheck.exp.k_store_restore_buf(survived.length) >>> 0;
+      try { kCheck.kMem.grow(0); } catch {}
+      new Uint8Array(kCheck.kMem.buffer).set(survived, atChk);
+      assert.equal(kCheck.exp.k_store_restore(), 2, 'newer 2-module kernel snapshot must survive on disk');
+
+      // (b) Direct `xcSaveCheckpoint` returning `{ saved: false, reason: 'superseded' }`
+      // when a competing write with higher order lands between capture and publish:
+      const kSup = await populateKernel(1);
+      // Pre-seed order 10 on disk; force `xcSaveCheckpoint` to receive order 10?
+      // No — `.ord` always allocates > committedOrder! Instead trigger a
+      // higher-order write from inside a Worker while `xcSaveCheckpoint` is
+      // between `xcCaptureOrdered` and `xcWriteChunksStatus` by blocking inside
+      // `k_store_save_ptr` using a synchronous `Atomics.wait` until the Worker
+      // commits order 2!
+      const supSab = new SharedArrayBuffer(8);
+      const supGate = new Int32Array(supSab);
+      const xcacheUrl2 = new URL('../../hosts/browser/js/xcache.mjs', import.meta.url).href;
+      const supProxy = {
+        ...kSup.exp,
+        k_store_save_ptr() {
+          // kSup already captured snapshot + order 1 and released the lock.
+          // Spawn a real Worker that captures order 2 & publishes, and wait
+          // synchronously on SharedArrayBuffer until it finishes!
+          const w = new Worker(`(async () => {
+            const { workerData } = await import('node:worker_threads');
+            const { xcWrite } = await import(${JSON.stringify(xcacheUrl2)});
+            const g = new Int32Array(workerData.sab);
+            await xcWrite('sup-cp', new Uint8Array([0xee, 0xdd, 0xcc, 0xbb]));
+            Atomics.store(g, 0, 1);
+            Atomics.notify(g, 0, 1);
+          })()`, { eval: true, workerData: { sab: supSab }, env: { ...process.env } });
+          w.unref?.();
+          const deadline = Date.now() + 10_000;
+          while (Atomics.load(supGate, 0) === 0 && Date.now() < deadline) {
+            Atomics.wait(supGate, 0, 0, 25);
+          }
+          assert.equal(Atomics.load(supGate, 0), 1, 'competing Worker must finish order-2 commit');
+          return kSup.exp.k_store_save_ptr();
+        },
+        k_store_save_commit() {
+          oldCommitCalled = true;
+          return kSup.exp.k_store_save_commit();
+        },
+        k_store_save_done() {
+          oldDoneCalled = true;
+          return kSup.exp.k_store_save_done();
+        },
+      };
+      return xcSaveCheckpoint(supProxy, kSup.kMem, 'sup-cp', 1, undefined, 'sup');
+    })();
+    assert.equal(oldRes.saved, false);
+    assert.equal(oldRes.reason, 'superseded', 'xcSaveCheckpoint must surface superseded when newer commit wins');
+    assert.equal(oldCommitCalled, false, 'superseded xcSaveCheckpoint must not call k_store_save_commit');
+    assert.equal(oldDoneCalled, true, 'superseded xcSaveCheckpoint must release k_store_save_done');
+    assert.deepEqual(await xcRead('sup-cp'), new Uint8Array([0xee, 0xdd, 0xcc, 0xbb]), 'newer Worker commit must survive');
   });
 });

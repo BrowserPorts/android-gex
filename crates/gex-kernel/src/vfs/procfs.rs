@@ -1407,11 +1407,8 @@ impl ProcFs {
             "bootconfig" => BOOTCONFIG.get()?.clone().into_bytes(),
             "sys/kernel/osrelease" => format!("{}\n", crate::syscalls::KERNEL_RELEASE).into_bytes(),
             "sys/kernel/pid_max" => b"32768\n".to_vec(),
-            // The kernel's random numbers as files (drivers/char/random.c):
-            // an id made once for the boot, a new one at every read, and
-            // the pool's size and fill, which are both 256 since Linux
-            // 5.18.
-            "sys/kernel/random/boot_id" | "sys/kernel/random/uuid" => Vec::new(),
+            // The pool's size and fill, which are both 256 since Linux 5.18.
+            // (`boot_id` and `uuid` are handled fallibly in `open` and `metadata`.)
             "sys/kernel/random/entropy_avail" | "sys/kernel/random/poolsize" => b"256\n".to_vec(),
             // What a socket's buffers start as and the most a process may
             // ask for without privilege (crate::netlink keeps to them).
@@ -1676,6 +1673,20 @@ impl FileSystem for ProcFs {
             let which = procattr::which(name).ok_or(Errno::ENOENT)?;
             return Ok(attr_metadata(which));
         }
+        if matches!(path.as_str(), "sys/kernel/random/boot_id" | "sys/kernel/random/uuid") {
+            return Ok(Metadata {
+                file_type: FileType::Regular,
+                size: 0,
+                mode: 0o444,
+                ino: 1,
+                mtime: 0,
+                nlink: 1,
+                rdev: 0,
+                dev: 0,
+                times: Default::default(),
+                owner: None,
+            });
+        }
         if self.generate(&path, tid).is_some() {
             // The settings that can be set say so.
             let settable = Setting::at(&path);
@@ -1787,14 +1798,15 @@ fn random_uuid() -> Result<[u8; 16], Errno> {
     Ok(id)
 }
 
+static BOOT_ID: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
+
 /// `/proc/sys/kernel/random/boot_id`: one id for as long as the kernel
 /// runs, made when first asked for. It is this kernel's: natively that is
 /// every process's, as it has to be; a host whose processes are each a
 /// kernel of their own (the page's) would give each its own, and has to
 /// hand one down instead before anything there compares them.
 fn boot_id() -> Result<[u8; 16], Errno> {
-    static ID: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
-    let mut guard = ID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = BOOT_ID.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(id) = *guard {
         return Ok(id);
     }
@@ -2082,6 +2094,7 @@ mod tests {
     /// other length).
     #[test]
     fn the_boot_has_an_id_and_every_read_a_new_one() {
+        let _boot_lock = BOOT_ID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let f = fs();
         let boot = read(&f, "sys/kernel/random/boot_id");
         assert_eq!(boot, read(&f, "sys/kernel/random/boot_id"));
@@ -2098,6 +2111,55 @@ mod tests {
         assert!(names.contains(&("random".to_string(), FileType::Directory)) && names.contains(&("osrelease".to_string(), FileType::Regular)));
         assert_eq!(f.metadata("sys/kernel/random").unwrap().file_type, FileType::Directory);
         assert_eq!(f.open("sys/kernel/random", 0, 0).unwrap().read_dir().unwrap().len(), 6);
+    }
+
+    static BOOT_ID_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn random_proc_files_propagate_eio_and_boot_id_retries() {
+        let _entropy_lock = crate::entropy::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _boot_lock = BOOT_ID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn failing(_buf: &mut [u8]) -> bool {
+            false
+        }
+        fn fixed_host(buf: &mut [u8]) -> bool {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(11).wrapping_add(3);
+            }
+            true
+        }
+        let prev_boot = BOOT_ID.lock().unwrap_or_else(|e| e.into_inner()).take();
+        struct Reset(Option<[u8; 16]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::vfs::devfs::set_test_host_random(None);
+                *BOOT_ID.lock().unwrap_or_else(|e| e.into_inner()) = self.0;
+            }
+        }
+        let _reset = Reset(prev_boot);
+
+        let f = fs();
+        // `generate` must not return a silent empty vector for boot_id/uuid,
+        // while `metadata` still reports them as regular 0444 files.
+        assert!(f.generate("sys/kernel/random/uuid", 0).is_none());
+        assert!(f.generate("sys/kernel/random/boot_id", 0).is_none());
+        assert_eq!(f.metadata("sys/kernel/random/uuid").unwrap().file_type, FileType::Regular);
+        assert_eq!(f.metadata("sys/kernel/random/boot_id").unwrap().file_type, FileType::Regular);
+
+        // Host CSPRNG failure returns EIO and does not cache a failed boot_id.
+        crate::vfs::devfs::set_test_host_random(Some(failing));
+        assert_eq!(f.open("sys/kernel/random/uuid", 0, 0).unwrap_err(), Errno::EIO);
+        assert_eq!(f.open("sys/kernel/random/boot_id", 0, 0).unwrap_err(), Errno::EIO);
+        assert!(BOOT_ID.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // Once the host CSPRNG recovers, both succeed and boot_id caches cleanly.
+        crate::vfs::devfs::set_test_host_random(Some(fixed_host));
+        let u = read(&f, "sys/kernel/random/uuid");
+        let b1 = read(&f, "sys/kernel/random/boot_id");
+        let b2 = read(&f, "sys/kernel/random/boot_id");
+        assert_eq!(u.len(), 37);
+        assert_eq!(b1.len(), 37);
+        assert_eq!(b1, b2);
     }
 
     #[test]
