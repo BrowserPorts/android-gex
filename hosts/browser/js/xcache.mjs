@@ -69,11 +69,24 @@ function unwrapEnvelope(raw) {
   return payload;
 }
 
+const nodeWriteQueues = new Map();
+
+function withNodeWriteQueue(name, fn) {
+  const prev = nodeWriteQueues.get(name) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const cleanup = () => {
+    if (nodeWriteQueues.get(name) === next) nodeWriteQueues.delete(name);
+  };
+  next.then(cleanup, cleanup);
+  nodeWriteQueues.set(name, next);
+  return next;
+}
+
 function withWriteLock(name, fn) {
   if (!globalThis.process?.versions?.node && typeof navigator !== 'undefined' && navigator.locks?.request) {
     return navigator.locks.request(`gex-xcache-${name}`, { mode: 'exclusive' }, fn);
   }
-  return fn();
+  return withNodeWriteQueue(name, fn);
 }
 
 /** The validated saved payload bytes for `name`, or null if missing or corrupt. */
@@ -125,32 +138,47 @@ export async function xcWriteChunks(name, chunks) {
   }
   const d = nodeDir();
   if (d) {
-    const fs = await import('node:fs/promises');
-    await fs.mkdir(d, { recursive: true });
-    const tmp = `${d}/${name}.${process.pid}.${Date.now()}.tmp`;
-    const fh = await fs.open(tmp, 'w');
-    const writeAll = async (buf) => {
-      let off = 0;
-      while (off < buf.byteLength) {
-        const { bytesWritten } = await fh.write(buf, off, buf.byteLength - off);
-        if (bytesWritten <= 0) throw new Error('short write to xcache temp file');
-        off += bytesWritten;
+    return withNodeWriteQueue(name, async () => {
+      const fs = await import('node:fs/promises');
+      const crypto = await import('node:crypto');
+      await fs.mkdir(d, { recursive: true });
+      let tmp = '';
+      let fh = null;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const uniq = crypto.randomBytes(8).toString('hex');
+        tmp = `${d}/${name}.${process.pid}.${uniq}.tmp`;
+        try {
+          fh = await fs.open(tmp, 'wx');
+          break;
+        } catch (err) {
+          if (err?.code === 'EEXIST' && attempt < 7) continue;
+          throw err;
+        }
       }
-    };
-    try {
-      await writeAll(hdr);
-      for (const c of chunks) {
-        if (c && c.byteLength > 0) await writeAll(c);
+      const writeAll = async (buf) => {
+        let off = 0;
+        while (off < buf.byteLength) {
+          const { bytesWritten } = await fh.write(buf, off, buf.byteLength - off);
+          if (bytesWritten <= 0) throw new Error('short write to xcache temp file');
+          off += bytesWritten;
+        }
+      };
+      try {
+        await writeAll(hdr);
+        for (const c of chunks) {
+          if (c && c.byteLength > 0) await writeAll(c);
+        }
+        await fh.datasync();
+        await fh.close();
+        fh = null;
+        await fs.rename(tmp, `${d}/${name}`);
+        return true;
+      } catch (err) {
+        if (fh) { try { await fh.close(); } catch {} }
+        if (tmp) { try { await fs.unlink(tmp); } catch {} }
+        throw err;
       }
-      await fh.datasync();
-      await fh.close();
-      await fs.rename(tmp, `${d}/${name}`);
-      return true;
-    } catch (err) {
-      try { await fh.close(); } catch {}
-      try { await fs.unlink(tmp); } catch {}
-      throw err;
-    }
+    });
   }
   void total;
   return false;
@@ -248,10 +276,10 @@ export function xcHash(...parts) {
   return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
 }
 
-/** Non-blocking live checkpoint using `k_store_checkpoint`: serializes only
+/** Reduced-lock live checkpoint using `k_store_checkpoint`: serializes only
  *  metadata + immutable slab `(ptr, len)` descriptors under `try_lock()`,
- *  streams slab slices directly outside the kernel locks, and commits
- *  `saved_mods` only after atomic write succeeds. */
+ *  copies slab regions out to non-shared buffers outside the kernel locks,
+ *  and commits `saved_mods` only after atomic write succeeds. */
 export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate = undefined, label = '') {
   if (!name || !kExp?.k_store_checkpoint || !kernelMemory) {
     return { saved: false, reason: 'unsupported', bytes: 0 };

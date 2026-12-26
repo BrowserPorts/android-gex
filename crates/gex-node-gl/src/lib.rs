@@ -1463,6 +1463,8 @@ fn flush_replay_batch(
 
 struct ScanOpcodes {
     create_ctx: u32,
+    make_current: u32,
+    make_current_async: u32,
     create_img: u32,
     set_win_cb: u32,
     destroy_win: u32,
@@ -1494,6 +1496,8 @@ fn scan_opcodes() -> &'static ScanOpcodes {
         };
         ScanOpcodes {
             create_ctx: rc("rcCreateContext"),
+            make_current: rc("rcMakeCurrent"),
+            make_current_async: rc("rcMakeCurrentAsync"),
             create_img: rc("rcCreateClientImage"),
             set_win_cb: rc("rcSetWindowColorBuffer"),
             destroy_win: rc("rcDestroyWindowSurface"),
@@ -1573,8 +1577,10 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
     let ops = scan_opcodes();
     let mut pipes: HashMap<u32, (usize, Vec<u8>)> = HashMap::new();
     let mut win_cb: HashMap<u32, u32> = HashMap::new();
+    let mut pipe_ctx: HashMap<u32, u32> = HashMap::new();
     let mut imaged_cbs: HashSet<u32> = HashSet::new();
     let mut sticky_pipes: HashSet<u32> = HashSet::new();
+    let mut sticky_ctxs: HashSet<u32> = HashSet::new();
     let mut any_shared_ctx = false;
     let mut events: Vec<ScanEvent> = Vec::new();
     let mut compose_seq = 0usize;
@@ -1630,8 +1636,30 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                             if matches!(call.args.get(1), Some(gex_gfxstream::Arg::Value(share)) if *share != 0) {
                                 any_shared_ctx = true;
                             }
+                        } else if opcode == ops.make_current || opcode == ops.make_current_async {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
+                            if let Some(gex_gfxstream::Arg::Value(ctx)) = call.args.first() {
+                                let ctx = *ctx as u32;
+                                if ctx == 0 {
+                                    pipe_ctx.remove(&handle);
+                                } else {
+                                    pipe_ctx.insert(handle, ctx);
+                                    if sticky_ctxs.contains(&ctx) {
+                                        sticky_pipes.insert(handle);
+                                    }
+                                }
+                            }
                         } else if opcode == ops.create_img {
+                            let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
                             sticky_pipes.insert(handle);
+                            if let Some(&ctx) = pipe_ctx.get(&handle) {
+                                sticky_ctxs.insert(ctx);
+                            }
+                            if let Some(gex_gfxstream::Arg::Value(ctx_arg)) = call.args.first() {
+                                if *ctx_arg != 0 {
+                                    sticky_ctxs.insert(*ctx_arg as u32);
+                                }
+                            }
                         } else if opcode == ops.set_win_cb {
                             let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
                             if let (Some(gex_gfxstream::Arg::Value(win)), Some(gex_gfxstream::Arg::Value(cb))) = (call.args.first(), call.args.get(1)) {
@@ -1645,6 +1673,9 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                         } else if opcode == ops.bind_tex || opcode == ops.bind_rb {
                             let (call, _) = gex_gfxstream::next_call(pkt).ok()??;
                             sticky_pipes.insert(handle);
+                            if let Some(&ctx) = pipe_ctx.get(&handle) {
+                                sticky_ctxs.insert(ctx);
+                            }
                             if let Some(gex_gfxstream::Arg::Value(cb)) = call.args.first() {
                                 let cb = *cb as u32;
                                 imaged_cbs.insert(cb);
@@ -1688,9 +1719,18 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
                             };
                             events.push(ScanEvent::Flush { seq, cb });
                         } else {
-                            let Some((api, _)) = gex_gfxstream::entry(opcode) else {
+                            let Some((api, entry)) = gex_gfxstream::entry(opcode) else {
                                 return None;
                             };
+                            if matches!(
+                                entry.name,
+                                "glEGLImageTargetTexture2DOES" | "glEGLImageTargetRenderbufferStorageOES"
+                            ) {
+                                sticky_pipes.insert(handle);
+                                if let Some(&ctx) = pipe_ctx.get(&handle) {
+                                    sticky_ctxs.insert(ctx);
+                                }
+                            }
                             if api.name != "renderControl"
                                 && !imaged_cbs.is_empty()
                                 && (any_shared_ctx || sticky_pipes.contains(&handle))
@@ -1714,6 +1754,7 @@ fn prescan_replay_fast_plan<R: std::io::BufRead + std::io::Seek>(
             JOP_CLOSE => {
                 let handle = j_u32(reader, &mut rem).ok()?;
                 pipes.remove(&handle);
+                pipe_ctx.remove(&handle);
             }
             JOP_DMA_ALLOC => {
                 j_take(&mut rem, 16).ok()?;
@@ -4646,6 +4687,43 @@ mod tests {
         push_write(&mut j_bad, 1, &sb);
         let mut cb = std::io::Cursor::new(j_bad.as_slice());
         assert!(prescan_replay_fast_plan(&mut cb, 0, j_bad.len() as u64, None).is_none(), "malformed stream must yield None");
+
+        // Cross-context EGLImage consumer on a separate non-shared pipe (B3):
+        // pipe 1 creates cb 30 + binds it via rcBindTexture; pipe 3 (never called
+        // rcBindTexture or rcCreateClientImage!) imports an EGLImage via
+        // glEGLImageTargetTexture2DOES between flush #0 and flush #1 of cb 30.
+        // Prescan MUST mark pipe 3 sticky and keep flush #0 LIVE!
+        let enc_egl_img_target = |target: u32, image: u32| -> Vec<u8> {
+            let idx = gex_gfxstream::GLES2
+                .entries
+                .iter()
+                .position(|e| e.name == "glEGLImageTargetTexture2DOES")
+                .expect("glEGLImageTargetTexture2DOES");
+            let op = gex_gfxstream::GLES2.base + idx as u32;
+            let mut b = Vec::new();
+            b.extend_from_slice(&op.to_le_bytes());
+            b.extend_from_slice(&16u32.to_le_bytes());
+            b.extend_from_slice(&target.to_le_bytes());
+            b.extend_from_slice(&image.to_le_bytes());
+            b
+        };
+        let mut j_egl = Vec::new();
+        push_open(&mut j_egl, 1, "opengles");
+        push_open(&mut j_egl, 3, "opengles");
+        let mut p1a = 0u32.to_le_bytes().to_vec();
+        p1a.extend(enc_u32s("rcSetWindowColorBuffer", &[1, 30]));
+        p1a.extend(enc_u32s("rcBindTexture", &[30]));
+        p1a.extend(enc_u32s("rcFlushWindowColorBuffer", &[1])); // flush #0 -> MUST BE LIVE!
+        push_write(&mut j_egl, 1, &p1a);
+        let mut p3 = 0u32.to_le_bytes().to_vec();
+        p3.extend(enc_egl_img_target(0x0DE1, 42));
+        push_write(&mut j_egl, 3, &p3);
+        let mut p1b = Vec::new();
+        p1b.extend(enc_u32s("rcFlushWindowColorBuffer", &[1])); // flush #1 -> LIVE (final)
+        push_write(&mut j_egl, 1, &p1b);
+        let mut c_egl = std::io::Cursor::new(j_egl.as_slice());
+        let plan_egl = prescan_replay_fast_plan(&mut c_egl, 0, j_egl.len() as u64, None).expect("egl consumer plan");
+        assert_eq!(plan_egl.skip_flush, vec![false, false], "glEGLImageTargetTexture2DOES consumer pipe must keep prior flush live");
     }
 
     #[test]

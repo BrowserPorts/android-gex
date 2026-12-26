@@ -210,7 +210,7 @@ fn word(v: u64) -> isize {
 impl Thread {
     /// One OpenGL ES call: its answer (or a resumable fence block), if it has one.
     pub(super) fn gles_step(&mut self, call: &Call<'_>, entry: &'static Entry, resumable: bool, timed_out: bool) -> RunOutcome {
-        if self.sticky_ctx {
+        if self.sticky_ctx && super::replay_fast_active() {
             let mut r = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
             r.check_no_stale_imaged_cbs();
         }
@@ -643,7 +643,20 @@ impl Thread {
             // never gave is null, which the host's GL refuses.
             "glEGLImageTargetTexture2DOES" | "glEGLImageTargetRenderbufferStorageOES" => {
                 type Target = unsafe extern "C" fn(u32, *mut c_void);
-                let image = self.renderer().image(v(1) as u32);
+                let image = {
+                    let mut r = self.renderer();
+                    let img = r.image(v(1) as u32);
+                    if !img.is_null() {
+                        r.mark_context_sticky(self.context);
+                        if super::replay_fast_active() {
+                            r.check_no_stale_imaged_cbs();
+                        }
+                    }
+                    img
+                };
+                if !image.is_null() {
+                    self.sticky_ctx = true;
+                }
                 if let Some(g) = f::<Target>(entry.name) {
                     unsafe { g(v(0) as u32, image) };
                 }

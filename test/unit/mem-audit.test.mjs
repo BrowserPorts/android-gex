@@ -64,6 +64,7 @@ function makeStats(over = {}) {
     xlate: [100, 4096, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     sysUs: 2000,
     sysCalls: 12,
+    execGen: 0,
     procBase: null,
     ...over,
   };
@@ -125,18 +126,77 @@ test('1. ProcessHost memAudit: per-process de-duplication, fork baseline, drop r
   assert.equal(ma.cum.sysUs, 5500 + 1000, 'forked child sysUs must subtract parent baseline');
   assert.equal(ma.cum.sysCalls, 45 + 10, 'forked child sysCalls must subtract parent baseline');
 
-  // Simulate value drop (in-place counter reset) on PID 2: 650 -> 50 => adds delta (100) + new 50 = 150.
+  // Simulate genuine execve generation advance on PID 2: 650 (gen 0) -> 50 (gen 1) => adds delta (100) + new 50 = 150.
   w2.emit('message', {
     kind: 'mem-audit',
     stats: makeStats({
       compiles: 8,
+      execGen: 1,
       xlate: [50, 2000, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       sysUs: 300,
       sysCalls: 3,
     }),
   });
   ma = host.memAuditSummary;
-  assert.equal(ma.cum.xlate[0], 550 + 100 + 50, 'value drop must preserve prior delta as reset');
+  assert.equal(ma.cum.xlate[0], 550 + 100 + 50, 'execGen increment must preserve prior delta as reset');
+
+  // Stale delayed report from earlier generation (gen 0) must be ignored!
+  w2.emit('message', {
+    kind: 'mem-audit',
+    stats: makeStats({
+      tid: 2,
+      compiles: 8,
+      execGen: 0,
+      xlate: [640, 14500, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      sysUs: 6400,
+      sysCalls: 54,
+    }),
+  });
+  ma = host.memAuditSummary;
+  assert.equal(ma.cum.xlate[0], 550 + 100 + 50, 'stale lower execGen report must be ignored');
+
+  // Out-of-order sibling reports within the same execGen must not inflate counters:
+  // PID 1 currently at 550 -> 650 -> delayed 600 -> 700 must yield 700, not 1350!
+  w1.emit('message', { kind: 'mem-audit', stats: makeStats({ tid: 0, compiles: 10, execGen: 0, xlate: [650, 14000, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0], sysUs: 6500, sysCalls: 65 }) });
+  w1t2.emit('message', { kind: 'mem-audit', stats: makeStats({ tid: 2, compiles: 4, execGen: 0, xlate: [600, 13000, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0], sysUs: 6000, sysCalls: 60 }) });
+  w1.emit('message', { kind: 'mem-audit', stats: makeStats({ tid: 0, compiles: 10, execGen: 0, xlate: [700, 15000, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0], sysUs: 7000, sysCalls: 70 }) });
+  ma = host.memAuditSummary;
+  assert.equal(ma.cum.xlate[0], 700 + 150, 'out-of-order sibling reports within same execGen must stay at high-water 700');
+  assert.equal(ma.cum.sysUs, 7000 + 1300, 'out-of-order sibling sysUs must not inflate');
+  assert.equal(ma.cum.sysCalls, 70 + 13, 'out-of-order sibling sysCalls must not inflate');
+
+  // Delayed procBase: fork PID 3 where sibling reports before main Worker's procBase arrives.
+  w1.emit('message', { kind: 'fork', child: { pid: 3, exec: false } });
+  const w3 = workers[3];
+  w3.emit('message', { kind: 'ready' });
+  w3.emit('message', { kind: 'thread', thread: { tid: 4, ctx: 0, pc: 0, execGen: 0 } });
+  const w3t4 = workers[4];
+  w3t4.emit('message', { kind: 'ready' });
+  // Sibling reports first (no procBase yet): inherited 700 + 30 new = 730.
+  w3t4.emit('message', { kind: 'mem-audit', stats: makeStats({ tid: 4, compiles: 1, execGen: 0, xlate: [730, 15500, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0], sysUs: 7300, sysCalls: 73, procBase: null }) });
+  // Main Worker then reports with procBase = 700 and current = 750 -> PID 3 delta must be 50, NOT 750!
+  w3.emit('message', {
+    kind: 'mem-audit',
+    stats: makeStats({
+      tid: 0,
+      compiles: 2,
+      execGen: 0,
+      xlate: [750, 16000, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      sysUs: 7500,
+      sysCalls: 75,
+      procBase: {
+        xlate: [700, 15000, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        sysUs: 7000,
+        sysCalls: 70,
+      },
+    }),
+  });
+  ma = host.memAuditSummary;
+  assert.equal(ma.cum.xlate[0], 700 + 150 + 50, 'delayed procBase must retroactively initialize fork baseline');
+  assert.equal(ma.cum.sysUs, 7000 + 1300 + 500, 'delayed procBase sysUs must subtract inherited baseline');
+  assert.equal(ma.cum.sysCalls, 70 + 13 + 5, 'delayed procBase sysCalls must subtract inherited baseline');
+  w3t4.emit('message', { kind: 'exit', status: 0, threadGone: true, memAudit: makeStats({ tid: 4, compiles: 1, execGen: 0, xlate: [750, 16000, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0], sysUs: 7500, sysCalls: 75 }) });
+  w3.emit('message', { kind: 'exit', status: 0, memAudit: makeStats({ tid: 0, compiles: 2, execGen: 0, xlate: [750, 16000, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0], sysUs: 7500, sysCalls: 75 }) });
 
   // Unit cache offers, reoffers, and droppedModules deletes.
   w1.emit('message', { kind: 'compiledModule', key: 'u:300000:1:2', mod: {} });
@@ -154,42 +214,43 @@ test('1. ProcessHost memAudit: per-process de-duplication, fork baseline, drop r
     status: 0,
     memAudit: makeStats({
       compiles: 9,
+      execGen: 1,
       xlate: [80, 2500, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       sysUs: 400,
       sysCalls: 4,
     }),
   });
   // Late message after exit must not recreate entry or inflate counters.
-  w2.emit('message', { kind: 'mem-audit', stats: makeStats({ compiles: 999, xlate: [99999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
+  w2.emit('message', { kind: 'mem-audit', stats: makeStats({ compiles: 999, execGen: 1, xlate: [99999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
   ma = host.memAuditSummary;
-  assert.equal(ma.cum.departedWorkers, 1);
-  assert.equal(ma.cum.departedProcs, 1);
-  assert.equal(ma.cum.compiles, 10 + 4 + 9, 'late mem-audit after exit must be ignored');
-  assert.equal(ma.cum.xlate[0], 550 + 100 + 80, 'late xlate after exit must be ignored');
+  assert.equal(ma.cum.departedWorkers, 3);
+  assert.equal(ma.cum.departedProcs, 2);
+  assert.equal(ma.cum.compiles, 10 + 4 + 9 + 1 + 2, 'late mem-audit after exit must be ignored');
+  assert.equal(ma.cum.xlate[0], 700 + 100 + 80 + 50, 'late xlate after exit must be ignored');
 
   // Sibling thread parks (kept alive as spare, must NOT fold or double-count) then takes new thread!
   w1t2.emit('message', { kind: 'park', gen: 0 });
   ma = host.memAuditSummary;
-  assert.equal(ma.cum.departedWorkers, 1, 'parking a Worker must NOT count as departed');
-  assert.equal(ma.cum.compiles, 10 + 4 + 9, 'parking must NOT double-count per-Worker compiles');
+  assert.equal(ma.cum.departedWorkers, 3, 'parking a Worker must NOT count as departed');
+  assert.equal(ma.cum.compiles, 10 + 4 + 9 + 1 + 2, 'parking must NOT double-count per-Worker compiles');
 
   // Reuse parked spare for tid 3 and report incremented compiles (4 -> 6).
   w1.emit('message', { kind: 'thread', thread: { tid: 3, ctx: 0, pc: 0, execGen: 0 } });
-  w1t2.emit('message', { kind: 'mem-audit', stats: makeStats({ tid: 3, compiles: 6, xlate: [600, 13000, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
+  w1t2.emit('message', { kind: 'mem-audit', stats: makeStats({ tid: 3, compiles: 6, execGen: 0, xlate: [720, 15200, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
   ma = host.memAuditSummary;
-  assert.equal(ma.cum.compiles, 10 + 6 + 9, 'reused parked Worker must replace live entry without double-counting');
-  assert.equal(ma.cum.xlate[0], 600 + 180, 'process xlate reflects updated max');
+  assert.equal(ma.cum.compiles, 10 + 6 + 9 + 1 + 2, 'reused parked Worker must replace live entry without double-counting');
+  assert.equal(ma.cum.xlate[0], 720 + 180 + 50, 'process xlate reflects updated max');
 
   // End tid 3 and PID 1 cleanly.
-  w1t2.emit('message', { kind: 'exit', status: 0, threadGone: true, memAudit: makeStats({ tid: 3, compiles: 7, xlate: [600, 13000, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
-  w1.emit('message', { kind: 'exit', status: 0, memAudit: makeStats({ tid: 0, compiles: 12, xlate: [620, 14000, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
+  w1t2.emit('message', { kind: 'exit', status: 0, threadGone: true, memAudit: makeStats({ tid: 3, compiles: 7, execGen: 0, xlate: [720, 15200, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
+  w1.emit('message', { kind: 'exit', status: 0, memAudit: makeStats({ tid: 0, compiles: 12, execGen: 0, xlate: [740, 16000, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) });
   await p1;
 
   ma = host.memAuditSummary;
-  assert.equal(ma.cum.departedWorkers, 3);
-  assert.equal(ma.cum.departedProcs, 2);
-  assert.equal(ma.cum.compiles, 12 + 7 + 9);
-  assert.equal(ma.cum.xlate[0], 620 + 180);
+  assert.equal(ma.cum.departedWorkers, 5);
+  assert.equal(ma.cum.departedProcs, 3);
+  assert.equal(ma.cum.compiles, 12 + 7 + 9 + 1 + 2);
+  assert.equal(ma.cum.xlate[0], 740 + 180 + 50);
   await host.stop();
 });
 

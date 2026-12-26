@@ -3598,6 +3598,14 @@ pub fn alarm(signals: &Signals, now: u128, secs: u64) -> u64 {
     (left / 1_000_000_000) as u64 + u64::from(left % 1_000_000_000 >= 1_000)
 }
 
+/// `getrandom` scoped to loader-only deterministic seeding when the calling
+/// instruction lies inside the dynamic linker region (`[INTERP_BASE, STACK_BOTTOM)`).
+fn getrandom_for_pc(ns: &crate::vfs::Namespace, m: &mut GuestMem<'_>, buf: u64, len: u64, pc: u64) -> SysResult {
+    let interp_end = gex_abi::STACK_TOP - gex_abi::STACK_SIZE;
+    let in_loader = (gex_abi::INTERP_BASE..interp_end).contains(&pc);
+    crate::entropy::with_loader_caller(in_loader, || getrandom(ns, m, buf, len))
+}
+
 /// `getrandom`: bytes from the namespace's `/dev/urandom` (a host may put
 /// real entropy behind it), at most 1 MiB a call.
 pub fn getrandom(ns: &crate::vfs::Namespace, m: &mut GuestMem<'_>, buf: u64, len: u64) -> SysResult {
@@ -11344,7 +11352,7 @@ fn free_call_untagged(f: &Free<'_>, m: &mut GuestMem<'_>, ctx_addr: u64, call: F
             nr::SETITIMER => itimer(f.signals, now(), m, a[0], a[1], a[2], true),
             nr::GETITIMER => itimer(f.signals, now(), m, a[0], 0, a[1], false),
             nr::ALARM => Ok(alarm(f.signals, now(), a[0])),
-            _ => getrandom(f.path.ns, m, a[0], a[1]),
+            _ => getrandom_for_pc(f.path.ns, m, a[0], a[1], f.map.pc),
         }
     } else if is_path(n) {
         let Some(r) = f.path.call(m, n, a) else { unreachable!("free_class admitted a call PathIo does not make") };
@@ -18226,7 +18234,7 @@ impl Kernel {
     }
 
     fn sys_getrandom(&mut self, m: &mut GuestMem<'_>, buf: u64, len: u64) -> SysResult {
-        getrandom(&self.vfs, m, buf, len)
+        getrandom_for_pc(&self.vfs, m, buf, len, self.syscall_pc)
     }
 
     /// The caller, as [`crate::sched`]'s calls want it.

@@ -27,7 +27,16 @@ use egl::*;
 use log::gfx_log;
 use std::ffi::c_char;
 use objects::Owner;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Number of renderers currently inside fast replay. Keeps live GLES calls
+/// lock-free on sticky contexts when no replay is active.
+static REPLAY_FAST_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn replay_fast_active() -> bool {
+    REPLAY_FAST_ACTIVE.load(Ordering::Relaxed) > 0
+}
 
 /// A fence wait that paused a resumable `Thread::feed_resumable` call so a
 /// single-threaded browser WebGL2 Worker can yield to the event loop before
@@ -1038,6 +1047,14 @@ impl Thread {
     }
 }
 
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if self.replay_fast.take().is_some() {
+            REPLAY_FAST_ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 impl Drop for Thread {
     /// A render thread's end: what it made with no process said goes, and
     /// nothing stays current.
@@ -1220,6 +1237,9 @@ impl Renderer {
 
     /// Enable runtime-verified fast replay with pre-scanned skip hints.
     pub fn begin_replay_fast(&mut self, plan: ReplayFastPlan) {
+        if self.replay_fast.is_none() {
+            REPLAY_FAST_ACTIVE.fetch_add(1, Ordering::Release);
+        }
         self.replay_fast = Some(ReplayFastState {
             plan,
             compose_idx: 0,
@@ -1238,6 +1258,7 @@ impl Renderer {
         let Some(rf) = self.replay_fast.take() else {
             return Ok(ReplayFastSummary::default());
         };
+        REPLAY_FAST_ACTIVE.fetch_sub(1, Ordering::Release);
         let mut stale_cbs: Vec<u32> = Vec::new();
         let mut imaged_cbs = 0usize;
         for (&h, cb) in self.objects.color_buffers.iter_mut() {
@@ -1889,6 +1910,127 @@ mod tests {
         assert_eq!(i32_at(&t.feed(&encode("rcDestroyClientImage", &[P::V(image)])), 0), 1);
         assert_eq!(i32_at(&t.feed(&encode("rcDestroyClientImage", &[P::V(image)])), 0), 0);
         assert!(t.broken.is_none());
+    }
+
+    /// Cross-context EGLImage consumer (non-shared context B importing an image
+    /// created by context A): context B must be marked sticky in fast replay,
+    /// detect stale imaged buffers if a bad hint skips an intervening flush,
+    /// and match full replay state and pixels bit-for-bit under valid hints.
+    #[test]
+    #[ignore = "needs the host's Mesa EGL"]
+    fn cross_context_egl_image_consumer_marks_sticky_and_matches_full_replay() {
+        fn run_scenario(fast_plan: Option<ReplayFastPlan>) -> (u64, Vec<u8>, Result<ReplayFastSummary, String>, bool) {
+            let mut r = Renderer::new(Features::default(), DisplaySize { width: 16, height: 16, dpi_x: 160, dpi_y: 160 }).unwrap();
+            if let Some(plan) = fast_plan {
+                r.begin_replay_fast(plan);
+            }
+            let renderer = Arc::new(Mutex::new(r));
+            let mut t_a = Thread::new(renderer.clone());
+            let mut t_b = Thread::new(renderer.clone());
+            let attrs: Vec<u8> = [
+                egl::EGL_RED_SIZE, 8,
+                egl::EGL_GREEN_SIZE, 8,
+                egl::EGL_BLUE_SIZE, 8,
+                egl::EGL_ALPHA_SIZE, 8,
+                egl::EGL_RENDERABLE_TYPE, egl::EGL_OPENGL_ES2_BIT,
+                egl::EGL_NONE,
+            ].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut init_a = 0u32.to_le_bytes().to_vec();
+            init_a.extend(encode("rcChooseConfig", &[P::In(&attrs), P::V(attrs.len() as u64), P::Out(4), P::V(1)]));
+            let a = t_a.feed(&init_a);
+            let cfg = i32_at(&a, 0) as u64;
+            t_b.feed(&0u32.to_le_bytes());
+
+            // Context A (producer) and separate non-shared Context B (consumer).
+            let ctx_a = i32_at(&t_a.feed(&encode("rcCreateContext", &[P::V(cfg), P::V(0), P::V(objects::GLES_API_2 as u64)])), 0) as u64;
+            let win_a = i32_at(&t_a.feed(&encode("rcCreateWindowSurface", &[P::V(cfg), P::V(8), P::V(8)])), 0) as u64;
+            let cb_a = i32_at(&t_a.feed(&encode("rcCreateColorBuffer", &[P::V(8), P::V(8), P::V(gl::GL_RGBA as u64)])), 0) as u64;
+            t_a.feed(&encode("rcSetWindowColorBuffer", &[P::V(win_a), P::V(cb_a)]));
+            assert_eq!(i32_at(&t_a.feed(&encode("rcMakeCurrent", &[P::V(ctx_a), P::V(win_a), P::V(win_a)])), 0), 1);
+
+            let ctx_b = i32_at(&t_b.feed(&encode("rcCreateContext", &[P::V(cfg), P::V(0), P::V(objects::GLES_API_2 as u64)])), 0) as u64;
+            let win_b = i32_at(&t_b.feed(&encode("rcCreateWindowSurface", &[P::V(cfg), P::V(8), P::V(8)])), 0) as u64;
+            let cb_b = i32_at(&t_b.feed(&encode("rcCreateColorBuffer", &[P::V(8), P::V(8), P::V(gl::GL_RGBA as u64)])), 0) as u64;
+            t_b.feed(&encode("rcSetWindowColorBuffer", &[P::V(win_b), P::V(cb_b)]));
+            assert_eq!(i32_at(&t_b.feed(&encode("rcMakeCurrent", &[P::V(ctx_b), P::V(win_b), P::V(win_b)])), 0), 1);
+
+            // Context A creates a texture + EGLImage backed by cb_a via rcBindTexture + rcCreateClientImage.
+            let tex_a = i32_at(&t_a.feed(&encode("glGenTextures", &[P::V(1), P::Out(4)])), 0) as u64;
+            t_a.feed(&encode("glBindTexture", &[P::V(gl::GL_TEXTURE_2D as u64), P::V(tex_a)]));
+            t_a.feed(&encode("rcBindTexture", &[P::V(cb_a)]));
+            let img = i32_at(&t_a.feed(&encode("rcCreateClientImage", &[P::V(ctx_a), P::V(egl::EGL_GL_TEXTURE_2D_KHR as u64), P::V(tex_a)])), 0) as u64;
+            assert_ne!(img, 0);
+
+            // Context A clears red and flushes into cb_a.
+            let fl = |x: f32| P::V(x.to_bits() as u64);
+            let mut draw_a = encode("glClearColor", &[fl(1.0), fl(0.0), fl(0.0), fl(1.0)]);
+            draw_a.extend(encode("glClear", &[P::V(gl::GL_COLOR_BUFFER_BIT as u64)]));
+            draw_a.extend(encode("rcFlushWindowColorBuffer", &[P::V(win_a)]));
+            t_a.feed(&draw_a);
+
+            // Non-shared Context B imports the image via glEGLImageTargetTexture2DOES,
+            // executes glFinishRoundTrip + reads pixels through an FBO.
+            let tex_b = i32_at(&t_b.feed(&encode("glGenTextures", &[P::V(1), P::Out(4)])), 0) as u64;
+            let fbo_b = i32_at(&t_b.feed(&encode("glGenFramebuffers", &[P::V(1), P::Out(4)])), 0) as u64;
+            let mut consume_b = encode("glBindTexture", &[P::V(gl::GL_TEXTURE_2D as u64), P::V(tex_b)]);
+            consume_b.extend(encode("glEGLImageTargetTexture2DOES", &[P::V(gl::GL_TEXTURE_2D as u64), P::V(img)]));
+            consume_b.extend(encode("glFinishRoundTrip", &[]));
+            consume_b.extend(encode("glBindFramebuffer", &[P::V(gl::GL_FRAMEBUFFER as u64), P::V(fbo_b)]));
+            consume_b.extend(encode("glFramebufferTexture2D", &[
+                P::V(gl::GL_FRAMEBUFFER as u64),
+                P::V(gl::GL_COLOR_ATTACHMENT0 as u64),
+                P::V(gl::GL_TEXTURE_2D as u64),
+                P::V(tex_b),
+                P::V(0),
+            ]));
+            consume_b.extend(encode("glReadPixels", &[
+                P::V(0), P::V(0), P::V(1), P::V(1),
+                P::V(gl::GL_RGBA as u64), P::V(gl::GL_UNSIGNED_BYTE as u64), P::Out(4),
+            ]));
+            let b_out = t_b.feed(&consume_b);
+            // glFinishRoundTrip returns 4 bytes (0), followed by 4 RGBA pixel bytes.
+            let px = b_out[b_out.len() - 4..].to_vec();
+
+            // Context A overwrites cb_a green and flushes again so cb_a is not stale at end.
+            let mut draw_a2 = encode("glClearColor", &[fl(0.0), fl(1.0), fl(0.0), fl(1.0)]);
+            draw_a2.extend(encode("glClear", &[P::V(gl::GL_COLOR_BUFFER_BIT as u64)]));
+            draw_a2.extend(encode("rcFlushWindowColorBuffer", &[P::V(win_a)]));
+            t_a.feed(&draw_a2);
+
+            let ctx_b_sticky = renderer.lock().unwrap().is_context_sticky(ctx_b as u32);
+            t_a.feed(&encode("rcDestroyClientImage", &[P::V(img)]));
+            drop(t_b);
+            drop(t_a);
+            let mut r = renderer.lock().unwrap();
+            r.finish_root();
+            let summary = r.finish_replay_fast();
+            let digest = r.extended_state_digest();
+            (digest, px, summary, ctx_b_sticky)
+        }
+
+        // 1. Full replay ground truth.
+        let (full_digest, full_px, _, _) = run_scenario(None);
+        assert_eq!(full_px, vec![255, 0, 0, 255], "consumer context B must observe context A's red frame");
+
+        // 2. Fast replay with valid (non-skipping) hints: matches bit-for-bit, context B is sticky, finish NOT elided.
+        let (fast_digest, fast_px, fast_res, ctx_b_sticky) = run_scenario(Some(ReplayFastPlan {
+            skip_compose: vec![],
+            skip_flush: vec![false, false],
+        }));
+        let summary = fast_res.expect("valid fast plan must succeed");
+        assert!(ctx_b_sticky, "non-shared EGLImage consumer context B must be marked sticky");
+        assert_eq!(summary.elided_finish, 0, "sticky consumer context B must not elide glFinishRoundTrip");
+        assert_eq!(fast_px, full_px);
+        assert_eq!(fast_digest, full_digest);
+
+        // 3. Fast replay with an intentionally unsafe hint skipping the first flush:
+        // runtime check on context B's EGLImage import MUST detect divergence even
+        // though context A later overwrites cb_a cleanly!
+        let (_, _, bad_res, _) = run_scenario(Some(ReplayFastPlan {
+            skip_compose: vec![],
+            skip_flush: vec![true, false],
+        }));
+        assert!(bad_res.is_err(), "skipping flush before cross-context EGLImage consumer must trigger runtime divergence");
     }
 
     /// A guest's frame (`egl_window_surface_t`'s path): a context, a window

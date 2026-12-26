@@ -702,6 +702,8 @@ extern "C" {
     fn k_xcache_on() -> u32;
     fn k_store_restore() -> i32;
     fn k_entropy_fix(seed: u64);
+    fn k_entropy_fix_loader(seed: u64);
+    fn k_entropy_is_loader_only() -> u32;
     fn k_entropy_seed() -> u64;
     fn k_entropy_exec(pid: i32, path: gex_kernel::PAddr, len: u32) -> u64;
     fn k_entropy_fork(parent: i32, child: i32) -> u64;
@@ -16697,6 +16699,7 @@ fn shared_modules_for_page(
     j: &Jit,
     page: u64,
     key: u64,
+    max_mods: usize,
     max_bytes: u64,
 ) -> Vec<(u32, u64, Vec<(u64, u32)>, Vec<u8>)> {
     let mut out = Vec::new();
@@ -16707,6 +16710,9 @@ fn shared_modules_for_page(
             return out;
         }
         for n in 0u32.. {
+            if out.len() >= max_mods {
+                break;
+            }
             let id = k_mod_for(page, key, n);
             if id == 0 {
                 break;
@@ -16756,6 +16762,8 @@ fn shared_modules_of_object(
     obj: u64,
     max_mods: usize,
     max_bytes: u64,
+    skip_ids: &[u32],
+    already_have: bool,
 ) -> (Vec<(u32, u64, Vec<(u64, u32)>, Vec<u8>)>, u32) {
     phase(13);
     let mut out = Vec::new();
@@ -16788,6 +16796,12 @@ fn shared_modules_of_object(
                 }
                 continue;
             }
+            if skip_ids.contains(&id) {
+                if leading {
+                    lead += 1;
+                }
+                continue;
+            }
             leading = false;
             // Full: the rest are the next miss's (only the trace below
             // counts them).
@@ -16814,11 +16828,12 @@ fn shared_modules_of_object(
             // peaked at 11 GB, and apt's `http` method died of an allocation
             // failure that reads as "Sub-process http received signal 9".
             //
-            // Always at least one, whatever its size, or a module bigger than
-            // the whole budget could never be taken and the miss would repeat
-            // for ever. Everything skipped is taken by a later miss -- the ones
-            // taken are marked installed, so each miss sees the next batch.
-            if !out.is_empty() && (out.len() >= max_mods || took + len as u64 > max_bytes) {
+            // Always at least one across the combined miss (page + object),
+            // whatever its size, or a module bigger than the whole budget could
+            // never be taken and the miss would repeat for ever. Everything
+            // skipped is taken by a later miss -- the ones taken are marked
+            // installed, so each miss sees the next batch.
+            if (already_have || !out.is_empty()) && (out.len() >= max_mods || took + len as u64 > max_bytes) {
                 left_behind += 1;
                 left_bytes += len as u64;
                 continue;
@@ -17040,21 +17055,29 @@ fn shared_module_at(
 
 // `?xcache=`: tie each identity key to its file for the kernel's saved store.
 thread_local! {
-    /// Keys this Worker has told the kernel about, each path's size and mtime
-    /// (`u64::MAX`: no such file here), and whether this load keeps a cache
-    /// (`k_xcache_on`).
-    static XKEYS: std::cell::RefCell<(std::collections::HashSet<u64>, std::collections::HashMap<String, (u64, i64)>, Option<bool>)> =
+    /// Keys this Worker has told the kernel about, each path's cached size and
+    /// mtime (`None` = unresolvable in this Worker), and whether this load keeps
+    /// a cache (`k_xcache_on`).
+    static XKEYS: std::cell::RefCell<(std::collections::HashSet<u64>, std::collections::HashMap<String, Option<(u64, i64)>>, Option<bool>)> =
         std::cell::RefCell::new(Default::default());
 }
 
-/// Enable repeatable per-program/per-fork entropy for repeatable `.so`
-/// placement across boots (used by `xcache` and `GEX_FIXED_RANDOM`).
+/// Enable repeatable per-program/per-fork entropy (explicit `GEX_FIXED_RANDOM`
+/// diagnostic mode).
 #[no_mangle]
 pub extern "C" fn gex_set_fixed_random(seed: u64) {
     if unsafe { k_present() } != 0 {
         unsafe { k_entropy_fix(seed) };
     }
     if seed != 0 {
+        gex_kernel::entropy::fix(seed);
+    }
+}
+
+fn apply_local_entropy_seed(seed: u64) {
+    if unsafe { k_entropy_is_loader_only() } != 0 {
+        gex_kernel::entropy::fix_loader_only(seed);
+    } else {
         gex_kernel::entropy::fix(seed);
     }
 }
@@ -17066,6 +17089,11 @@ pub extern "C" fn gex_sync_entropy_pid1() {
     let (pid, exe) = with_own_host(|h| (h.kernel.pid, h.kernel.exe_path.clone()));
     if !exe.is_empty() {
         sync_entropy_exec(pid, &exe);
+    } else if unsafe { k_present() } != 0 {
+        let seed = unsafe { k_entropy_seed() };
+        if seed != 0 {
+            apply_local_entropy_seed(seed);
+        }
     }
 }
 
@@ -17073,7 +17101,7 @@ fn sync_entropy_exec(pid: i32, path: &str) {
     if unsafe { k_present() } != 0 {
         let seed = unsafe { k_entropy_seed() };
         if seed != 0 {
-            gex_kernel::entropy::fix(seed);
+            apply_local_entropy_seed(seed);
             let key = unsafe { k_entropy_exec(pid, path.as_ptr() as gex_kernel::PAddr, path.len() as u32) };
             gex_kernel::entropy::set_proc_key(pid, key);
             return;
@@ -17097,7 +17125,7 @@ fn sync_entropy_adopt(pid: i32) {
     if unsafe { k_present() } != 0 {
         let seed = unsafe { k_entropy_seed() };
         if seed != 0 {
-            gex_kernel::entropy::fix(seed);
+            apply_local_entropy_seed(seed);
             let key = unsafe { k_entropy_proc_key(pid) };
             if key != 0 {
                 gex_kernel::entropy::set_proc_key(pid, key);
@@ -17112,9 +17140,10 @@ fn sync_entropy_adopt(pid: i32) {
 /// keys' files too): for the save, and to check a restored key against its
 /// file before this process uses it.
 ///
-/// Returns `false` if `metadata(path)` failed (e.g. PageFs shutting down on
-/// Stop): the caller then declines to assign a code identity for this process
-/// rather than poisoning the shared xcache for every other process.
+/// Returns `false` if `metadata(path)` failed (e.g. deleted file, memfd, or
+/// PageFs shutting down on Stop): the negative result is cached per Worker and
+/// the caller declines to assign a code identity rather than poisoning the
+/// shared xcache for every other process.
 fn note_key(p: &Px<'_>, key: u64, path: &str) -> bool {
     if unsafe { k_present() } == 0 {
         return true;
@@ -17127,18 +17156,14 @@ fn note_key(p: &Px<'_>, key: u64, path: &str) -> bool {
         }
         // Code named by its bytes has no file to check: the name is the check.
         let meta = if let Some(&cached) = x.1.get(path) {
-            Some(cached)
+            cached
         } else if path.starts_with(gex_kernel::mem::CONTENT_ID) {
-            x.1.insert(path.to_string(), (0, 0));
+            x.1.insert(path.to_string(), Some((0, 0)));
             Some((0, 0))
         } else {
-            match p.ns.metadata(path) {
-                Ok(m) => {
-                    x.1.insert(path.to_string(), (m.size, m.mtime));
-                    Some((m.size, m.mtime))
-                }
-                Err(_) => None,
-            }
+            let res = p.ns.metadata(path).ok().map(|m| (m.size, m.mtime));
+            x.1.insert(path.to_string(), res);
+            res
         };
         let Some((size, mtime)) = meta else {
             return false;
@@ -21821,23 +21846,22 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                 // Pull exact `(page, key)` modules first so multi-VA objects or
                 // large `by_object` lists never starve the faulting page and cause
                 // duplicate re-translation across warm xcache boots.
-                let mut ready = shared_modules_for_page(j, page, key, SERVE_MAX_BYTES);
+                let max_total = if whole { usize::MAX } else { per_miss };
+                let mut ready = shared_modules_for_page(j, page, key, max_total, SERVE_MAX_BYTES);
                 let page_ids: Vec<u32> = ready.iter().map(|(id, ..)| *id).collect();
                 let page_bytes: u64 = ready.iter().map(|(_, _, _, w)| w.len() as u64).sum();
-                let obj_limit = if whole { usize::MAX } else { per_miss.saturating_sub(ready.len()) };
+                let obj_limit = max_total.saturating_sub(ready.len());
                 if obj != 0 && obj_limit > 0 && page_bytes < SERVE_MAX_BYTES {
                     let (more, cursor) = shared_modules_of_object(
                         j,
                         obj,
                         obj_limit,
                         SERVE_MAX_BYTES - page_bytes,
+                        &page_ids,
+                        !ready.is_empty(),
                     );
                     j.obj_cursor.insert(obj, cursor);
-                    for m in more {
-                        if !page_ids.contains(&m.0) {
-                            ready.push(m);
-                        }
-                    }
+                    ready.extend(more);
                 }
                 // Only modules whose every page base agrees with this process's
                 // numbering (or names a page not numbered here yet). A module is

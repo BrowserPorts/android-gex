@@ -1520,8 +1520,8 @@ const host = new ProcessHost({
     xcache: resolvedXcacheName,
     // GEX_XCACHE_CHECKPOINT=1: host owns debounced growth checkpoints instead of per-exit saves.
     xcacheHostManaged: process.env.GEX_XCACHE_CHECKPOINT === '1' ? true : undefined,
-    // GEX_FIXED_RANDOM=seed: repeatable per-program/per-fork entropy.
-    fixedRandom: process.env.GEX_FIXED_RANDOM ? Number(process.env.GEX_FIXED_RANDOM) : undefined,
+    // GEX_FIXED_RANDOM=seed: repeatable per-program/per-fork entropy (passed as string to preserve 64-bit precision).
+    fixedRandom: process.env.GEX_FIXED_RANDOM || undefined,
     // GEX_XCACHE_MIN=bytes: save when the store grew by this much (default 1 MiB).
     xcacheMin: process.env.GEX_XCACHE_MIN ? Number(process.env.GEX_XCACHE_MIN) : undefined,
     // GEX_XCACHE_DELAY_MS=ms: each save waits this long before it writes (tests: a slow disk).
@@ -2540,12 +2540,26 @@ try {
     }
   };
   const onTermSignal = async (sig) => {
-    if (sigShuttingDown) return;
+    const code = sig === 'SIGINT' ? 130 : 143;
+    if (sigShuttingDown) {
+      process.exit(code);
+    }
     sigShuttingDown = true;
     if (xcCpTimer) { clearInterval(xcCpTimer); xcCpTimer = null; }
     await runFinalXcacheCheckpoint(sig);
-    try { await host.stop(); } catch {}
-    process.exit(sig === 'SIGINT' ? 130 : 143);
+    let stopTimer = null;
+    try {
+      await Promise.race([
+        host.stop(),
+        new Promise((r) => {
+          stopTimer = setTimeout(r, 5000);
+          stopTimer.unref?.();
+        }),
+      ]);
+    } catch {} finally {
+      if (stopTimer) clearTimeout(stopTimer);
+    }
+    process.exit(code);
   };
   if (process.env.GEX_XCACHE_CHECKPOINT === '1' && activeXcName && hostKExp?.k_store_unsaved_bytes) {
     process.on('SIGINT', onTermSignal);

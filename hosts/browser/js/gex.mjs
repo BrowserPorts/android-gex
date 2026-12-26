@@ -51,6 +51,24 @@ const RELAY_MIN_BYTES = 256 * 1024;
 /** Minimum size for page-wide translated unit (`u:`) sharing: V8's
  *  process-wide NativeModuleCache deduplicates smaller zero-base units across
  *  all Workers, so the host relay only holds large units to skip decode CPU. */
+function parseSeedBigInt(val) {
+  if (typeof val === 'bigint') return val & 0xffff_ffff_ffff_ffffn;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || !Number.isInteger(val) || val <= 0) return 0n;
+    return BigInt(val) & 0xffff_ffff_ffff_ffffn;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s || !/^(?:0x[0-9a-fA-F]+|[0-9]+)$/.test(s)) return 0n;
+    try {
+      return BigInt(s) & 0xffff_ffff_ffff_ffffn;
+    } catch {
+      return 0n;
+    }
+  }
+  return 0n;
+}
+
 function unitRelayMinBytes() {
   const raw = globalThis.GEX_UNIT_RELAY_MIN_KB ?? globalThis.process?.env?.GEX_UNIT_RELAY_MIN_KB;
   if (raw !== undefined && raw !== '') {
@@ -3222,7 +3240,10 @@ export class Gex {
       console.error(`[gex] load: ${Object.keys(opts.pins ?? {}).length} pins, `
         + `${Object.keys(files).length} files staged, loading the program`);
     }
-    if (opts.fixedRandom && !opts.xcache) this.#shim.exports.gex_set_fixed_random?.(BigInt(opts.fixedRandom));
+    if (opts.fixedRandom && !opts.xcache) {
+      const seed = parseSeedBigInt(opts.fixedRandom);
+      if (seed !== 0n) this.#shim.exports.gex_set_fixed_random?.(seed);
+    }
     const entry = this.#shim.exports.gex_load(ptr, elf.length, ap, argvBlob.length);
     if (entry === 0n) throw new Error('gex: could not load the program');
     // `?xcache=`: the store the last load saved, laid in before anything runs.
@@ -4178,10 +4199,14 @@ export class Gex {
     const k = this.#kernel;
     if (!k?.k_store_restore_buf || !e.gex_xcache_restore) return;
     k.k_xcache_enable();
-    const ensureRandomSeed = () => {
-      if (!k.k_entropy_fix || !k.k_entropy_seed) return;
+    const explicitSeed = parseSeedBigInt(fixedRandom);
+    if (explicitSeed !== 0n && k.k_entropy_fix) {
+      k.k_entropy_fix(explicitSeed);
+    }
+    const ensureLoaderSeed = () => {
+      if (!k.k_entropy_seed) return;
       if (k.k_entropy_seed() !== 0n) return;
-      let seed = fixedRandom ? BigInt(fixedRandom) : 0n;
+      let seed = explicitSeed;
       if (seed === 0n) {
         try {
           const buf = new BigUint64Array(1);
@@ -4192,12 +4217,19 @@ export class Gex {
       if (seed === 0n) {
         seed = (BigInt(Date.now()) << 20n) ^ BigInt(Math.floor(Math.random() * 0x100000));
       }
-      k.k_entropy_fix(seed === 0n ? 1n : seed);
+      const s = seed === 0n ? 1n : seed;
+      if (explicitSeed !== 0n && k.k_entropy_fix) {
+        k.k_entropy_fix(s);
+      } else if (k.k_entropy_fix_loader) {
+        // Scope repeatable seeding strictly to the dynamic linker so ordinary
+        // guest `getrandom` and `/dev/urandom` draws stay independently random.
+        k.k_entropy_fix_loader(s);
+      }
     };
     const t0 = performance.now();
     const bytes = await xcRead(name);
     if (!bytes) {
-      ensureRandomSeed();
+      ensureLoaderSeed();
       e.gex_sync_entropy_pid1?.();
       console.log(`[gex] xcache ${name}: nothing saved`);
       return;
@@ -4205,7 +4237,7 @@ export class Gex {
     const t1 = performance.now();
     const at = k.k_store_restore_buf(bytes.length) >>> 0;
     if (at === 0) {
-      ensureRandomSeed();
+      ensureLoaderSeed();
       e.gex_sync_entropy_pid1?.();
       console.log(`[gex] xcache ${name}: restore buffer OOM (${(bytes.length / 1048576).toFixed(1)} MiB), starting cold`);
       return;
@@ -4213,7 +4245,7 @@ export class Gex {
     try { this.#kernelSpec.memory.grow(0); } catch {}
     new Uint8Array(this.#kernelSpec.memory.buffer).set(bytes, at);
     const r = e.gex_xcache_restore();
-    if (r < 0) ensureRandomSeed();
+    if (r < 0) ensureLoaderSeed();
     e.gex_sync_entropy_pid1?.();
     const t2 = performance.now();
     console.log(`[gex] xcache ${name}: ${(bytes.length / 1048576).toFixed(1)} MiB read in ${Math.round(t1 - t0)} ms, `
@@ -4261,14 +4293,17 @@ export class Gex {
       try { this.#kernelSpec.memory.grow(0); } catch {}
       const at = k.k_store_save_ptr() >>> 0;
       const bytes = new Uint8Array(this.#kernelSpec.memory.buffer, at, n).slice();
-      k.k_store_save_done();
       // A test's stand-in for a slow disk (run-node GEX_XCACHE_DELAY_MS).
       if (delayMs) await xcSleep(delayMs);
-      await xcWrite(String(name), bytes);
-      console.log(`[gex] xcache ${name}: saved ${(n / 1048576).toFixed(1)} MiB in ${Math.round(performance.now() - t0)} ms${pid ? `, pid ${pid}` : ''}`);
+      const wrote = await xcWrite(String(name), bytes);
+      if (wrote) {
+        k.k_store_save_commit?.();
+        console.log(`[gex] xcache ${name}: saved ${(n / 1048576).toFixed(1)} MiB in ${Math.round(performance.now() - t0)} ms${pid ? `, pid ${pid}` : ''}`);
+      }
     } catch (err) {
-      k.k_store_save_done();
       console.log(`[gex] xcache ${name}: not saved: ${err?.message ?? err}`);
+    } finally {
+      try { k.k_store_save_done(); } catch {}
     }
   }
 
@@ -12385,6 +12420,7 @@ export class Gex {
       xlate: e?.gex_xlate_stat ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((i) => Number(e.gex_xlate_stat(i))) : null,
       sysUs: e?.gex_sys_us ? Number(e.gex_sys_us()) : null,
       sysCalls: e?.gex_sys_calls ? Number(e.gex_sys_calls()) : null,
+      execGen: e?.gex_exec_gen ? (e.gex_exec_gen() >>> 0) : 0,
       procBase: !skipProc ? this.#procStatBase : null,
     };
   }

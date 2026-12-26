@@ -31,11 +31,15 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// The seed; 0 while randomness is the host's own.
 static SEED: AtomicU64 = AtomicU64::new(0);
+/// When true, the deterministic stream is served only while [`with_loader_caller`]
+/// marks the current `getrandom` call as originating from the dynamic linker;
+/// all other `getrandom` and `/dev/urandom` draws fall back to host CSPRNG.
+static LOADER_ONLY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Proc {
@@ -61,6 +65,8 @@ thread_local! {
     /// This thread's stream: whose it is (a process, and the key it had
     /// when the stream began) and where it has got to.
     static MINE: Cell<(i32, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    /// True while the current `getrandom` call originates from the dynamic linker.
+    static IN_LOADER: Cell<bool> = const { Cell::new(false) };
 }
 
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -86,7 +92,30 @@ fn table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 /// module's notes). For a host to call before its first program runs; a
 /// seed of 0 is taken as 1.
 pub fn fix(seed: u64) {
+    LOADER_ONLY.store(false, Ordering::Relaxed);
     SEED.store(seed.max(1), Ordering::Relaxed);
+}
+
+/// Enable deterministic seeding strictly for dynamic-linker `getrandom` draws
+/// (repeatable `.so` placement for `xcache`) while leaving ordinary guest
+/// `getrandom` and `/dev/urandom` reads on host CSPRNG.
+pub fn fix_loader_only(seed: u64) {
+    LOADER_ONLY.store(true, Ordering::Relaxed);
+    SEED.store(seed.max(1), Ordering::Relaxed);
+}
+
+/// Mark whether the current `getrandom` syscall originated from the dynamic
+/// linker while running `f`.
+pub fn with_loader_caller<R>(in_loader: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_LOADER.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IN_LOADER.with(|c| c.replace(in_loader));
+    let _g = Guard(prev);
+    f()
 }
 
 /// Whether [`fix`] has been called.
@@ -149,6 +178,9 @@ pub fn fork(parent: i32, child: i32) {
 pub(crate) fn fill(buf: &mut [u8]) -> bool {
     let seed = SEED.load(Ordering::Relaxed);
     if seed == 0 {
+        return false;
+    }
+    if LOADER_ONLY.load(Ordering::Relaxed) && !IN_LOADER.with(|c| c.get()) {
         return false;
     }
     let pid = PID.with(|p| p.get());
@@ -235,6 +267,30 @@ mod tests {
         assert_eq!(read(9), child);
         exec(10, "/system/bin/toybox");
         assert_eq!(read(10), second);
+
+        // Loader-only mode serves deterministic bytes ONLY inside
+        // `with_loader_caller(true, ..)`, declining ordinary guest calls.
+        *TABLE.lock().unwrap() = None;
+        fix_loader_only(19);
+        exec(20, "/system/bin/toybox");
+        enter(20);
+        let mut guest_buf = [0u8; 16];
+        assert!(!fill(&mut guest_buf), "ordinary /dev/urandom draw must decline in loader-only mode");
+        assert!(
+            !with_loader_caller(false, || fill(&mut guest_buf)),
+            "non-loader getrandom draw must decline in loader-only mode"
+        );
+        let mut ldr1 = [0u8; 16];
+        assert!(with_loader_caller(true, || fill(&mut ldr1)));
+        *TABLE.lock().unwrap() = None;
+        MINE.with(|m| m.set((0, 0, 0)));
+        exec(21, "/system/bin/toybox");
+        enter(21);
+        let mut ldr2 = [0u8; 16];
+        assert!(with_loader_caller(true, || fill(&mut ldr2)));
+        assert_eq!(ldr1, ldr2, "loader draw must repeat across runs");
+
+        LOADER_ONLY.store(false, Ordering::Relaxed);
         SEED.store(0, Ordering::Relaxed);
     }
 }

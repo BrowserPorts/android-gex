@@ -114,6 +114,21 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     // 5. Legacy un-enveloped file (bad envelope magic) -> null.
     writeFileSync(join(dir, 'legacy'), Buffer.from('GEXXC\x00\x00\x01payload'));
     assert.equal(await xcRead('legacy'), null);
+
+    // 6. Concurrent Node writes targeting the same cache name serialize cleanly
+    // with unique exclusive temp files, leaving no orphan .tmp files and the
+    // final payload intact.
+    const payloads = Array.from({ length: 12 }, (_, idx) => {
+      const b = new Uint8Array(4096 + idx * 17);
+      b.fill(idx + 1);
+      return b;
+    });
+    const results = await Promise.all(payloads.map((p) => xcWriteChunks('concurrent', [p.subarray(0, 1000), p.subarray(1000)])));
+    assert.ok(results.every((r) => r === true));
+    const finalPayload = await xcRead('concurrent');
+    assert.deepEqual(finalPayload, payloads[payloads.length - 1], 'serialized concurrent writes must land newest payload intact');
+    const leftoverTmps = readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftoverTmps, [], 'no orphan .tmp files after concurrent writes');
   });
 });
 
@@ -159,10 +174,13 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     const { exp, kMem, procMem } = k1;
     exp.k_xcache_enable();
 
-    // 1. Repeatable cross-process entropy streams.
+    // 1. Repeatable cross-process entropy streams + loader-only scoping (B1).
     const seed = 0x123456789abcdef1n;
-    exp.k_entropy_fix(seed);
+    exp.k_entropy_fix_loader(seed);
     assert.equal(exp.k_entropy_seed(), seed);
+    assert.equal(exp.k_entropy_is_loader_only(), 1, 'k_entropy_fix_loader must set loader-only mode');
+    exp.k_entropy_fix(seed);
+    assert.equal(exp.k_entropy_is_loader_only(), 0, 'explicit k_entropy_fix must clear loader-only mode');
 
     const writeProcStr = (off, s) => {
       const b = new TextEncoder().encode(s);
@@ -252,6 +270,49 @@ test('kernel k_store_checkpoint, entropy/places persistence, and restore bounds 
     const count = k2.exp.k_store_restore();
     assert.equal(count, 1, 'restored module count must be 1');
     assert.equal(k2.exp.k_entropy_seed(), seed, 'entropy seed must be restored');
+    assert.equal(k2.exp.k_entropy_is_loader_only(), 1, 'ordinary xcache restore must scope seed to loader-only mode (B1)');
+
+    // Explicit GEX_FIXED_RANDOM before restore keeps full deterministic mode (loader_only === 0).
+    const kExplicit = await instantiateKernel64();
+    kExplicit.exp.k_entropy_fix(0x9999n);
+    assert.equal(kExplicit.exp.k_entropy_is_loader_only(), 0);
+    const atExp = kExplicit.exp.k_store_restore_buf(rawRestored.length) >>> 0;
+    try { kExplicit.kMem.grow(0); } catch {}
+    new Uint8Array(kExplicit.kMem.buffer).set(rawRestored, atExp);
+    assert.equal(kExplicit.exp.k_store_restore(), 1);
+    assert.equal(kExplicit.exp.k_entropy_is_loader_only(), 0, 'explicit fixedRandom must stay full deterministic after restore');
+
+    // Legacy k_store_save failure retry (B2): k_store_save must NOT advance
+    // saved_mods until k_store_save_commit() is called.
+    const kLeg = await instantiateKernel64();
+    kLeg.exp.k_xcache_enable();
+    const [pLibL, lLibL] = (() => {
+      const b = new TextEncoder().encode('/system/lib64/libc.so');
+      new Uint8Array(kLeg.procMem.buffer, 0x1100, b.length).set(b);
+      return [0x1100n, b.length];
+    })();
+    new Uint8Array(kLeg.procMem.buffer, 0x2000, wasmPayload.length).set(wasmPayload);
+    const legSlot = Number(kLeg.exp.k_slot_alloc(1024n));
+    kLeg.exp.k_slot_put(pageNum, pageKey, legSlot);
+    const legDv = new DataView(kLeg.procMem.buffer, 0x3000, 12);
+    legDv.setBigUint64(0, pageNum, true);
+    legDv.setUint32(8, legSlot, true);
+    const legMod = kLeg.exp.k_mod_store(0x2000n, wasmPayload.length, BigInt(legSlot + 1024), 0x3000n, 12);
+    kLeg.exp.k_key_path(pageKey, pLibL, lLibL, 1313352n, 1700000000n);
+    kLeg.exp.k_mod_claim(pageNum, pageKey, legMod);
+    const firstSaveLen = kLeg.exp.k_store_save(1) >>> 0;
+    assert.ok(firstSaveLen > wasmPayload.length);
+    // Simulate competing save while in-flight: must return 0.
+    assert.equal(kLeg.exp.k_store_save(1) >>> 0, 0, 'concurrent k_store_save must be blocked while in-flight');
+    // Simulate failed write: release without commit -> retry MUST still produce full save!
+    kLeg.exp.k_store_save_done();
+    assert.ok(kLeg.exp.k_store_unsaved_bytes() >= wasmPayload.length, 'failed save must keep unsaved bytes');
+    const retrySaveLen = kLeg.exp.k_store_save(1) >>> 0;
+    assert.equal(retrySaveLen, firstSaveLen, 'retry after failed write must re-serialize same modules');
+    kLeg.exp.k_store_save_commit();
+    kLeg.exp.k_store_save_done();
+    assert.equal(kLeg.exp.k_store_unsaved_bytes(), 0, 'commit must clear unsaved bytes');
+    assert.equal(kLeg.exp.k_store_save(1) >>> 0, 0, 'no redundant save after commit');
     assert.equal(k2.exp.k_place(pinKey, 0x20000n), pinBase, 'pre-existing pin must survive restore');
     assert.equal(k2.exp.k_place(objKey, 0x20000n), overrideBase, 'pre-existing pin must take precedence over restored place');
     assert.equal(k2.exp.k_slot_get(pageNum, pageKey), slotBase, 'slot map must be restored');

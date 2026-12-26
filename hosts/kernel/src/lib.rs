@@ -1456,6 +1456,7 @@ struct EntropyState {
 }
 
 static ENTROPY_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ENTROPY_LOADER_ONLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn entropy_state() -> &'static Mutex<EntropyState> {
     note_panics();
@@ -1477,10 +1478,25 @@ fn entropy_fnv(path: &str) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn k_entropy_fix(seed: u64) {
+    ENTROPY_LOADER_ONLY.store(false, core::sync::atomic::Ordering::Relaxed);
     ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
     let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
     e.execs.clear();
     e.procs.clear();
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_fix_loader(seed: u64) {
+    ENTROPY_LOADER_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
+    ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
+    let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+    e.execs.clear();
+    e.procs.clear();
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_is_loader_only() -> u32 {
+    ENTROPY_LOADER_ONLY.load(core::sync::atomic::Ordering::Relaxed) as u32
 }
 
 #[no_mangle]
@@ -1672,6 +1688,7 @@ fn serialize_xcache_plan(
     x: &XCache,
     sl: &BTreeMap<(u64, u64), u32>,
     pl: &Places,
+    mark: u64,
 ) -> Result<(Vec<u8>, Vec<u32>), ()> {
     // Identify restorable keys and the module IDs they actually reference so
     // unrestorable modules don't bloat the cache or waste MOD_BUDGET.
@@ -1721,7 +1738,7 @@ fn serialize_xcache_plan(
         w.u64(*key)?;
         w.u32(*base)?;
     }
-    w.u64(slot_mark().load(core::sync::atomic::Ordering::SeqCst))?;
+    w.u64(mark)?;
     w.u32((m.mods.len() - 1) as u32)?;
     let mut plan: Vec<u32> = Vec::new();
     let mut budget = XC_MAX_BYTES;
@@ -1787,7 +1804,8 @@ pub extern "C" fn k_store_checkpoint(min_bytes: u32) -> i32 {
     if x.saving || m.mods.len() <= x.saved_mods {
         return if x.saving { -1 } else { 0 };
     }
-    if slot_mark().load(core::sync::atomic::Ordering::SeqCst) > xc_max_mark() {
+    let mark = slot_mark().load(core::sync::atomic::Ordering::SeqCst);
+    if mark > xc_max_mark() {
         return -3;
     }
     let fresh = restorable_fresh_bytes(&m, &x);
@@ -1796,7 +1814,7 @@ pub extern "C" fn k_store_checkpoint(min_bytes: u32) -> i32 {
     }
     let Ok(sl) = slots().try_lock() else { return -1 };
     let Ok(pl) = places().try_lock() else { return -1 };
-    let Ok((meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl) else {
+    let Ok((meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl, mark) else {
         return -2;
     };
     let len = meta.len() as i32;
@@ -1831,7 +1849,8 @@ pub extern "C" fn k_store_save(min_bytes: u32) -> u32 {
     if x.saving || m.mods.len() <= x.saved_mods {
         return 0;
     }
-    if slot_mark().load(core::sync::atomic::Ordering::SeqCst) > xc_max_mark() {
+    let mark = slot_mark().load(core::sync::atomic::Ordering::SeqCst);
+    if mark > xc_max_mark() {
         return 0;
     }
     let fresh = restorable_fresh_bytes(&m, &x);
@@ -1840,7 +1859,7 @@ pub extern "C" fn k_store_save(min_bytes: u32) -> u32 {
     }
     let sl = slots().lock().unwrap_or_else(|e| e.into_inner());
     let pl = places().lock().unwrap_or_else(|e| e.into_inner());
-    let Ok((mut meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl) else {
+    let Ok((mut meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl, mark) else {
         return 0;
     };
     let payload_total: usize = plan.chunks_exact(2).map(|c| c[1] as usize).sum();
@@ -1854,7 +1873,6 @@ pub extern "C" fn k_store_save(min_bytes: u32) -> u32 {
         meta.extend_from_slice(unsafe { core::slice::from_raw_parts(ptr, len) });
     }
     x.pending_saved_mods = m.mods.len();
-    x.saved_mods = m.mods.len();
     x.saving = true;
     x.out = meta;
     x.plan.clear();
@@ -2131,6 +2149,11 @@ pub extern "C" fn k_store_restore() -> i32 {
             }
         }
         if seed != 0 {
+            // Restoring an xcache seed scopes determinism to the dynamic linker
+            // unless the host explicitly opted into full deterministic entropy.
+            if ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                ENTROPY_LOADER_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
             ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
             let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
             e.execs.clear();

@@ -18,6 +18,9 @@ export async function startBrowserAndroid(canvas, {
   mem64HardMax = 50,
   hibernateMs = 2000,
   timeScale = 8,
+  xcache = undefined,
+  fjit = undefined,
+  coldEvictMs = undefined,
   onPhase = null,
   onFrame = null,
   onKmsg = null,
@@ -205,6 +208,9 @@ export async function startBrowserAndroid(canvas, {
       mem64HardMax,
       hibernateMs,
       timeScale,
+      xcache,
+      fjit,
+      coldEvictMs,
     });
   } catch (e) {
     await stop();

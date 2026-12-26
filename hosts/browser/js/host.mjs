@@ -2037,10 +2037,15 @@ export class ProcessHost {
     const hasXlate = Array.isArray(s.xlate) && s.xlate.length >= 12;
     const hasSys = typeof s.sysUs === 'number' || typeof s.sysCalls === 'number';
     if (!hasXlate && !hasSys) return;
+    const hasGen = typeof s.execGen === 'number';
+    const gen = hasGen ? (s.execGen >>> 0) : null;
+    const bx = Array.isArray(s.procBase?.xlate) && s.procBase.xlate.length >= 12 ? s.procBase.xlate : null;
+    const hasBase = Boolean(bx || typeof s.procBase?.sysUs === 'number' || typeof s.procBase?.sysCalls === 'number');
     let rec = this.#procAudit.get(proc);
     if (!rec) {
-      const bx = Array.isArray(s.procBase?.xlate) && s.procBase.xlate.length >= 12 ? s.procBase.xlate : null;
       rec = {
+        execGen: gen,
+        baseSet: hasBase,
         xlateLast: bx ? bx.slice(0, 12) : new Array(12).fill(0),
         xlateBase: bx ? bx.slice(0, 12) : new Array(12).fill(0),
         xlateAccum: new Array(12).fill(0),
@@ -2052,11 +2057,75 @@ export class ProcessHost {
         sysCallsAccum: 0,
       };
       this.#procAudit.set(proc, rec);
+    } else if (!rec.baseSet && hasBase) {
+      // Allow a delayed main-Worker fork baseline to initialize an existing
+      // record if a sibling thread reported first (always applies to gen 0).
+      if (rec.execGen === null || rec.execGen === 0) {
+        if (bx) {
+          for (let i = 0; i < 12; i++) {
+            rec.xlateBase[i] = bx[i];
+            if (rec.xlateLast[i] < bx[i]) rec.xlateLast[i] = bx[i];
+          }
+        }
+        if (typeof s.procBase?.sysUs === 'number') {
+          rec.sysUsBase = s.procBase.sysUs;
+          if (rec.sysUsLast < rec.sysUsBase) rec.sysUsLast = rec.sysUsBase;
+        }
+        if (typeof s.procBase?.sysCalls === 'number') {
+          rec.sysCallsBase = s.procBase.sysCalls;
+          if (rec.sysCallsLast < rec.sysCallsBase) rec.sysCallsLast = rec.sysCallsBase;
+        }
+      }
+      rec.baseSet = true;
     }
+
+    if (hasGen) {
+      if (rec.execGen === null) {
+        rec.execGen = gen;
+      } else if (gen < rec.execGen) {
+        // Stale delayed report from an earlier execve generation.
+        return;
+      } else if (gen > rec.execGen) {
+        // Genuine execve generation advance: fold prior generation delta.
+        for (let i = 0; i < 12; i++) {
+          rec.xlateAccum[i] += Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
+          rec.xlateLast[i] = 0;
+          rec.xlateBase[i] = 0;
+        }
+        rec.sysUsAccum += Math.max(0, rec.sysUsLast - rec.sysUsBase);
+        rec.sysUsLast = 0;
+        rec.sysUsBase = 0;
+        rec.sysCallsAccum += Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+        rec.sysCallsLast = 0;
+        rec.sysCallsBase = 0;
+        rec.execGen = gen;
+        rec.baseSet = true;
+      }
+      // Within the same execution generation, sibling reports may arrive out of
+      // order; maintain monotonic high-water marks so reordering never inflates.
+      if (hasXlate) {
+        for (let i = 0; i < 12; i++) {
+          const v = Number(s.xlate[i]) || 0;
+          if (v > rec.xlateLast[i]) rec.xlateLast[i] = v;
+        }
+      }
+      if (typeof s.sysUs === 'number' && s.sysUs > rec.sysUsLast) {
+        rec.sysUsLast = s.sysUs;
+      }
+      if (typeof s.sysCalls === 'number' && s.sysCalls > rec.sysCallsLast) {
+        rec.sysCallsLast = s.sysCalls;
+      }
+      return;
+    }
+
+    // Fallback when `execGen` is absent (synthetic callers): treat drops from
+    // non-sibling reports as resets, while taking high-water max for siblings.
+    const isSibling = (s.tid ?? 0) > 0;
     if (hasXlate) {
       for (let i = 0; i < 12; i++) {
         const v = Number(s.xlate[i]) || 0;
         if (v < rec.xlateLast[i]) {
+          if (isSibling) continue;
           rec.xlateAccum[i] += Math.max(0, rec.xlateLast[i] - rec.xlateBase[i]);
           rec.xlateBase[i] = 0;
         }
@@ -2066,18 +2135,26 @@ export class ProcessHost {
     if (typeof s.sysUs === 'number') {
       const v = s.sysUs;
       if (v < rec.sysUsLast) {
-        rec.sysUsAccum += Math.max(0, rec.sysUsLast - rec.sysUsBase);
-        rec.sysUsBase = 0;
+        if (!isSibling) {
+          rec.sysUsAccum += Math.max(0, rec.sysUsLast - rec.sysUsBase);
+          rec.sysUsBase = 0;
+          rec.sysUsLast = v;
+        }
+      } else {
+        rec.sysUsLast = v;
       }
-      rec.sysUsLast = v;
     }
     if (typeof s.sysCalls === 'number') {
       const v = s.sysCalls;
       if (v < rec.sysCallsLast) {
-        rec.sysCallsAccum += Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
-        rec.sysCallsBase = 0;
+        if (!isSibling) {
+          rec.sysCallsAccum += Math.max(0, rec.sysCallsLast - rec.sysCallsBase);
+          rec.sysCallsBase = 0;
+          rec.sysCallsLast = v;
+        }
+      } else {
+        rec.sysCallsLast = v;
       }
-      rec.sysCallsLast = v;
     }
   }
 
