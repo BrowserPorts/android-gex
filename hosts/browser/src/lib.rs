@@ -701,6 +701,11 @@ extern "C" {
     fn k_progkey_put(path: gex_kernel::PAddr, path_len: u32, ino: u64, mtime: i64, size: u64, len: u32, a: u64, c: u64);
     fn k_xcache_on() -> u32;
     fn k_store_restore() -> i32;
+    fn k_entropy_fix(seed: u64);
+    fn k_entropy_seed() -> u64;
+    fn k_entropy_exec(pid: i32, path: gex_kernel::PAddr, len: u32) -> u64;
+    fn k_entropy_fork(parent: i32, child: i32) -> u64;
+    fn k_entropy_proc_key(pid: i32) -> u64;
     fn k_obj_is_translated(obj: u64) -> u32;
     fn k_mod_for_object(obj: u64, n: u32) -> u32;
     fn k_mod_ids_for_object(obj: u64, from: u32, out: gex_kernel::PAddr, cap: u32) -> u32;
@@ -8691,6 +8696,7 @@ pub extern "C" fn gex_load(ptr: u32, len: u32, argv: u32, argv_len: u32) -> u64 
     } else {
         format!("/{}", args[0])
     };
+    sync_entropy_exec(kernel.pid, &kernel.exe_path);
 
     let mut data = guest();
     for (seg, from) in program.placements() {
@@ -12631,6 +12637,7 @@ fn wasm32_wait(pc: u64) -> i32 {
 }
 
 fn do_fork(h: &mut Host, pid: i32, pc: u64, child_stack: u64, tls: Option<u64>, start: Option<u64>) {
+    sync_entropy_fork(h.kernel.pid, pid);
     let ctx_addr = h.threads[cur()].ctx_addr();
     // Not with a sibling mid-translation: the child is a copy of this memory,
     // and a translator outside the lock is changing the heap.
@@ -15062,6 +15069,7 @@ fn child_host(pid: i32, ctx_addr: i64, pc: i64, sp: i64, tls: i64, brk: i64) -> 
     // before its first syscall, and if `MY_PID` were still unset every
     // inherited pipe end would be recorded against pid 0.
     set_my_pid(pid);
+    sync_entropy_adopt(pid);
     // The shared filesystem: the parent's `TmpFs` is Rust data this Worker
     // cannot see, so without this the child's root is empty and `execve` cannot
     // find its program.
@@ -15548,6 +15556,7 @@ fn do_exec(h: &mut Host, path: &str, argv: &[String], envp: &[String]) -> u64 {
     if path != "/proc/self/exe" && path != format!("/proc/{}/exe", h.kernel.pid) {
         h.kernel.exe_path = path.to_string();
     }
+    sync_entropy_exec(h.kernel.pid, &h.kernel.exe_path);
     h.kernel.argv = argv.to_vec();
     h.kernel.envp = envp.to_vec();
     // The program the compositor's pump asks about (`wl::ProcCx`), and the
@@ -16622,7 +16631,9 @@ fn object_identity_mode(p: &Px<'_>, addr: u64, alt: bool) -> Option<u64> {
     flavour_salt(&mut hasher);
     mode_salt(&mut hasher, alt);
     let key = hasher.finish();
-    note_key(p, key, id);
+    if !note_key(p, key, id) {
+        return None;
+    }
     Some(key)
 }
 
@@ -16672,6 +16683,70 @@ fn obj_finished(p: &Px<'_>, key: u64) -> bool {
             None => false,
         }
     }
+}
+
+/// Every module stored specifically for `(page, key)` that this Worker has not
+/// installed yet: `(id, slots, dirs, wasm)` each, bounded by `max_bytes`.
+///
+/// Checked before `shared_modules_of_object` on a miss so a page whose object
+/// also has modules at a different virtual address (e.g. `libc.so` loaded at
+/// distinct ASLR bases in `sh` vs `toybox`) or more than `per_miss` modules
+/// gets its own exact-VA covering modules on the very first miss instead of
+/// falling through and re-translating duplicates into the store.
+fn shared_modules_for_page(
+    j: &Jit,
+    page: u64,
+    key: u64,
+    max_bytes: u64,
+) -> Vec<(u32, u64, Vec<(u64, u32)>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut took = 0u64;
+    // SAFETY: scalars in, and readers size their buffers from the kernel's answer.
+    unsafe {
+        if k_present() == 0 {
+            return out;
+        }
+        for n in 0u32.. {
+            let id = k_mod_for(page, key, n);
+            if id == 0 {
+                break;
+            }
+            if j.installed_mods.contains(&id) || out.iter().any(|(i, ..)| *i == id) {
+                continue;
+            }
+            let len = k_mod_len(id) as usize;
+            if len == 0 {
+                continue;
+            }
+            if !out.is_empty() && took + len as u64 > max_bytes {
+                break;
+            }
+            if k_mod_hold(id, crate::proc_pid()) == 0 {
+                continue;
+            }
+            let mut wasm = vec![0u8; len];
+            if k_mod_read(id, wasm.as_mut_ptr() as gex_kernel::PAddr, len as u32) as usize != len {
+                continue;
+            }
+            let dlen = k_mod_dirs_len(id) as usize;
+            let mut raw = vec![0u8; dlen];
+            if dlen > 0 && k_mod_dirs_read(id, raw.as_mut_ptr() as gex_kernel::PAddr, dlen as u32) as usize != dlen {
+                continue;
+            }
+            let dirs = raw
+                .chunks_exact(12)
+                .map(|c| {
+                    (
+                        u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                        u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                    )
+                })
+                .collect();
+            took += len as u64;
+            out.push((id, k_mod_slots(id), dirs, wasm));
+        }
+    }
+    out
 }
 
 /// Every module any process stored for this object that this Worker lacks:
@@ -16972,38 +17047,110 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
 }
 
+/// Enable repeatable per-program/per-fork entropy for repeatable `.so`
+/// placement across boots (used by `xcache` and `GEX_FIXED_RANDOM`).
+#[no_mangle]
+pub extern "C" fn gex_set_fixed_random(seed: u64) {
+    if unsafe { k_present() } != 0 {
+        unsafe { k_entropy_fix(seed) };
+    }
+    if seed != 0 {
+        gex_kernel::entropy::fix(seed);
+    }
+}
+
+/// Sync PID 1's entropy stream after `#xcacheRestore` has restored or seeded
+/// `k_entropy_seed()` (since `#xcacheRestore` runs right after `gex_load`).
+#[no_mangle]
+pub extern "C" fn gex_sync_entropy_pid1() {
+    let (pid, exe) = with_own_host(|h| (h.kernel.pid, h.kernel.exe_path.clone()));
+    if !exe.is_empty() {
+        sync_entropy_exec(pid, &exe);
+    }
+}
+
+fn sync_entropy_exec(pid: i32, path: &str) {
+    if unsafe { k_present() } != 0 {
+        let seed = unsafe { k_entropy_seed() };
+        if seed != 0 {
+            gex_kernel::entropy::fix(seed);
+            let key = unsafe { k_entropy_exec(pid, path.as_ptr() as gex_kernel::PAddr, path.len() as u32) };
+            gex_kernel::entropy::set_proc_key(pid, key);
+            return;
+        }
+    }
+    gex_kernel::entropy::exec(pid, path);
+}
+
+fn sync_entropy_fork(parent: i32, child: i32) {
+    if unsafe { k_present() } != 0 {
+        let seed = unsafe { k_entropy_seed() };
+        if seed != 0 {
+            unsafe { k_entropy_fork(parent, child) };
+            return;
+        }
+    }
+    gex_kernel::entropy::fork(parent, child);
+}
+
+fn sync_entropy_adopt(pid: i32) {
+    if unsafe { k_present() } != 0 {
+        let seed = unsafe { k_entropy_seed() };
+        if seed != 0 {
+            gex_kernel::entropy::fix(seed);
+            let key = unsafe { k_entropy_proc_key(pid) };
+            if key != 0 {
+                gex_kernel::entropy::set_proc_key(pid, key);
+            }
+        }
+    }
+}
+
 /// Tell the kernel which file `key` was computed from, once per key per
 /// Worker, in every process of a load that keeps a cache (`?xcache=`,
 /// whatever the process's own options: a forked child's save must name its
 /// keys' files too): for the save, and to check a restored key against its
 /// file before this process uses it.
-fn note_key(p: &Px<'_>, key: u64, path: &str) {
+///
+/// Returns `false` if `metadata(path)` failed (e.g. PageFs shutting down on
+/// Stop): the caller then declines to assign a code identity for this process
+/// rather than poisoning the shared xcache for every other process.
+fn note_key(p: &Px<'_>, key: u64, path: &str) -> bool {
     if unsafe { k_present() } == 0 {
-        return;
+        return true;
     }
     XKEYS.with(|x| {
         let mut x = x.borrow_mut();
         // Asked once per Worker: the host enables it before pid 1 runs.
         if !*x.2.get_or_insert_with(|| unsafe { k_xcache_on() } != 0) {
-            return;
-        }
-        if !x.0.insert(key) {
-            return;
+            return true;
         }
         // Code named by its bytes has no file to check: the name is the check.
-        let (size, mtime) = *x.1.entry(path.to_string()).or_insert_with(|| {
-            if path.starts_with(gex_kernel::mem::CONTENT_ID) {
-                return (0, 0);
-            }
+        let meta = if let Some(&cached) = x.1.get(path) {
+            Some(cached)
+        } else if path.starts_with(gex_kernel::mem::CONTENT_ID) {
+            x.1.insert(path.to_string(), (0, 0));
+            Some((0, 0))
+        } else {
             match p.ns.metadata(path) {
-                Ok(m) => (m.size, m.mtime),
-                Err(_) => (u64::MAX, 0),
+                Ok(m) => {
+                    x.1.insert(path.to_string(), (m.size, m.mtime));
+                    Some((m.size, m.mtime))
+                }
+                Err(_) => None,
             }
-        });
+        };
+        let Some((size, mtime)) = meta else {
+            return false;
+        };
+        if !x.0.insert(key) {
+            return true;
+        }
         if unsafe { k_key_path(key, path.as_ptr() as gex_kernel::PAddr, path.len() as u32, size, mtime) } < 0 {
             warn_line(&format!("[gex] xcache: {path} changed since the save; its translations are dropped\n"));
         }
-    });
+        true
+    })
 }
 
 /// The saved store a load's host put in the kernel (`k_store_restore_buf`),
@@ -17083,7 +17230,9 @@ fn page_identity_mode(p: &Px<'_>, page: u64, alt: bool) -> Option<u64> {
     flavour_salt(&mut hasher);
     mode_salt(&mut hasher, alt);
     let key = hasher.finish();
-    note_key(p, key, id);
+    if !note_key(p, key, id) {
+        return None;
+    }
     Some(key)
 }
 
@@ -21669,13 +21818,27 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                 // somebody stored: a finished object served 317 MiB in one miss.
                 // What this leaves is taken by the next miss.
                 let obj = object_identity_mode(px, (page & !gex_abi::ALT_PAGE) * gex_abi::DISPATCH_PAGE, alt).unwrap_or(0);
-                let (ready, cursor) = shared_modules_of_object(
-                    j,
-                    obj,
-                    if whole { usize::MAX } else { per_miss },
-                    SERVE_MAX_BYTES,
-                );
-                j.obj_cursor.insert(obj, cursor);
+                // Pull exact `(page, key)` modules first so multi-VA objects or
+                // large `by_object` lists never starve the faulting page and cause
+                // duplicate re-translation across warm xcache boots.
+                let mut ready = shared_modules_for_page(j, page, key, SERVE_MAX_BYTES);
+                let page_ids: Vec<u32> = ready.iter().map(|(id, ..)| *id).collect();
+                let page_bytes: u64 = ready.iter().map(|(_, _, _, w)| w.len() as u64).sum();
+                let obj_limit = if whole { usize::MAX } else { per_miss.saturating_sub(ready.len()) };
+                if obj != 0 && obj_limit > 0 && page_bytes < SERVE_MAX_BYTES {
+                    let (more, cursor) = shared_modules_of_object(
+                        j,
+                        obj,
+                        obj_limit,
+                        SERVE_MAX_BYTES - page_bytes,
+                    );
+                    j.obj_cursor.insert(obj, cursor);
+                    for m in more {
+                        if !page_ids.contains(&m.0) {
+                            ready.push(m);
+                        }
+                    }
+                }
                 // Only modules whose every page base agrees with this process's
                 // numbering (or names a page not numbered here yet). A module is
                 // written at the bases the process that BUILT it gave its pages;
@@ -21718,7 +21881,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                             // was named after its last change, so a module
                             // stored for that name at this base was built
                             // from what is there now.
-                            None => !gex_abi::X86 || !j.retired_pages.contains(p) || content_base_agrees(px, *p, *b),
+                            None => !j.retired_pages.contains(p) || content_base_agrees(px, *p, *b),
                         })
                     })
                     .collect();
@@ -21745,6 +21908,7 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                     let mut dirs: Vec<(u64, u32)> = Vec::new();
                     let mut kept_ready: Vec<(u32, u64, Vec<(u64, u32)>, Vec<u8>)> = Vec::with_capacity(ready.len());
                     let mut kept: Vec<Vec<(u64, u32)>> = Vec::with_capacity(ready.len());
+                    let mut kept_from_page = false;
                     for (id, s, d, w) in ready {
                         // Every page they cover, before the install: install
                         // asks the shim which slot each block belongs in, and
@@ -21837,6 +22001,13 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                         }
                         slots = slots.max(s);
                         note_live(&keep);
+                        if page_ids.contains(&id)
+                            && keep.iter().any(|(p, b)| {
+                                *p == page && (!j.retired_pages.contains(p) || content_base_agrees(px, *p, *b))
+                            })
+                        {
+                            kept_from_page = true;
+                        }
                         dirs.extend_from_slice(&keep);
                         kept_ready.push((id, s, d, w));
                         kept.push(keep);
@@ -21856,8 +22027,9 @@ fn dispatch_miss(_ctx: i32, pc: i64) -> i32 {
                         // serving covers=true, resumes, and faults on the same empty
                         // slot forever. Serving once then falling through to
                         // translate produces the missing block.
-                        let covers = dirs.iter().any(|(p, _)| *p == page)
-                            && SERVED_PAGE.0.borrow_mut().insert(page);
+                        let covers = kept_from_page
+                            || (dirs.iter().any(|(p, _)| *p == page)
+                                && SERVED_PAGE.0.borrow_mut().insert(page));
                         let bytes: Vec<&[u8]> = kept_ready.iter().map(|(_, _, _, w)| w.as_slice()).collect();
                         let merged = if TEST_SERVE_UNMERGED.load(std::sync::atomic::Ordering::Relaxed) { None } else { gex_xlate::merge::merge(&bytes) };
                         match merged {

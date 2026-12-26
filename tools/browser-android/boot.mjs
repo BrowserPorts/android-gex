@@ -68,8 +68,10 @@ export async function startBrowserAndroid(canvas, {
       rejectPageFs = null;
       rej(new Error('stopped'));
     }
-    if (pageFsCtl) markPageFsDead(pageFsCtl);
     stopPromise = (async () => {
+      // Stop orchestrator FIRST (allowing its bounded pre-stop xcache checkpoint
+      // and host.stop() to finish while PageFs is still alive so stat checks
+      // never fail with EIO).
       if (bootWorker) {
         const bw = bootWorker;
         await new Promise((done) => {
@@ -83,10 +85,11 @@ export async function startBrowserAndroid(canvas, {
             done();
           };
           resolveBootStopped = finish;
-          const timer = setTimeout(finish, 2000);
+          const timer = setTimeout(finish, 10000);
           try { bw.postMessage({ kind: 'stop' }); } catch { finish(); }
         });
       }
+      if (pageFsCtl) markPageFsDead(pageFsCtl);
       if (pageFsWorker) {
         const pw = pageFsWorker;
         try { pw.postMessage({ kind: 'stop' }); } catch {}

@@ -6,58 +6,225 @@
 const hasOpfs = () => !!globalThis.navigator?.storage?.getDirectory;
 const nodeDir = () => (typeof process !== 'undefined' ? process.env?.GEX_XCACHE_DIR : undefined);
 
-/** The saved bytes for `name`, or null. */
+// Validated envelope wrapped around every saved cache file:
+//   [0..8)   "GEXXCE01" (envelope magic)
+//   [8..12)  payload byte length (u32 LE)
+//   [12..16) payload FNV-1a lane A (u32 LE)
+//   [16..20) payload FNV-1a lane B (u32 LE)
+//   [20..)   raw kernel xcache payload
+const ENV_MAGIC = new Uint8Array([0x47, 0x45, 0x58, 0x58, 0x43, 0x45, 0x30, 0x31]);
+const ENV_HEADER_BYTES = 20;
+
+function hashInit() {
+  return { a: 0x811c9dc5, b: 0x01000193 ^ 0x5bd1e995 };
+}
+
+function hashUpdate(st, u) {
+  let { a, b } = st;
+  for (let i = 0; i < u.length; i++) {
+    const v = u[i];
+    a = Math.imul(a ^ v, 0x01000193);
+    b = Math.imul(b ^ v ^ (b >>> 15), 0x2c1b3c6d);
+  }
+  st.a = a;
+  st.b = b;
+}
+
+function hashChunks(chunks) {
+  const st = hashInit();
+  let total = 0;
+  for (const c of chunks) {
+    if (!c || !c.byteLength) continue;
+    hashUpdate(st, c);
+    total += c.byteLength;
+  }
+  st.a = Math.imul(st.a ^ total, 0x01000193);
+  return { a: st.a >>> 0, b: st.b >>> 0, total };
+}
+
+function makeEnvelopeHeader(chunks) {
+  const { a, b, total } = hashChunks(chunks);
+  const hdr = new Uint8Array(ENV_HEADER_BYTES);
+  hdr.set(ENV_MAGIC, 0);
+  const dv = new DataView(hdr.buffer);
+  dv.setUint32(8, total >>> 0, true);
+  dv.setUint32(12, a, true);
+  dv.setUint32(16, b, true);
+  return { hdr, total };
+}
+
+function unwrapEnvelope(raw) {
+  if (!raw || raw.byteLength < ENV_HEADER_BYTES) return null;
+  for (let i = 0; i < ENV_MAGIC.length; i++) {
+    if (raw[i] !== ENV_MAGIC[i]) return null;
+  }
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const expectedLen = dv.getUint32(8, true);
+  const wantA = dv.getUint32(12, true);
+  const wantB = dv.getUint32(16, true);
+  if (raw.byteLength !== ENV_HEADER_BYTES + expectedLen) return null;
+  const payload = raw.subarray(ENV_HEADER_BYTES);
+  const { a, b } = hashChunks([payload]);
+  if (a !== wantA || b !== wantB) return null;
+  return payload;
+}
+
+function withWriteLock(name, fn) {
+  if (!globalThis.process?.versions?.node && typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request(`gex-xcache-${name}`, { mode: 'exclusive' }, fn);
+  }
+  return fn();
+}
+
+/** The validated saved payload bytes for `name`, or null if missing or corrupt. */
 export async function xcRead(name) {
   try {
+    let raw = null;
     if (hasOpfs()) {
       const dir = await navigator.storage.getDirectory();
       const fh = await dir.getFileHandle(name);
-      return new Uint8Array(await (await fh.getFile()).arrayBuffer());
+      raw = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+    } else {
+      const d = nodeDir();
+      if (d) {
+        const fs = await import('node:fs/promises');
+        raw = new Uint8Array(await fs.readFile(`${d}/${name}`));
+      }
     }
-    const d = nodeDir();
-    if (d) {
-      const fs = await import('node:fs/promises');
-      return new Uint8Array(await fs.readFile(`${d}/${name}`));
-    }
+    return unwrapEnvelope(raw);
   } catch {
     // Nothing saved yet.
   }
   return null;
 }
 
-/** Replace what is saved for `name`. */
-export async function xcWrite(name, bytes) {
+/** Atomically write `chunks` (array of Uint8Arrays) wrapped in a validated
+ *  length+checksum envelope to `name`. Returns true on confirmed write. */
+export async function xcWriteChunks(name, chunks) {
+  const { hdr, total } = makeEnvelopeHeader(chunks);
   if (hasOpfs()) {
-    const dir = await navigator.storage.getDirectory();
-    const fh = await dir.getFileHandle(name, { create: true });
-    // A sync handle where there is one (a Worker): no copy of the whole file
-    // into a swap file first.
-    if (fh.createSyncAccessHandle) {
-      const h = await fh.createSyncAccessHandle();
-      try {
-        h.truncate(0);
-        h.write(bytes, { at: 0 });
-        h.flush();
-      } finally {
-        h.close();
-      }
-    } else {
+    return withWriteLock(name, async () => {
+      const dir = await navigator.storage.getDirectory();
+      const fh = await dir.getFileHandle(name, { create: true });
+      // `createWritable()` writes into a browser-managed swap file and replaces
+      // the target atomically on `close()`, preserving any previous valid cache
+      // if the tab is killed mid-write.
       const w = await fh.createWritable();
-      await w.write(bytes);
-      await w.close();
-    }
-    return true;
+      try {
+        await w.write(hdr);
+        for (const c of chunks) {
+          if (c && c.byteLength > 0) await w.write(c);
+        }
+        await w.close();
+        return true;
+      } catch (err) {
+        try { await w.abort(); } catch {}
+        throw err;
+      }
+    });
   }
   const d = nodeDir();
   if (d) {
     const fs = await import('node:fs/promises');
     await fs.mkdir(d, { recursive: true });
-    const tmp = `${d}/${name}.${process.pid}.${Date.now()}`;
-    await fs.writeFile(tmp, bytes);
-    await fs.rename(tmp, `${d}/${name}`);
-    return true;
+    const tmp = `${d}/${name}.${process.pid}.${Date.now()}.tmp`;
+    const fh = await fs.open(tmp, 'w');
+    const writeAll = async (buf) => {
+      let off = 0;
+      while (off < buf.byteLength) {
+        const { bytesWritten } = await fh.write(buf, off, buf.byteLength - off);
+        if (bytesWritten <= 0) throw new Error('short write to xcache temp file');
+        off += bytesWritten;
+      }
+    };
+    try {
+      await writeAll(hdr);
+      for (const c of chunks) {
+        if (c && c.byteLength > 0) await writeAll(c);
+      }
+      await fh.datasync();
+      await fh.close();
+      await fs.rename(tmp, `${d}/${name}`);
+      return true;
+    } catch (err) {
+      try { await fh.close(); } catch {}
+      try { await fs.unlink(tmp); } catch {}
+      throw err;
+    }
   }
+  void total;
   return false;
+}
+
+/** Replace what is saved for `name` atomically. */
+export async function xcWrite(name, bytes) {
+  return xcWriteChunks(name, [bytes]);
+}
+
+/** Prune stale cache files sharing `prefix` (other than `keepName`) and
+ *  orphaned `.tmp` files under Node. Only call after a confirmed save. */
+export async function xcPrune(prefix, keepName) {
+  if (!prefix) return 0;
+  let removed = 0;
+  try {
+    if (hasOpfs()) {
+      await withWriteLock(`prune-${prefix}`, async () => {
+        const dir = await navigator.storage.getDirectory();
+        if (typeof dir.keys !== 'function') return;
+        for await (const entryName of dir.keys()) {
+          if (entryName.startsWith(prefix) && entryName !== keepName) {
+            try {
+              await dir.removeEntry(entryName);
+              removed++;
+            } catch {}
+          }
+        }
+      });
+    } else {
+      const d = nodeDir();
+      if (d) {
+        const fs = await import('node:fs/promises');
+        const entries = await fs.readdir(d);
+        const now = Date.now();
+        for (const entryName of entries) {
+          if (!entryName.startsWith(prefix)) continue;
+          const isTmp = entryName.endsWith('.tmp');
+          const isStaleVersion = entryName !== keepName && !isTmp;
+          if (isTmp) {
+            try {
+              const st = await fs.stat(`${d}/${entryName}`);
+              if (now - st.mtimeMs < 120_000) continue;
+              await fs.unlink(`${d}/${entryName}`);
+              removed++;
+            } catch {}
+          } else if (isStaleVersion) {
+            try {
+              await fs.unlink(`${d}/${entryName}`);
+              removed++;
+            } catch {}
+          }
+        }
+      }
+    }
+  } catch {}
+  return removed;
+}
+
+/** Build a deterministic, auto-invalidating xcache key covering format version,
+ *  sysroot manifest ETag, runtime binaries, and emission switches. */
+export function xcCacheName({
+  prefix = 'gex-xc-',
+  manifestEtag = '',
+  kernelBytes = null,
+  shimBytes = null,
+  seedBytes = null,
+  switches = '',
+} = {}) {
+  const parts = ['xcache-v2', String(manifestEtag), String(switches)];
+  if (kernelBytes) parts.push(kernelBytes);
+  if (shimBytes) parts.push(shimBytes);
+  if (seedBytes) parts.push(seedBytes);
+  return `${prefix}${xcHash(...parts)}`;
 }
 
 /** A 64-bit change detector over bytes (FNV-1a on 32-bit words, two lanes), as hex. */
@@ -79,6 +246,73 @@ export function xcHash(...parts) {
     a = Math.imul(a ^ u.length, 0x01000193);
   }
   return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
+}
+
+/** Non-blocking live checkpoint using `k_store_checkpoint`: serializes only
+ *  metadata + immutable slab `(ptr, len)` descriptors under `try_lock()`,
+ *  streams slab slices directly outside the kernel locks, and commits
+ *  `saved_mods` only after atomic write succeeds. */
+export async function xcSaveCheckpoint(kExp, kernelMemory, name, minBytes, gate = undefined, label = '') {
+  if (!name || !kExp?.k_store_checkpoint || !kernelMemory) {
+    return { saved: false, reason: 'unsupported', bytes: 0 };
+  }
+  if (gate && !xcEnter(gate)) {
+    return { saved: false, reason: 'stopping', bytes: 0 };
+  }
+  const t0 = performance.now();
+  try {
+    if (gate) Atomics.add(gate, 1, 1);
+    let metaLen = 0;
+    try {
+      metaLen = kExp.k_store_checkpoint(minBytes >>> 0) | 0;
+      if (metaLen === 0) return { saved: false, reason: 'unchanged', bytes: 0 };
+      if (metaLen === -1) return { saved: false, reason: 'busy', bytes: 0 };
+      if (metaLen === -3) return { saved: false, reason: 'over_mark_limit', bytes: 0 };
+      if (metaLen === -2 || metaLen < 0) return { saved: false, reason: 'oom', bytes: 0 };
+
+      // Refresh view in case another Worker grew `kernelMemory`.
+      try { kernelMemory.grow(0); } catch {}
+      const metaPtr = kExp.k_store_save_ptr() >>> 0;
+      const planPtr = kExp.k_store_plan_ptr() >>> 0;
+      const planLen = kExp.k_store_plan_len() >>> 0;
+      const metaCopy = new Uint8Array(kernelMemory.buffer, metaPtr, metaLen).slice();
+      const planCopy = planLen > 0
+        ? new Uint32Array(kernelMemory.buffer, planPtr, planLen).slice()
+        : new Uint32Array(0);
+      // Metadata & plan are copied out; slab slices are immutable at fixed
+      // addresses in `kernelMemory`, so we can build chunks outside the lock.
+      try { kernelMemory.grow(0); } catch {}
+      const chunks = [metaCopy];
+      let totalBytes = metaCopy.byteLength;
+      for (let i = 0; i + 1 < planCopy.length; i += 2) {
+        const ptr = planCopy[i] >>> 0;
+        const len = planCopy[i + 1] >>> 0;
+        if (len > 0) {
+          // Copy each slab chunk so OPFS/Node write sees a non-shared ArrayBuffer.
+          chunks.push(new Uint8Array(kernelMemory.buffer, ptr, len).slice());
+          totalBytes += len;
+        }
+      }
+      const wrote = await xcWriteChunks(String(name), chunks);
+      if (wrote) {
+        kExp.k_store_save_commit?.();
+        const ms = Math.round(performance.now() - t0);
+        console.log(`[gex] xcache ${name}: checkpoint saved ${(totalBytes / 1048576).toFixed(1)} MiB in ${ms} ms${label ? ` (${label})` : ''}`);
+        return { saved: true, reason: 'ok', bytes: totalBytes, ms };
+      }
+      return { saved: false, reason: 'disabled', bytes: 0 };
+    } catch (err) {
+      console.log(`[gex] xcache ${name}: checkpoint failed: ${err?.message ?? err}`);
+      return { saved: false, reason: 'error', error: err?.message ?? String(err), bytes: 0 };
+    } finally {
+      if (metaLen > 0) {
+        try { kExp.k_store_save_done?.(); } catch {}
+      }
+      if (gate) Atomics.sub(gate, 1, 1);
+    }
+  } finally {
+    if (gate) xcLeave(gate);
+  }
 }
 
 // Saves under way, across a page's processes: a store save is one process's

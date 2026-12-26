@@ -29,7 +29,7 @@ import { forkTransfer } from './fork-transfer.mjs';
 import { UsdClock } from './usd-clock.mjs';
 import { HELPER_STACK_COUNT, wasmMemory, wasmMemoryGone } from './lazy-fetch.mjs';
 import { logNamed, logOn, logQuiet, logRoutine } from './log.mjs';
-import { XC_STOP, xcBusy, xcGate, xcSleep } from './xcache.mjs';
+import { XC_STOP, xcBusy, xcGate, xcSaveCheckpoint, xcSleep } from './xcache.mjs';
 import { recoverGfxLock } from './gfxstream-bridge.mjs';
 import { recoverVportLock } from './vport-bridge.mjs';
 import { recoverPageFsOwner } from './page-fs.mjs';
@@ -2304,6 +2304,13 @@ export class ProcessHost {
       page: true,
     };
     return this.#spawn(pid, { kind: 'adopt', child });
+  }
+
+  /** Run a single non-blocking live xcache checkpoint using the orchestrator's
+   *  global kernel exports (`kExp`), serialized via `#saveGate`. */
+  async xcacheCheckpoint(kExp, { name = this.#extra?.xcache, minBytes = 8 << 20, label = '' } = {}) {
+    if (!name || !kExp || !this.#kernel?.memory) return { saved: false, reason: 'disabled', bytes: 0 };
+    return xcSaveCheckpoint(kExp, this.#kernel.memory, name, minBytes, this.#saveGate, label);
   }
 
   /**

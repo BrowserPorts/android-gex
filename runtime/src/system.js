@@ -758,6 +758,8 @@ export class System extends EventTarget {
     const bytes = await s.rt.xcRead(name);
     if (!bytes) return void this.#say(`xcache ${name}: nothing saved\n`);
     const at = (await k.r('k_store_restore_buf', bytes.length)) >>> 0;
+    if (!at) return void this.#say(`xcache ${name}: restore buffer OOM, starting cold\n`);
+    try { s.kernel.memory.grow(0); } catch {}
     new Uint8Array(s.kernel.memory.buffer).set(bytes, at);
     const n = await k.r('k_store_restore');
     this.#say(`xcache ${name}: ${(bytes.length / 1048576).toFixed(1)} MiB, restored ${n} modules\n`);

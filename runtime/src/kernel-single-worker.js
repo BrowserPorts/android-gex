@@ -364,6 +364,8 @@ const ops = {
       const bytes = await rt.xcRead(name);
       if (!bytes) return { value: { name } };
       const at = (await invoke('k_store_restore_buf', [bytes.length])) >>> 0;
+      if (!at) return { value: { name, size: bytes.length, n: -1 } };
+      try { kernel.memory.grow(0); } catch {}
       new Uint8Array(kernel.memory.buffer).set(bytes, at);
       return { value: { name, size: bytes.length, n: await invoke('k_store_restore', []) } };
     };

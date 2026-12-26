@@ -3215,12 +3215,13 @@ export class Gex {
       console.error(`[gex] load: ${Object.keys(opts.pins ?? {}).length} pins, `
         + `${Object.keys(files).length} files staged, loading the program`);
     }
+    if (opts.fixedRandom && !opts.xcache) this.#shim.exports.gex_set_fixed_random?.(BigInt(opts.fixedRandom));
     const entry = this.#shim.exports.gex_load(ptr, elf.length, ap, argvBlob.length);
     if (entry === 0n) throw new Error('gex: could not load the program');
     // `?xcache=`: the store the last load saved, laid in before anything runs.
     // After `gex_load`, which unpacked the bundle the
     // saved paths are checked against.
-    if (opts.xcache) await this.#xcacheRestore(String(opts.xcache));
+    if (opts.xcache) await this.#xcacheRestore(String(opts.xcache), opts.fixedRandom);
     if (globalThis.GEX_DEBUG_EXIT) {
       console.error(`[gex] load: program at ${entry}, `
         + `${(opts.closure ?? []).length} closure modules to install`);
@@ -4165,21 +4166,48 @@ export class Gex {
   get kernel() { return this.#kernel; }
 
   /** The saved store, into the kernel and checked. */
-  async #xcacheRestore(name) {
+  async #xcacheRestore(name, fixedRandom = undefined) {
     const e = this.#shim.exports;
     const k = this.#kernel;
     if (!k?.k_store_restore_buf || !e.gex_xcache_restore) return;
     k.k_xcache_enable();
+    const ensureRandomSeed = () => {
+      if (!k.k_entropy_fix || !k.k_entropy_seed) return;
+      if (k.k_entropy_seed() !== 0n) return;
+      let seed = fixedRandom ? BigInt(fixedRandom) : 0n;
+      if (seed === 0n) {
+        try {
+          const buf = new BigUint64Array(1);
+          globalThis.crypto?.getRandomValues?.(buf);
+          seed = buf[0];
+        } catch {}
+      }
+      if (seed === 0n) {
+        seed = (BigInt(Date.now()) << 20n) ^ BigInt(Math.floor(Math.random() * 0x100000));
+      }
+      k.k_entropy_fix(seed === 0n ? 1n : seed);
+    };
     const t0 = performance.now();
     const bytes = await xcRead(name);
     if (!bytes) {
+      ensureRandomSeed();
+      e.gex_sync_entropy_pid1?.();
       console.log(`[gex] xcache ${name}: nothing saved`);
       return;
     }
     const t1 = performance.now();
     const at = k.k_store_restore_buf(bytes.length) >>> 0;
+    if (at === 0) {
+      ensureRandomSeed();
+      e.gex_sync_entropy_pid1?.();
+      console.log(`[gex] xcache ${name}: restore buffer OOM (${(bytes.length / 1048576).toFixed(1)} MiB), starting cold`);
+      return;
+    }
+    try { this.#kernelSpec.memory.grow(0); } catch {}
     new Uint8Array(this.#kernelSpec.memory.buffer).set(bytes, at);
     const r = e.gex_xcache_restore();
+    if (r < 0) ensureRandomSeed();
+    e.gex_sync_entropy_pid1?.();
     const t2 = performance.now();
     console.log(`[gex] xcache ${name}: ${(bytes.length / 1048576).toFixed(1)} MiB read in ${Math.round(t1 - t0)} ms, `
       + `restored ${r} modules in ${Math.round(t2 - t1)} ms`);
@@ -4223,6 +4251,7 @@ export class Gex {
   async #xcacheWrite(name, n, t0, delayMs, pid) {
     const k = this.#kernel;
     try {
+      try { this.#kernelSpec.memory.grow(0); } catch {}
       const at = k.k_store_save_ptr() >>> 0;
       const bytes = new Uint8Array(this.#kernelSpec.memory.buffer, at, n).slice();
       k.k_store_save_done();
@@ -4252,7 +4281,11 @@ export class Gex {
       .filter((i) => i.module === 'gex_k' && i.kind === 'function')
       .map((i) => i.name);
     // Some of these return an i64, which JS has to answer with a BigInt.
-    const BIG = new Set(['k_inet_op', 'k_wait', 'k_take_signals', 'k_take_kill_signals', 'k_take_thread_signal', 'k_tty_winsize', 'k_proc_sched_of']);
+    const BIG = new Set([
+      'k_inet_op', 'k_wait', 'k_take_signals', 'k_take_kill_signals',
+      'k_take_thread_signal', 'k_tty_winsize', 'k_proc_sched_of',
+      'k_entropy_seed', 'k_entropy_exec', 'k_entropy_fork', 'k_entropy_proc_key',
+    ]);
     const out = { k_present: () => (k ? 1 : 0) };
     for (const n of NAMES) {
       // Some `gex_k` imports are answered here, not by the kernel (`k_present`

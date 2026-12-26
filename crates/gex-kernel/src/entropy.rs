@@ -117,6 +117,17 @@ pub fn exec(pid: i32, path: &str) {
     });
 }
 
+/// Install a precomputed per-process stream key (from the global browser kernel,
+/// which tracks cross-process per-program run counts across separate Worker shims).
+pub fn set_proc_key(pid: i32, key: u64) {
+    if key == 0 {
+        return;
+    }
+    table(|t| {
+        t.procs.insert(pid, Proc { key, ..Proc::default() });
+    });
+}
+
 /// Process `child` is a fork of `parent`: its stream is its parent's
 /// child's, of this many children. (A process's number is its own until
 /// a fork gives it to another, which is here.)

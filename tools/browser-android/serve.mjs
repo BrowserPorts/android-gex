@@ -283,13 +283,18 @@ if (!OPENGLES_RE.test(baseBootconfig)) {
   throw new Error(`Missing androidboot.opengles.version in ${path.join(ORACLE_DIR, 'bootconfig')}`);
 }
 const browserBootconfig = baseBootconfig.replace(OPENGLES_RE, 'androidboot.opengles.version = "196608"');
-const fstabKeepBytes = fs.readFileSync(path.join(ORACLE_DIR, 'fstab.gex-keep'));
-const baseInitRc = fs.readFileSync(path.join(ORACLE_DIR, 'init.gex.rc'), 'utf8');
+const fstabKeepPath = path.join(ORACLE_DIR, 'fstab.gex-keep');
+const fstabKeepBytes = fs.readFileSync(fstabKeepPath);
+const fstabKeepMtime = Math.trunc(fs.statSync(fstabKeepPath).mtimeMs / 1000);
+const initRcPath = path.join(ORACLE_DIR, 'init.gex.rc');
+const baseInitRc = fs.readFileSync(initRcPath, 'utf8');
+const initRcMtime = Math.trunc(fs.statSync(initRcPath).mtimeMs / 1000);
 const initRcBytes = Buffer.from(
   baseInitRc.replace(/setprop\s+qemu\.sf\.lcd_density\s+\d+/, `setprop qemu.sf.lcd_density ${displayDpi}`),
   'utf8',
 );
 const firststageBytes = fs.readFileSync(FIRSTSTAGE_PATH);
+const firststageMtime = Math.trunc(fs.statSync(FIRSTSTAGE_PATH).mtimeMs / 1000);
 
 // --- Optional gex-modem daemon for radio HAL ---
 let modemProc = null;
@@ -612,15 +617,16 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/boot-config') {
     const payload = JSON.stringify({
       display: { width: displayWidth, height: displayHeight, dpi: displayDpi },
+      manifestEtag: manifest.manifestEtag,
       bootconfig: browserBootconfig,
       partitions: manifest.partitionNames,
       topSymlinks: manifest.topSymlinks,
       topFiles: manifest.topFiles,
       writableDirs: manifest.writableDirs,
       overlays: {
-        '/firststage': { mode: 0o755, b64: firststageBytes.toString('base64') },
-        '/vendor/etc/fstab.ranchu': { mode: 0o644, b64: fstabKeepBytes.toString('base64') },
-        '/init.ranchu.rc': { mode: 0o644, b64: initRcBytes.toString('base64') },
+        '/firststage': { mode: 0o755, mtime: firststageMtime, b64: firststageBytes.toString('base64') },
+        '/vendor/etc/fstab.ranchu': { mode: 0o644, mtime: fstabKeepMtime, b64: fstabKeepBytes.toString('base64') },
+        '/init.ranchu.rc': { mode: 0o644, mtime: initRcMtime, b64: initRcBytes.toString('base64') },
       },
       vports: {
         modem: configuredVports.has('modem'),

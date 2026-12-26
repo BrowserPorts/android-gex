@@ -1618,6 +1618,7 @@ async function handle(msg) {
           t1Fold: msg.t1Fold ?? msg.opts?.t1Fold,
           providers: msg.providers ?? msg.opts?.providers,
           xcache: msg.xcache ?? msg.opts?.xcache,
+          fixedRandom: msg.fixedRandom ?? msg.opts?.fixedRandom,
           wantLibrary,
         },
       );
@@ -1971,7 +1972,9 @@ async function handle(msg) {
     // not wait for it.
     const xcache = msg.xcache ?? msg.opts?.xcache ?? childXcache;
     const xcacheMin = msg.xcacheMin ?? msg.opts?.xcacheMin ?? childXcacheMin;
-    if (!thread && xcache) await gex.xcacheSave?.(xcache, xcacheMin ?? 1 << 20, msg.saveGate, msg.xcacheDelay, childPid ?? msg.pid ?? 1);
+    if (!thread && xcache && !msg.xcacheHostManaged) {
+      await gex.xcacheSave?.(xcache, xcacheMin ?? 1 << 20, msg.saveGate, msg.xcacheDelay, childPid ?? msg.pid ?? 1);
+    }
     // `close` before reporting: it drops the tick channel, a live handle that
     // would otherwise keep a Node Worker up.
     gex.close?.();

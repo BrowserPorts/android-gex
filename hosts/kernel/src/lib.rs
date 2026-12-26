@@ -1353,8 +1353,13 @@ struct XCache {
     /// Modules in the store when it was last saved or restored: a save with
     /// nothing new since writes nothing.
     saved_mods: usize,
+    /// Pending `saved_mods` value committed only after JS confirms write succeeded.
+    pending_saved_mods: usize,
     saving: bool,
     out: Vec<u8>,
+    /// `(ptr_in_kernel_mem, byte_len)` pairs referencing immutable `ModStore::slab`
+    /// slices for zero-copy streaming checkpoints outside the kernel locks.
+    plan: Vec<u32>,
     /// A load's saved bytes.
     inbuf: Vec<u8>,
     /// Restored keys whose file no process has looked at yet: each is checked
@@ -1374,10 +1379,156 @@ fn xcache() -> &'static Mutex<XCache> {
     X.get_or_init(|| Mutex::new(XCache::default()))
 }
 
-const XC_MAGIC: &[u8; 8] = b"GEXXC\x00\x00\x01";
-/// Module bytes a save writes at most; past it, modules go as empty records
-/// (ids stay positions).
-const XC_MAX_BYTES: usize = MOD_BUDGET;
+const XC_MAGIC: &[u8; 8] = b"GEXXC\x00\x00\x02";
+/// Maximum restored (and saved) module bytes as a share of `MOD_BUDGET` (80%):
+/// writer and restore enforce the exact same ceiling so a checkpoint can never
+/// overwrite a valid cache with one that restore will reject.
+const XC_RESTORE_MAX_BYTES: usize = (MOD_BUDGET / 5) * 4;
+const XC_MAX_BYTES: usize = XC_RESTORE_MAX_BYTES;
+
+/// Maximum dispatch slot mark persisted or restored (75% of full dispatch
+/// tables, above the ~50-62% live reclaim threshold while leaving 25% free for
+/// fresh allocations on the next boot). Enforced identically on save & restore.
+fn xc_max_mark() -> u64 {
+    (gex_abi::DISPATCH_TABLES as u64 * slots_per_table() * 3) / 4
+}
+
+/// Count new restorable module bytes added since `x.saved_mods`, ignoring
+/// anonymous / unrestorable modules (e.g. PID 1 binaries with no VFS key) so
+/// warm runs do not needlessly re-save or bloat metadata.
+fn restorable_fresh_bytes(m: &ModStore, x: &XCache) -> usize {
+    let start = x.saved_mods.max(1);
+    if m.mods.len() <= start {
+        return 0;
+    }
+    let min_id = start as u32 + 1;
+    let mut good_keys: BTreeSet<u64> = BTreeSet::new();
+    for (&k, &ix) in &x.keys {
+        if let Some(p) = x.paths.get(ix as usize) {
+            if p.size != u64::MAX {
+                good_keys.insert(k);
+            }
+        }
+    }
+    if good_keys.is_empty() {
+        return 0;
+    }
+    let mut fresh_ids: BTreeSet<u32> = BTreeSet::new();
+    for ((_, key), ids) in &m.by_page {
+        if good_keys.contains(key) {
+            for &id in ids {
+                if id >= min_id {
+                    fresh_ids.insert(id);
+                }
+            }
+        }
+    }
+    for (obj, ids) in &m.by_object {
+        if good_keys.contains(obj) {
+            for &id in ids {
+                if id >= min_id {
+                    fresh_ids.insert(id);
+                }
+            }
+        }
+    }
+    let mut total: usize = 0;
+    for id in fresh_ids {
+        if let Some(sm) = m.mods.get((id as usize).wrapping_sub(1)) {
+            total = total.saturating_add(sm.at.2 as usize);
+        }
+    }
+    total
+}
+
+// ---- Cross-process repeatable entropy table (for xcache .so placement) ----
+
+#[derive(Default)]
+struct EntropyProc {
+    key: u64,
+    forks: u64,
+}
+
+#[derive(Default)]
+struct EntropyState {
+    execs: BTreeMap<String, u64>,
+    procs: BTreeMap<i32, EntropyProc>,
+}
+
+static ENTROPY_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn entropy_state() -> &'static Mutex<EntropyState> {
+    note_panics();
+    static E: OnceLock<Mutex<EntropyState>> = OnceLock::new();
+    E.get_or_init(|| Mutex::new(EntropyState::default()))
+}
+
+const ENTROPY_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn entropy_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn entropy_fnv(path: &str) -> u64 {
+    path.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_fix(seed: u64) {
+    ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
+    let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+    e.execs.clear();
+    e.procs.clear();
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_seed() -> u64 {
+    ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_exec(pid: i32, path: gex_kmem::PAddr, len: u32) -> u64 {
+    let seed = ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed);
+    if seed == 0 {
+        return 0;
+    }
+    let p = path_of_raw(path, len);
+    let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+    let nth = e.execs.entry(p.clone()).or_insert(0);
+    let key = entropy_mix(seed ^ entropy_mix(entropy_fnv(&p) ^ entropy_mix(*nth)));
+    *nth += 1;
+    e.procs.insert(pid, EntropyProc { key, forks: 0 });
+    key
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_fork(parent: i32, child: i32) -> u64 {
+    let seed = ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed);
+    if seed == 0 {
+        return 0;
+    }
+    let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+    let p = e.procs.entry(parent).or_insert_with(|| EntropyProc {
+        key: entropy_mix(seed ^ entropy_mix(parent as u64)),
+        forks: 0,
+    });
+    p.forks += 1;
+    let key = entropy_mix(p.key ^ entropy_mix(p.forks.wrapping_mul(ENTROPY_GOLDEN)));
+    e.procs.insert(child, EntropyProc { key, forks: 0 });
+    key
+}
+
+#[no_mangle]
+pub extern "C" fn k_entropy_proc_key(pid: i32) -> u64 {
+    let seed = ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed);
+    if seed == 0 {
+        return 0;
+    }
+    let e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+    e.procs.get(&pid).map(|p| p.key).unwrap_or(0)
+}
 
 /// Key `key` was computed from `path`, whose file has `size` and `mtime`
 /// (`size` `u64::MAX`: no file to check, so the key is never restored).
@@ -1464,20 +1615,28 @@ pub extern "C" fn k_key_path(key: u64, path: gex_kmem::PAddr, len: u32, size: u6
 
 struct W(Vec<u8>);
 impl W {
-    fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes())
+    fn try_push(&mut self, b: &[u8]) -> Result<(), ()> {
+        self.0.try_reserve(b.len()).map_err(|_| ())?;
+        self.0.extend_from_slice(b);
+        Ok(())
     }
-    fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes())
+    fn u32(&mut self, v: u32) -> Result<(), ()> {
+        self.try_push(&v.to_le_bytes())
     }
-    fn bytes(&mut self, b: &[u8]) {
-        self.u32(b.len() as u32);
-        self.0.extend_from_slice(b)
+    fn u64(&mut self, v: u64) -> Result<(), ()> {
+        self.try_push(&v.to_le_bytes())
+    }
+    fn bytes(&mut self, b: &[u8]) -> Result<(), ()> {
+        self.u32(b.len() as u32)?;
+        self.try_push(b)
     }
 }
 
 struct R<'a>(&'a [u8], usize);
 impl R<'_> {
+    fn rem(&self) -> usize {
+        self.0.len().saturating_sub(self.1)
+    }
     fn take(&mut self, n: usize) -> Option<&[u8]> {
         let b = self.0.get(self.1..self.1.checked_add(n)?)?;
         self.1 += n;
@@ -1491,14 +1650,180 @@ impl R<'_> {
     }
     fn bytes(&mut self) -> Option<Vec<u8>> {
         let n = self.u32()? as usize;
-        Some(self.take(n)?.to_vec())
+        let slice = self.take(n)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).ok()?;
+        v.extend_from_slice(slice);
+        Some(v)
     }
 }
 
-/// Write the store out, if it has grown by `min_bytes` of modules since the
-/// last save or restore; the length (read it at `k_store_save_ptr`, then
-/// `k_store_save_done`), or zero for nothing to write or a save already
-/// under way.
+fn try_vec_cap<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    Some(v)
+}
+
+/// Build format-v2 metadata prefix plus immutable slab `(ptr, len)` copy plan
+/// under the already-acquired locks. Skips unrestorable module bytes (keys whose
+/// path has `size == u64::MAX` or modules referenced by no restorable claim).
+fn serialize_xcache_plan(
+    m: &ModStore,
+    x: &XCache,
+    sl: &BTreeMap<(u64, u64), u32>,
+    pl: &Places,
+) -> Result<(Vec<u8>, Vec<u32>), ()> {
+    // Identify restorable keys and the module IDs they actually reference so
+    // unrestorable modules don't bloat the cache or waste MOD_BUDGET.
+    let mut good_keys: BTreeSet<u64> = BTreeSet::new();
+    for (&k, &ix) in &x.keys {
+        if let Some(p) = x.paths.get(ix as usize) {
+            if p.size != u64::MAX {
+                good_keys.insert(k);
+            }
+        }
+    }
+    let mut wanted_ids: BTreeSet<u32> = BTreeSet::new();
+    for ((_, key), ids) in &m.by_page {
+        if good_keys.contains(key) {
+            wanted_ids.extend(ids.iter().copied());
+        }
+    }
+    for (obj, ids) in &m.by_object {
+        if good_keys.contains(obj) {
+            wanted_ids.extend(ids.iter().copied());
+        }
+    }
+
+    let mut w = W(Vec::new());
+    w.try_push(XC_MAGIC)?;
+    w.u64(ENTROPY_SEED.load(core::sync::atomic::Ordering::Relaxed))?;
+    w.u64(pl.next)?;
+    w.u32(pl.by_obj.len() as u32)?;
+    for (&obj_key, &base) in &pl.by_obj {
+        w.u64(obj_key)?;
+        w.u64(base)?;
+    }
+    w.u32(x.paths.len() as u32)?;
+    for p in &x.paths {
+        w.bytes(p.path.as_bytes())?;
+        w.u64(p.size)?;
+        w.u64(p.mtime as u64)?;
+    }
+    w.u32(x.keys.len() as u32)?;
+    for (k, i) in &x.keys {
+        w.u64(*k)?;
+        w.u32(*i)?;
+    }
+    w.u32(sl.len() as u32)?;
+    for ((page, key), base) in sl.iter() {
+        w.u64(*page)?;
+        w.u64(*key)?;
+        w.u32(*base)?;
+    }
+    w.u64(slot_mark().load(core::sync::atomic::Ordering::SeqCst))?;
+    w.u32((m.mods.len() - 1) as u32)?;
+    let mut plan: Vec<u32> = Vec::new();
+    let mut budget = XC_MAX_BYTES;
+    for (idx, sm) in m.mods[1..].iter().enumerate() {
+        let mod_id = idx as u32 + 2;
+        w.u64(sm.slots)?;
+        w.u32(sm.dirs.len() as u32)?;
+        for (page, base) in &sm.dirs {
+            w.u64(*page)?;
+            w.u32(*base)?;
+        }
+        let wasm = if wanted_ids.contains(&mod_id) { m.bytes(sm) } else { &[] };
+        if !wasm.is_empty() && wasm.len() <= budget {
+            budget -= wasm.len();
+            w.u32(wasm.len() as u32)?;
+            plan.try_reserve(2).map_err(|_| ())?;
+            plan.push(wasm.as_ptr() as u32);
+            plan.push(wasm.len() as u32);
+        } else {
+            w.u32(0)?;
+        }
+    }
+    w.u32(m.by_page.len() as u32)?;
+    for ((page, key), ids) in &m.by_page {
+        w.u64(*page)?;
+        w.u64(*key)?;
+        w.u32(ids.len() as u32)?;
+        for id in ids {
+            w.u32(*id)?;
+        }
+    }
+    w.u32(m.by_object.len() as u32)?;
+    for (obj, ids) in &m.by_object {
+        w.u64(*obj)?;
+        w.u32(ids.len() as u32)?;
+        for id in ids {
+            w.u32(*id)?;
+        }
+    }
+    w.u32(m.translated.len() as u32)?;
+    for obj in &m.translated {
+        w.u64(*obj)?;
+    }
+    Ok((w.0, plan))
+}
+
+/// Non-blocking live checkpoint: acquires locks via `try_lock()`, serializes
+/// only metadata + immutable slab `(ptr, len)` descriptors (never copying 256 MiB
+/// of slab bytes under lock), and leaves `saved_mods` unchanged until JS calls
+/// `k_store_save_commit()` after confirming the write succeeded.
+///
+/// Returns:
+///   > 0 : metadata prefix length in bytes (`k_store_save_ptr()`), plus slab
+///         slice plan at (`k_store_plan_ptr()`, `k_store_plan_len()` u32 pairs)
+///     0 : nothing new since last committed save (`< min_bytes`)
+///    -1 : busy (a kernel lock is held or a save is already underway)
+///    -2 : out of memory (`try_reserve` failed; locks released cleanly)
+///    -3 : slot mark exceeded `xc_max_mark()` (keep existing cache intact)
+#[no_mangle]
+pub extern "C" fn k_store_checkpoint(min_bytes: u32) -> i32 {
+    let Ok(m) = modules().try_lock() else { return -1 };
+    let Ok(mut x) = xcache().try_lock() else { return -1 };
+    if x.saving || m.mods.len() <= x.saved_mods {
+        return if x.saving { -1 } else { 0 };
+    }
+    if slot_mark().load(core::sync::atomic::Ordering::SeqCst) > xc_max_mark() {
+        return -3;
+    }
+    let fresh = restorable_fresh_bytes(&m, &x);
+    if fresh < min_bytes as usize {
+        return 0;
+    }
+    let Ok(sl) = slots().try_lock() else { return -1 };
+    let Ok(pl) = places().try_lock() else { return -1 };
+    let Ok((meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl) else {
+        return -2;
+    };
+    let len = meta.len() as i32;
+    x.pending_saved_mods = m.mods.len();
+    x.saving = true;
+    x.out = meta;
+    x.plan = plan;
+    len
+}
+
+/// How many new restorable module bytes exist in the store since the last committed save.
+#[no_mangle]
+pub extern "C" fn k_store_unsaved_bytes() -> u32 {
+    let Ok(m) = modules().try_lock() else { return 0 };
+    let Ok(x) = xcache().try_lock() else { return 0 };
+    if m.mods.len() <= x.saved_mods {
+        return 0;
+    }
+    if slot_mark().load(core::sync::atomic::Ordering::SeqCst) > xc_max_mark() {
+        return 0;
+    }
+    let fresh = restorable_fresh_bytes(&m, &x);
+    fresh.min(u32::MAX as usize) as u32
+}
+
+/// Write the store out in one contiguous buffer (legacy single-buffer API),
+/// if it has grown by `min_bytes` since the last save or restore.
 #[no_mangle]
 pub extern "C" fn k_store_save(min_bytes: u32) -> u32 {
     let m = modules().lock().unwrap_or_else(|e| e.into_inner());
@@ -1506,97 +1831,84 @@ pub extern "C" fn k_store_save(min_bytes: u32) -> u32 {
     if x.saving || m.mods.len() <= x.saved_mods {
         return 0;
     }
-    let fresh: usize = m.mods[x.saved_mods.max(1)..].iter().map(|sm| sm.at.2 as usize).sum();
+    if slot_mark().load(core::sync::atomic::Ordering::SeqCst) > xc_max_mark() {
+        return 0;
+    }
+    let fresh = restorable_fresh_bytes(&m, &x);
     if fresh < min_bytes as usize {
         return 0;
     }
-    let mut w = W(Vec::with_capacity(m.total.min(XC_MAX_BYTES) + (1 << 20)));
-    w.0.extend_from_slice(XC_MAGIC);
-    w.u32(x.paths.len() as u32);
-    for p in &x.paths {
-        w.bytes(p.path.as_bytes());
-        w.u64(p.size);
-        w.u64(p.mtime as u64);
+    let sl = slots().lock().unwrap_or_else(|e| e.into_inner());
+    let pl = places().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok((mut meta, plan)) = serialize_xcache_plan(&m, &x, &sl, &pl) else {
+        return 0;
+    };
+    let payload_total: usize = plan.chunks_exact(2).map(|c| c[1] as usize).sum();
+    if meta.try_reserve_exact(payload_total).is_err() {
+        return 0;
     }
-    w.u32(x.keys.len() as u32);
-    for (k, i) in &x.keys {
-        w.u64(*k);
-        w.u32(*i);
+    for pair in plan.chunks_exact(2) {
+        let ptr = pair[0] as *const u8;
+        let len = pair[1] as usize;
+        // SAFETY: `pair` points into immutable `m.slab` slices while `m` is locked.
+        meta.extend_from_slice(unsafe { core::slice::from_raw_parts(ptr, len) });
     }
-    {
-        let sl = slots().lock().unwrap_or_else(|e| e.into_inner());
-        w.u32(sl.len() as u32);
-        for ((page, key), base) in sl.iter() {
-            w.u64(*page);
-            w.u64(*key);
-            w.u32(*base);
-        }
-    }
-    w.u64(slot_mark().load(core::sync::atomic::Ordering::SeqCst));
-    w.u32((m.mods.len() - 1) as u32);
-    let mut budget = XC_MAX_BYTES;
-    for sm in &m.mods[1..] {
-        w.u64(sm.slots);
-        w.u32(sm.dirs.len() as u32);
-        for (page, base) in &sm.dirs {
-            w.u64(*page);
-            w.u32(*base);
-        }
-        let wasm = m.bytes(sm);
-        if wasm.len() <= budget {
-            budget -= wasm.len();
-            w.bytes(wasm);
-        } else {
-            w.bytes(&[]);
-        }
-    }
-    w.u32(m.by_page.len() as u32);
-    for ((page, key), ids) in &m.by_page {
-        w.u64(*page);
-        w.u64(*key);
-        w.u32(ids.len() as u32);
-        for id in ids {
-            w.u32(*id);
-        }
-    }
-    w.u32(m.by_object.len() as u32);
-    for (obj, ids) in &m.by_object {
-        w.u64(*obj);
-        w.u32(ids.len() as u32);
-        for id in ids {
-            w.u32(*id);
-        }
-    }
-    w.u32(m.translated.len() as u32);
-    for obj in &m.translated {
-        w.u64(*obj);
-    }
+    x.pending_saved_mods = m.mods.len();
     x.saved_mods = m.mods.len();
     x.saving = true;
-    x.out = w.0;
+    x.out = meta;
+    x.plan.clear();
     x.out.len() as u32
 }
 
-/// Where the bytes `k_store_save` wrote are, in this memory.
+/// Where the bytes `k_store_save` / `k_store_checkpoint` wrote are, in this memory.
 #[no_mangle]
 pub extern "C" fn k_store_save_ptr() -> u32 {
     xcache().lock().unwrap_or_else(|e| e.into_inner()).out.as_ptr() as u32
 }
 
-/// The host has them.
+/// Where the checkpoint slab slice plan `[ptr0, len0, ...]` (`u32` words) is.
+#[no_mangle]
+pub extern "C" fn k_store_plan_ptr() -> u32 {
+    xcache().lock().unwrap_or_else(|e| e.into_inner()).plan.as_ptr() as u32
+}
+
+/// Number of `u32` words (`2 * num_slices`) in the checkpoint slab slice plan.
+#[no_mangle]
+pub extern "C" fn k_store_plan_len() -> u32 {
+    xcache().lock().unwrap_or_else(|e| e.into_inner()).plan.len() as u32
+}
+
+/// Commit `saved_mods` after JS confirms the checkpoint write succeeded.
+#[no_mangle]
+pub extern "C" fn k_store_save_commit() {
+    let mut x = xcache().lock().unwrap_or_else(|e| e.into_inner());
+    if x.pending_saved_mods > x.saved_mods {
+        x.saved_mods = x.pending_saved_mods;
+    }
+}
+
+/// The host has finished with the save/checkpoint buffers (whether write succeeded or failed).
 #[no_mangle]
 pub extern "C" fn k_store_save_done() {
     let mut x = xcache().lock().unwrap_or_else(|e| e.into_inner());
     x.out = Vec::new();
+    x.plan = Vec::new();
     x.saving = false;
 }
 
 /// Room for a load's saved bytes, in this memory: the host copies them to the
 /// address returned, then the first process restores (`k_store_restore`).
+/// Returns 0 on allocation failure instead of trapping.
 #[no_mangle]
 pub extern "C" fn k_store_restore_buf(len: u32) -> u32 {
     let mut x = xcache().lock().unwrap_or_else(|e| e.into_inner());
-    x.inbuf = vec![0u8; len as usize];
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len as usize).is_err() {
+        return 0;
+    }
+    buf.resize(len as usize, 0);
+    x.inbuf = buf;
     x.inbuf.as_ptr() as u32
 }
 
@@ -1614,11 +1926,11 @@ pub extern "C" fn k_xcache_on() -> u32 {
     (x.enabled || x.restored) as u32
 }
 
-/// Lay the saved store in: slot map, mark, modules, claims, every key pending
-/// its file's check (`k_key_path`). Only into an empty store with nothing
-/// allocated, once. Returns the modules restored with bytes, or negative: -1
-/// not a cache, -2 too late (something is in the store or the slot map, or a
-/// slot was handed out), -3 restored before.
+/// Lay the saved store in: entropy seed, shared placement map, slot map, mark,
+/// modules, claims, every key pending its file's check (`k_key_path`). Only into
+/// an empty store with nothing allocated, once. Returns the modules restored with
+/// bytes, or negative: -1 corrupt/invalid cache, -2 too late, -3 restored before,
+/// -4 discarded because restored mark or byte budget exceeded safety ceiling.
 #[no_mangle]
 pub extern "C" fn k_store_restore() -> i32 {
     let mut m = modules().lock().unwrap_or_else(|e| e.into_inner());
@@ -1630,26 +1942,45 @@ pub extern "C" fn k_store_restore() -> i32 {
     if m.mods.len() > 1 || !sl.is_empty() || slot_mark().load(core::sync::atomic::Ordering::SeqCst) != RUNTIME_SLOT_BASE {
         return -2;
     }
+    let mut pl = places().lock().unwrap_or_else(|e| e.into_inner());
     x.restored = true;
     let inbuf = std::mem::take(&mut x.inbuf);
     let mut r = R(&inbuf, 0);
+    let mut reject_code: i32 = -1;
     let res = (|| -> Option<i32> {
         if r.take(8)? != XC_MAGIC {
             return None;
         }
-        let n = r.u32()?;
-        let mut in_paths = Vec::with_capacity(n as usize);
+        let seed = r.u64()?;
+        let places_next = r.u64()?;
+        let nplaces = r.u32()? as usize;
+        if nplaces > r.rem() / 16 {
+            return None;
+        }
+        let mut restored_places = BTreeMap::new();
+        for _ in 0..nplaces {
+            let obj_key = r.u64()?;
+            let base = r.u64()?;
+            restored_places.insert(obj_key, base);
+        }
+        let n = r.u32()? as usize;
+        if n > r.rem() / 20 {
+            return None;
+        }
+        let mut in_paths = try_vec_cap(n)?;
         for _ in 0..n {
             let path = String::from_utf8(r.bytes()?).ok()?;
             let size = r.u64()?;
             let mtime = r.u64()? as i64;
             in_paths.push(XPath { path, size, mtime });
         }
-        // Every key with a file to check (keys saved without one are left
-        // out), pending that check.
+        let nkeys = r.u32()? as usize;
+        if nkeys > r.rem() / 12 {
+            return None;
+        }
         let mut good: BTreeSet<u64> = BTreeSet::new();
         let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
-        for _ in 0..r.u32()? {
+        for _ in 0..nkeys {
             let k = r.u64()?;
             let i = r.u32()?;
             let p = in_paths.get(i as usize)?;
@@ -1670,7 +2001,11 @@ pub extern "C" fn k_store_restore() -> i32 {
             x.keys.insert(k, ix);
             x.pending.insert(k);
         }
-        for _ in 0..r.u32()? {
+        let nslots = r.u32()? as usize;
+        if nslots > r.rem() / 20 {
+            return None;
+        }
+        for _ in 0..nslots {
             let page = r.u64()?;
             let key = r.u64()?;
             let base = r.u32()?;
@@ -1679,31 +2014,46 @@ pub extern "C" fn k_store_restore() -> i32 {
             }
         }
         let mark = r.u64()?;
-        // Read the modules, then keep the bytes only of those a kept claim names.
-        let nm = r.u32()?;
-        let mut mods = Vec::with_capacity(nm as usize);
+        if mark < RUNTIME_SLOT_BASE || mark > xc_max_mark() {
+            reject_code = -4;
+            return None;
+        }
+        let nm = r.u32()? as usize;
+        if nm > r.rem() / 16 {
+            return None;
+        }
+        let mut mods = try_vec_cap(nm)?;
+        let mut total_payload: usize = 0;
         for _ in 0..nm {
             let slots = r.u64()?;
-            let nd = r.u32()?;
-            let mut dirs = Vec::with_capacity(nd as usize);
+            let nd = r.u32()? as usize;
+            if nd > r.rem() / 12 {
+                return None;
+            }
+            let mut dirs = try_vec_cap(nd)?;
             for _ in 0..nd {
                 let page = r.u64()?;
                 let base = r.u32()?;
                 dirs.push((page, base));
             }
-            // Where its bytes are in the saved file, copied into the slab below.
             let n = r.u32()? as usize;
-            let at = r.1;
-            r.take(n)?;
-            mods.push((slots, dirs, at, n));
+            total_payload = total_payload.checked_add(n)?;
+            mods.push((slots, dirs, n));
+        }
+        let nbp = r.u32()? as usize;
+        if nbp > r.rem() / 20 {
+            return None;
         }
         let mut wanted: BTreeSet<u32> = BTreeSet::new();
         let mut by_page = BTreeMap::new();
-        for _ in 0..r.u32()? {
+        for _ in 0..nbp {
             let page = r.u64()?;
             let key = r.u64()?;
-            let k = r.u32()?;
-            let mut ids = Vec::with_capacity(k as usize);
+            let k = r.u32()? as usize;
+            if k > r.rem() / 4 {
+                return None;
+            }
+            let mut ids = try_vec_cap(k)?;
             for _ in 0..k {
                 ids.push(r.u32()?);
             }
@@ -1712,11 +2062,18 @@ pub extern "C" fn k_store_restore() -> i32 {
                 by_page.insert((page, key), ids);
             }
         }
+        let nbo = r.u32()? as usize;
+        if nbo > r.rem() / 12 {
+            return None;
+        }
         let mut by_object = BTreeMap::new();
-        for _ in 0..r.u32()? {
+        for _ in 0..nbo {
             let obj = r.u64()?;
-            let k = r.u32()?;
-            let mut ids = Vec::with_capacity(k as usize);
+            let k = r.u32()? as usize;
+            if k > r.rem() / 4 {
+                return None;
+            }
+            let mut ids = try_vec_cap(k)?;
             for _ in 0..k {
                 ids.push(r.u32()?);
             }
@@ -1725,21 +2082,38 @@ pub extern "C" fn k_store_restore() -> i32 {
                 by_object.insert(obj, ids);
             }
         }
+        let nt = r.u32()? as usize;
+        if nt > r.rem() / 8 {
+            return None;
+        }
         let mut translated = BTreeSet::new();
-        for _ in 0..r.u32()? {
+        for _ in 0..nt {
             let obj = r.u64()?;
             if good.contains(&obj) {
                 translated.insert(obj);
             }
         }
+        // Raw concatenated module payloads immediately follow the metadata section.
+        if r.rem() != total_payload {
+            return None;
+        }
+        let mut kept_bytes: usize = 0;
+        for (i, (_, _, n)) in mods.iter().enumerate() {
+            if *n > 0 && wanted.contains(&(i as u32 + 2)) {
+                kept_bytes = kept_bytes.checked_add(*n)?;
+            }
+        }
+        if kept_bytes > XC_RESTORE_MAX_BYTES {
+            reject_code = -4;
+            return None;
+        }
         let mut kept = 0;
-        for (i, (slots, dirs, at, n)) in mods.into_iter().enumerate() {
-            // Store ids are one past the index (index zero is "none"); a module
-            // no kept claim names comes back without bytes.
+        for (i, (slots, dirs, n)) in mods.into_iter().enumerate() {
+            let payload = r.take(n)?;
             let mut sm = SharedModule { at: (u32::MAX, 0, 0), slots, dirs };
             if n > 0 && wanted.contains(&(i as u32 + 2)) && m.total + n <= MOD_BUDGET {
                 let (c, off) = m.reserve(n);
-                m.slab[c as usize][off as usize..off as usize + n].copy_from_slice(&inbuf[at..at + n]);
+                m.slab[c as usize][off as usize..off as usize + n].copy_from_slice(payload);
                 sm.at = (c, off, n as u32);
                 m.total += n;
                 kept += 1;
@@ -1749,10 +2123,20 @@ pub extern "C" fn k_store_restore() -> i32 {
         m.by_page = by_page;
         m.by_object = by_object;
         m.translated = translated;
+        if places_next >= PLACE_BOTTOM && places_next <= PLACE_TOP {
+            pl.next = pl.next.max(places_next);
+            for (obj_key, base) in restored_places {
+                // Pre-existing pins (`gex_pin_object` / `k_place_set`) win.
+                pl.by_obj.entry(obj_key).or_insert(base);
+            }
+        }
+        if seed != 0 {
+            ENTROPY_SEED.store(seed, core::sync::atomic::Ordering::Relaxed);
+            let mut e = entropy_state().lock().unwrap_or_else(|x| x.into_inner());
+            e.execs.clear();
+            e.procs.clear();
+        }
         slot_mark().fetch_max(mark, core::sync::atomic::Ordering::SeqCst);
-        // What the saved run handed out, as ranges no process holds yet, a
-        // dispatch table's share at a time, older than anything this load
-        // hands out: taken back first if this load runs short.
         {
             let mut rg = slot_ranges().lock().unwrap_or_else(|e| e.into_inner());
             let per = slots_per_table();
@@ -1766,10 +2150,11 @@ pub extern "C" fn k_store_restore() -> i32 {
         Some(kept)
     })();
     x.saved_mods = m.mods.len();
+    x.pending_saved_mods = m.mods.len();
     match res {
         Some(k) => k,
         None => {
-            // A torn file: start empty rather than half-restored.
+            // A torn, corrupt, or over-budget cache: start empty cleanly.
             m.mods.truncate(1);
             m.slab.clear();
             m.by_page.clear();
@@ -1782,7 +2167,8 @@ pub extern "C" fn k_store_restore() -> i32 {
             x.path_ix.clear();
             x.pending.clear();
             x.saved_mods = 1;
-            -1
+            x.pending_saved_mods = 1;
+            reject_code
         }
     }
 }

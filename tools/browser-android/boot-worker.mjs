@@ -9,6 +9,7 @@ import { helperStackTop, kernelThread, lazyFetch, processMemories, spareMemories
 import { blockIo } from '../../hosts/browser/js/blocks.mjs';
 import { pageFs, setPageFs } from '../../hosts/browser/js/page-fs.mjs';
 import { createWsVportConnector, makeVportChannel, serveVports, VPORT_BLUETOOTH, VPORT_MODEM } from '../../hosts/browser/js/vport-bridge.mjs';
+import { xcCacheName, xcPrune } from '../../hosts/browser/js/xcache.mjs';
 
 function base64ToU8(b64) {
   const bin = atob(b64);
@@ -60,6 +61,15 @@ async function buildWorkerBlobGraph(entryUrl) {
 }
 
 let host = null;
+let hostKExp = null;
+let activeXcacheName = '';
+let xcacheTimer = null;
+let xcacheInFlight = false;
+let xcachePruned = false;
+let xcacheLastSavedBytes = 0;
+let xcacheDisabled = false;
+let xcacheBackoffMs = 15000;
+let xcacheNextAt = 0;
 let vportServer = null;
 let statsTimer = null;
 const stdinQueue = [];
@@ -90,9 +100,23 @@ self.onmessage = async (ev) => {
   }
   if (msg?.kind === 'stop') {
     if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+    if (xcacheTimer) { clearInterval(xcacheTimer); xcacheTimer = null; }
+    if (host && hostKExp && activeXcacheName && !xcacheInFlight && !xcacheDisabled) {
+      xcacheInFlight = true;
+      try {
+        await Promise.race([
+          host.xcacheCheckpoint(hostKExp, { name: activeXcacheName, minBytes: 2 << 20, label: 'stop' }),
+          new Promise((r) => setTimeout(r, 5000)),
+        ]);
+      } catch {} finally {
+        xcacheInFlight = false;
+      }
+    }
     try { await host?.stop(); } catch {}
     try { vportServer?.stop(); } catch {}
     host = null;
+    hostKExp = null;
+    activeXcacheName = '';
     vportServer = null;
     emit('stopped');
     self.close();
@@ -154,6 +178,7 @@ self.onmessage = async (ev) => {
       },
     });
     const kExp = kInst.exports;
+    hostKExp = kExp;
     kernelThread(kExp, helperStackTop(kExp, 'hostFwd'));
     const enc = new TextEncoder();
     for (const [gpath, id, ro] of pageFsMounts) {
@@ -206,10 +231,36 @@ self.onmessage = async (ev) => {
       if (!insidePart) {
         files[gp] = bytes;
         modes[gp] = info.mode ?? 0o644;
-        mtimes[gp] = Math.trunc(Date.now() / 1000);
+        mtimes[gp] = typeof info.mtime === 'number' ? info.mtime : Math.trunc(Date.now() / 1000);
       }
     }
     if (!elf) throw new Error('Missing /firststage binary in /api/boot-config');
+
+    // Deterministic, auto-invalidating OPFS xcache key derived from actual
+    // runtime emission options (disabled if manifestEtag is absent or opted out).
+    const XCACHE_PREFIX = 'android17-';
+    const xcacheSwitches = [
+      `m64=${globalThis.GEX_MEM64 ? 1 : 0}`,
+      `big64=${globalThis.GEX_BIG64 ? 1 : 0}`,
+      'ng=1',
+      'dense=1',
+      `fjit=${msg.fjit ?? 0}`,
+    ].join(':');
+    activeXcacheName = (msg.xcache !== false && bootConfig.manifestEtag)
+      ? xcCacheName({
+          prefix: XCACHE_PREFIX,
+          manifestEtag: bootConfig.manifestEtag,
+          kernelBytes,
+          shimBytes,
+          seedBytes,
+          switches: xcacheSwitches,
+        })
+      : '';
+    xcachePruned = false;
+    xcacheLastSavedBytes = 0;
+    xcacheDisabled = false;
+    xcacheBackoffMs = 15000;
+    xcacheNextAt = 0;
 
     const workerRealUrl = new URL('../../hosts/browser/js/worker.mjs', import.meta.url).href;
     let workerBlobUrl = workerRealUrl;
@@ -242,6 +293,8 @@ self.onmessage = async (ev) => {
         mem64HardMax,
         mem64SpawnTimeoutMs: 60000,
         unitCache: 1,
+        xcache: activeXcacheName || undefined,
+        xcacheHostManaged: activeXcacheName ? true : undefined,
         gfxstreamChannel,
         vportChannel,
         vportMask: vportMask || undefined,
@@ -304,6 +357,43 @@ self.onmessage = async (ev) => {
       });
     }, 1000);
 
+    if (activeXcacheName && hostKExp?.k_store_unsaved_bytes) {
+      xcacheTimer = setInterval(async () => {
+        if (!host || !hostKExp || !activeXcacheName || xcacheInFlight || xcacheDisabled) return;
+        if (Date.now() < xcacheNextAt) return;
+        const unsaved = hostKExp.k_store_unsaved_bytes() >>> 0;
+        const threshold = Math.max(8 << 20, Math.floor(xcacheLastSavedBytes * 0.25));
+        if (unsaved < threshold) return;
+        xcacheInFlight = true;
+        try {
+          const res = await host.xcacheCheckpoint(hostKExp, {
+            name: activeXcacheName,
+            minBytes: threshold,
+            label: 'growth',
+          });
+          if (res?.saved) {
+            xcacheLastSavedBytes = res.bytes;
+            xcacheBackoffMs = 15000;
+            xcacheNextAt = 0;
+            if (!xcachePruned) {
+              xcachePruned = true;
+              xcPrune(XCACHE_PREFIX, activeXcacheName).catch(() => {});
+            }
+          } else if (res?.reason === 'over_mark_limit') {
+            xcacheDisabled = true;
+          } else if (res?.reason === 'error' || res?.reason === 'oom') {
+            xcacheBackoffMs = Math.min(600_000, xcacheBackoffMs * 4);
+            xcacheNextAt = Date.now() + xcacheBackoffMs;
+          }
+        } catch {
+          xcacheBackoffMs = Math.min(600_000, xcacheBackoffMs * 4);
+          xcacheNextAt = Date.now() + xcacheBackoffMs;
+        } finally {
+          xcacheInFlight = false;
+        }
+      }, 15000);
+    }
+
     emit('phase', { phase: 'booting', detail: 'Starting Android 17 PID 1 (/firststage)...' });
 
     const status = await host.start({
@@ -326,5 +416,6 @@ self.onmessage = async (ev) => {
     emit('error', { message: String(e?.stack ?? e) });
   } finally {
     if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+    if (xcacheTimer) { clearInterval(xcacheTimer); xcacheTimer = null; }
   }
 };

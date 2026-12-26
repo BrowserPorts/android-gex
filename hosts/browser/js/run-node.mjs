@@ -60,6 +60,7 @@ import { makeGlChannel, serveGl } from './gl-bridge.mjs';
 import { makeGfxstreamChannel, serveGfxstream, waitGfxstreamIdle } from './gfxstream-bridge.mjs';
 import { serveGfxstreamWorker } from './gfxstream-host.mjs';
 import { makeVportChannel, serveVports, VPORT_BLUETOOTH, VPORT_MODEM } from './vport-bridge.mjs';
+import { xcCacheName, xcPrune } from './xcache.mjs';
 
 /** GEX_PAGE_HOSTS's `name=DIR_OR_URL,...` as page-host.mjs's `pageHosts`,
  *  a directory against this one. */
@@ -364,13 +365,15 @@ const shimWasm = readFileSync(
 // Optional -- a single-process run needs none of it, but a program that forks
 // gets as far as the fork and no further without it.
 let kernel = null;
+let kernelWasmBytes = null;
 try {
   const path = new URL(
     SHARED ? `gex_kernel${SHIM_INFIX}.wasm` : `gex_kernel${ARCH_INFIX}.plain.wasm`,
     PUB,
   );
+  kernelWasmBytes = readFileSync(path);
   kernel = {
-    module: await WebAssembly.compile(readFileSync(path)),
+    module: await WebAssembly.compile(kernelWasmBytes),
     // Four gigabytes, all a wasm32 memory can be. The rootfs lives here (the
     // filesystem belongs to the kernel), so this ceiling is the largest rootfs
     // a run can have -- at one gigabyte a full Debian arm64 image did not
@@ -1009,6 +1012,7 @@ if (process.env.GEX_EMULATOR_HOST === '1') {
 // writable host bind mounts (/gexlog, /gexdata) work without copying into wasm.
 let pageFsHost = null;
 const pageFsMounts = [];
+let hostKExp = null;
 if ((sysroot || bindDirs.length > 0) && kernel) {
   pageFsHost = new PageFsHost(null, { shared: SHARED });
   setPageFs(pageFsHost.control);
@@ -1336,6 +1340,7 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
     },
   });
   const kExp = kInst.exports;
+  hostKExp = kExp;
   kernelThread(kExp, helperStackTop(kExp, 'hostFwd'));
   const enc = new TextEncoder();
   const sptr = MEM64 ? 0n : 0;
@@ -1345,6 +1350,22 @@ if ((sysroot || bindDirs.length > 0) && kernel) {
     if (ro && kExp.k_pagefs_mount_ro) kExp.k_pagefs_mount_ro(sptr, b.length, id);
     else kExp.k_pagefs_mount(sptr, b.length, id);
   }
+}
+if (!hostKExp && kernel && process.env.GEX_XCACHE_CHECKPOINT === '1' && process.env.GEX_XCACHE) {
+  const scratch = new WebAssembly.Memory(MEM64
+    ? { address: 'i64', initial: 1n, maximum: 1n, shared: SHARED }
+    : { initial: 1, maximum: 1, shared: SHARED });
+  const kInst = new WebAssembly.Instance(kernel.module, {
+    env: {
+      memory: kernel.memory,
+      ...processMemories(scratch, MEM64, kernel.spare),
+      lazy_fetch: lazyFetch(kernel.memory),
+      block_io: blockIo(kernel.memory),
+      page_fs: pageFs(kernel.memory),
+    },
+  });
+  hostKExp = kInst.exports;
+  kernelThread(hostKExp, helperStackTop(hostKExp, 'hostFwd'));
 }
 
 const workerOptions = (() => {
@@ -1377,6 +1398,23 @@ const workerOptions = (() => {
     opts.resourceLimits = limits;
   }
   return Object.keys(opts).length > 0 ? opts : undefined;
+})();
+
+const resolvedXcacheName = (() => {
+  const raw = process.env.GEX_XCACHE;
+  if (!raw) return undefined;
+  if (process.env.GEX_XCACHE_CHECKPOINT === '1' && process.env.GEX_XCACHE_RAW !== '1') {
+    const sw = `m64=${MEM64 ? 1 : 0}:big64=${process.env.GEX_BIG64 === '1' ? 1 : 0}:fjit=${process.env.GEX_FJIT || 0}:ng=${process.env.GEX_NULL_GUARD || 0}:dense=${process.env.GEX_DENSE === '0' ? 0 : 1}`;
+    return xcCacheName({
+      prefix: `${raw}-`,
+      manifestEtag: sysroot || '',
+      kernelBytes: kernelWasmBytes,
+      shimBytes: shimWasm,
+      seedBytes: guestWasm,
+      switches: sw,
+    });
+  }
+  return raw;
 })();
 
 const host = new ProcessHost({
@@ -1468,8 +1506,13 @@ const host = new ProcessHost({
     // translated on a helper Worker (inline), as the page's `?fjit=`.
     fjit: process.env.GEX_FJIT ? ({ hot: 3, hotsync: 5 }[process.env.GEX_FJIT] ?? (Number(process.env.GEX_FJIT) || 1)) : undefined,
     // GEX_XCACHE=name (with GEX_XCACHE_DIR): the translation cache across
-    // runs, saved under that name.
-    xcache: process.env.GEX_XCACHE || undefined,
+    // runs, saved under that name (fingerprinted by kernel/shim/seed/switches
+    // when GEX_XCACHE_CHECKPOINT=1 unless GEX_XCACHE_RAW=1).
+    xcache: resolvedXcacheName,
+    // GEX_XCACHE_CHECKPOINT=1: host owns debounced growth checkpoints instead of per-exit saves.
+    xcacheHostManaged: process.env.GEX_XCACHE_CHECKPOINT === '1' ? true : undefined,
+    // GEX_FIXED_RANDOM=seed: repeatable per-program/per-fork entropy.
+    fixedRandom: process.env.GEX_FIXED_RANDOM ? Number(process.env.GEX_FIXED_RANDOM) : undefined,
     // GEX_XCACHE_MIN=bytes: save when the store grew by this much (default 1 MiB).
     xcacheMin: process.env.GEX_XCACHE_MIN ? Number(process.env.GEX_XCACHE_MIN) : undefined,
     // GEX_XCACHE_DELAY_MS=ms: each save waits this long before it writes (tests: a slow disk).
@@ -2455,6 +2498,77 @@ try {
     }, SNAP_AFTER_MS);
     snapAfterTimer.unref?.();
   }
+  let xcCpTimer = null;
+  let xcCpInFlight = false;
+  let xcCpLastSaved = 0;
+  let xcCpPruned = false;
+  let xcCpDisabled = false;
+  let xcCpBackoffMs = 15000;
+  let xcCpNextAt = 0;
+  let sigShuttingDown = false;
+  const activeXcName = resolvedXcacheName;
+  const activeXcPrefix = process.env.GEX_XCACHE ? `${process.env.GEX_XCACHE}-` : '';
+  const runFinalXcacheCheckpoint = async (label) => {
+    if (!hostKExp || !activeXcName || process.env.GEX_XCACHE_CHECKPOINT !== '1' || xcCpInFlight || xcCpDisabled) return;
+    xcCpInFlight = true;
+    try {
+      const minB = process.env.GEX_XCACHE_MIN ? Number(process.env.GEX_XCACHE_MIN) : (2 << 20);
+      const res = await Promise.race([
+        host.xcacheCheckpoint(hostKExp, { name: activeXcName, minBytes: minB, label }),
+        new Promise((r) => setTimeout(() => r(null), 8000)),
+      ]);
+      if (res?.saved && !xcCpPruned && activeXcPrefix && activeXcName.startsWith(activeXcPrefix)) {
+        xcCpPruned = true;
+        xcPrune(activeXcPrefix, activeXcName).catch(() => {});
+      }
+    } catch {} finally {
+      xcCpInFlight = false;
+    }
+  };
+  const onTermSignal = async (sig) => {
+    if (sigShuttingDown) return;
+    sigShuttingDown = true;
+    if (xcCpTimer) { clearInterval(xcCpTimer); xcCpTimer = null; }
+    await runFinalXcacheCheckpoint(sig);
+    try { await host.stop(); } catch {}
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  if (process.env.GEX_XCACHE_CHECKPOINT === '1' && activeXcName && hostKExp?.k_store_unsaved_bytes) {
+    process.on('SIGINT', onTermSignal);
+    process.on('SIGTERM', onTermSignal);
+    xcCpTimer = setInterval(async () => {
+      if (xcCpInFlight || sigShuttingDown || xcCpDisabled) return;
+      if (Date.now() < xcCpNextAt) return;
+      const unsaved = hostKExp.k_store_unsaved_bytes() >>> 0;
+      const baseMin = process.env.GEX_XCACHE_MIN ? Number(process.env.GEX_XCACHE_MIN) : (8 << 20);
+      const threshold = Math.max(baseMin, Math.floor(xcCpLastSaved * 0.25));
+      if (unsaved < threshold) return;
+      xcCpInFlight = true;
+      try {
+        const res = await host.xcacheCheckpoint(hostKExp, { name: activeXcName, minBytes: threshold, label: 'growth' });
+        if (res?.saved) {
+          xcCpLastSaved = res.bytes;
+          xcCpBackoffMs = 15000;
+          xcCpNextAt = 0;
+          if (!xcCpPruned && activeXcPrefix && activeXcName.startsWith(activeXcPrefix)) {
+            xcCpPruned = true;
+            xcPrune(activeXcPrefix, activeXcName).catch(() => {});
+          }
+        } else if (res?.reason === 'over_mark_limit') {
+          xcCpDisabled = true;
+        } else if (res?.reason === 'error' || res?.reason === 'oom') {
+          xcCpBackoffMs = Math.min(600_000, xcCpBackoffMs * 4);
+          xcCpNextAt = Date.now() + xcCpBackoffMs;
+        }
+      } catch {
+        xcCpBackoffMs = Math.min(600_000, xcCpBackoffMs * 4);
+        xcCpNextAt = Date.now() + xcCpBackoffMs;
+      } finally {
+        xcCpInFlight = false;
+      }
+    }, 15000);
+    xcCpTimer.unref?.();
+  }
   status = await Promise.race([
     host.start({
       elf,
@@ -2499,6 +2613,10 @@ try {
     }),
     gfxDeadPromise,
   ]);
+  if (xcCpTimer) { clearInterval(xcCpTimer); xcCpTimer = null; }
+  process.off('SIGINT', onTermSignal);
+  process.off('SIGTERM', onTermSignal);
+  await runFinalXcacheCheckpoint('exit');
   }
 } catch (e) {
   process.stderr.write(`gex: ${e?.message ?? e}\n`);

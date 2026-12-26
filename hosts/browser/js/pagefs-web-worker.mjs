@@ -695,7 +695,7 @@ self.onmessage = async (ev) => {
             partOverlays.set(gp.slice(gpath.length), {
               bytes: base64ToU8(info.b64),
               mode: info.mode ?? 0o644,
-              mtimeMs: Date.now(),
+              mtimeMs: typeof info.mtime === 'number' ? info.mtime * 1000 : Date.now(),
               ino: nextOverlayIno++,
             });
           }
