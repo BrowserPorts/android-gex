@@ -1404,7 +1404,16 @@ const resolvedXcacheName = (() => {
   const raw = process.env.GEX_XCACHE;
   if (!raw) return undefined;
   if (process.env.GEX_XCACHE_CHECKPOINT === '1' && process.env.GEX_XCACHE_RAW !== '1') {
-    const sw = `m64=${MEM64 ? 1 : 0}:big64=${process.env.GEX_BIG64 === '1' ? 1 : 0}:fjit=${process.env.GEX_FJIT || 0}:ng=${process.env.GEX_NULL_GUARD || 0}:dense=${process.env.GEX_DENSE === '0' ? 0 : 1}`;
+    const sw = [
+      `m64=${MEM64 ? 1 : 0}`,
+      `big64=${process.env.GEX_BIG64 === '1' ? 1 : 0}`,
+      `fjit=${process.env.GEX_FJIT || 0}`,
+      `ng=${process.env.GEX_NULL_GUARD || 0}`,
+      `dense=${process.env.GEX_DENSE === '0' ? 0 : 1}`,
+      `cgen=${cgenMode}`,
+      `elfu=${process.env.GEX_ELF_UNITS || ''}`,
+      `cgenc=${process.env.GEX_CGEN_CACHE || ''}`,
+    ].join(':');
     return xcCacheName({
       prefix: `${raw}-`,
       manifestEtag: sysroot || '',
@@ -2511,17 +2520,22 @@ try {
   const runFinalXcacheCheckpoint = async (label) => {
     if (!hostKExp || !activeXcName || process.env.GEX_XCACHE_CHECKPOINT !== '1' || xcCpInFlight || xcCpDisabled) return;
     xcCpInFlight = true;
+    let cpTimer = null;
     try {
       const minB = process.env.GEX_XCACHE_MIN ? Number(process.env.GEX_XCACHE_MIN) : (2 << 20);
       const res = await Promise.race([
         host.xcacheCheckpoint(hostKExp, { name: activeXcName, minBytes: minB, label }),
-        new Promise((r) => setTimeout(() => r(null), 8000)),
+        new Promise((r) => {
+          cpTimer = setTimeout(() => r(null), 8000);
+          cpTimer.unref?.();
+        }),
       ]);
       if (res?.saved && !xcCpPruned && activeXcPrefix && activeXcName.startsWith(activeXcPrefix)) {
         xcCpPruned = true;
         xcPrune(activeXcPrefix, activeXcName).catch(() => {});
       }
     } catch {} finally {
+      if (cpTimer) clearTimeout(cpTimer);
       xcCpInFlight = false;
     }
   };

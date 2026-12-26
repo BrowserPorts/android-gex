@@ -51,7 +51,14 @@ const RELAY_MIN_BYTES = 256 * 1024;
 /** Minimum size for page-wide translated unit (`u:`) sharing: V8's
  *  process-wide NativeModuleCache deduplicates smaller zero-base units across
  *  all Workers, so the host relay only holds large units to skip decode CPU. */
-const UNIT_RELAY_MIN_BYTES = 256 * 1024;
+function unitRelayMinBytes() {
+  const raw = globalThis.GEX_UNIT_RELAY_MIN_KB ?? globalThis.process?.env?.GEX_UNIT_RELAY_MIN_KB;
+  if (raw !== undefined && raw !== '') {
+    const kb = Number(raw);
+    if (Number.isFinite(kb) && kb >= 0) return Math.floor(kb * 1024);
+  }
+  return 256 * 1024;
+}
 /** Byte size encoded in a translated unit key (`u:<len>:<hi>:<lo>`), or 0. */
 const MEM_AUDIT_ON = globalThis.process?.env?.GEX_MEM_AUDIT === '1';
 function unitKeyBytes(key) {
@@ -61,7 +68,7 @@ function unitKeyBytes(key) {
 /** Whether a compiled module key should be cached/relayed through the host. */
 function shouldRelayModule(key, bytes) {
   const k = String(key);
-  const min = k.startsWith('u:') ? UNIT_RELAY_MIN_BYTES : RELAY_MIN_BYTES;
+  const min = k.startsWith('u:') ? unitRelayMinBytes() : RELAY_MIN_BYTES;
   return bytes >= min || /^(wasm|cgen|cold|late|plan):/.test(k);
 }
 /** Pack a `Map<denseBase, { base, span, sharedOff, need }>` into a compact
@@ -12387,7 +12394,7 @@ export class Gex {
     if (!ukey || this.#sharedModules.has(ukey)) return;
     const bytes = unitKeyBytes(ukey);
     if (MEM_AUDIT_ON) {
-      const bi = bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < UNIT_RELAY_MIN_BYTES ? 2 : 3;
+      const bi = bytes < 16384 ? 0 : bytes < 65536 ? 1 : bytes < 262144 ? 2 : 3;
       this.#unitHistC[bi]++;
       this.#unitHistB[bi] += bytes;
     }

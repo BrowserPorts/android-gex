@@ -69,6 +69,7 @@ export const OPTIONS = [
   // starting at Unix time S.
   ['timeScale',      'GEX_TIME_SCALE',       'timescale',     'GEX_TIME_SCALE',        'num',    'extra', true],
   ['fixedTime',      'GEX_FIXED_TIME',       'fixedtime',     'GEX_FIXED_TIME',        'num',    'extra', true],
+  ['coldEvictMs',    'GEX_COLD_EVICT_MS',    'coldevict',     'GEX_COLD_EVICT_MS',     'num',    'extra', true],
   // A forked child does not copy any inherited region larger than N MiB,
   // leaving those pages zero: a destructive diagnostic (`adoptProcess`).
   ['forkSkip',       'GEX_FORK_SKIP_MIB',    'forkskip',      null,                    'num0',   'extra', true],

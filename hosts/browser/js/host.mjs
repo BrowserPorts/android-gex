@@ -289,9 +289,23 @@ const UNIT_PAGE_MODULES = 4096;
 /** The most unit-cache files the page keeps for its Workers (`#unitFiles`). */
 const UNIT_FILES = 16384;
 /** The most wasm the page-wide unit cache (`#unitModules`) keeps compiled,
- *  and the most entries it holds. */
-const UNIT_MODULE_BYTES = 16 << 20;
-const UNIT_CACHE_MODULES = 256;
+ *  and the most entries it holds (read lazily so env/global overrides apply). */
+function unitModuleBytes() {
+  const raw = globalThis.GEX_UNIT_CACHE_MB ?? globalThis.process?.env?.GEX_UNIT_CACHE_MB;
+  if (raw !== undefined && raw !== '') {
+    const mb = Number(raw);
+    if (Number.isFinite(mb) && mb >= 1) return Math.floor(mb * 1024 * 1024);
+  }
+  return 64 << 20;
+}
+function unitCacheModules() {
+  const raw = globalThis.GEX_UNIT_CACHE_MAX ?? globalThis.process?.env?.GEX_UNIT_CACHE_MAX;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 16) return Math.floor(n);
+  }
+  return 1024;
+}
 /** The most wasm one process's relay cache (`#moduleCache`) keeps: a pc
  *  translated again and again (a dispatch that does not
  *  converge) made a fresh key each time, and an
@@ -4382,7 +4396,9 @@ export class ProcessHost {
               this.#unitModules.set(m.key, m.mod);
               this.#unitBytes += Number(m.key.split(':')[1]);
               const evicted = [];
-              while ((this.#unitBytes > UNIT_MODULE_BYTES || this.#unitModules.size > UNIT_CACHE_MODULES) && this.#unitModules.size > 1) {
+              const maxBytes = unitModuleBytes();
+              const maxMods = unitCacheModules();
+              while ((this.#unitBytes > maxBytes || this.#unitModules.size > maxMods) && this.#unitModules.size > 1) {
                 const oldest = this.#unitModules.keys().next().value;
                 this.#unitBytes -= Number(oldest.split(':')[1]);
                 this.#unitModules.delete(oldest);
