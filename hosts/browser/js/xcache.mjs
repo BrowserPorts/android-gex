@@ -340,9 +340,10 @@ async function withNodeFileLock(dir, name, fn) {
         }
       }
       // Ensure allocated epoch strictly exceeds all lock epochs, prune floors,
-      // published generations, legacy main header, and any legacy `.ord` file.
+      // published generations (validated fail-closed), legacy main header,
+      // and any legacy `.ord` file.
       let seedFloor = maxK > maxFloor ? maxK : maxFloor;
-      const { maxGen } = await scanNodeGenerations(fs, genDir, false);
+      const { maxGen } = await scanNodeGenerations(fs, genDir, true);
       if (maxGen > seedFloor) seedFloor = maxGen;
       const mainOrder = await readNodeFileCommittedOrder(fs, `${dir}/${name}`);
       if (mainOrder > seedFloor) seedFloor = mainOrder;
@@ -569,6 +570,7 @@ export async function xcRead(name) {
       //    ever falling back to an older generation or stale compatibility link.
       // 4. Only consult `${d}/${key}` when no immutable generation above
       //    `maxFloor` exists (legacy pre-generation files).
+      let minAcceptable = 0n;
       for (let attempt = 0; attempt < 4; attempt++) {
         let maxFloor = 0n;
         try {
@@ -586,6 +588,10 @@ export async function xcRead(name) {
         if (liveGens.length > 0) {
           liveGens.sort((a, b) => (a.ord > b.ord ? -1 : a.ord < b.ord ? 1 : 0));
           const top = liveGens[0];
+          // Retain highest observed generation across ENOENT retries: never
+          // downgrade to a lower generation if the higher one disappeared.
+          if (top.ord < minAcceptable) return null;
+          if (top.ord > minAcceptable) minAcceptable = top.ord;
           let genRaw;
           try {
             genRaw = new Uint8Array(await fs.readFile(`${d}/.${key}.gen/${top.entry}`));
@@ -599,6 +605,9 @@ export async function xcRead(name) {
           // to an older generation or compatibility link.
           return null;
         }
+        // If an earlier retry already observed a higher immutable generation,
+        // never fall back to the compatibility link.
+        if (minAcceptable > 0n) return null;
         // No immutable generation above `maxFloor`: check legacy `${d}/${key}`.
         let mainRaw;
         try {
@@ -709,7 +718,11 @@ async function xcWriteChunksStatus(name, chunks, opts = undefined) {
           await fs.link(tmp, genPath);
           linkedGen = true;
         } catch (err) {
-          if (err?.code === 'EEXIST') return 'superseded';
+          if (err?.code === 'EEXIST') {
+            await fs.unlink(tmp).catch(() => {});
+            tmp = '';
+            return 'superseded';
+          }
           throw err;
         }
         await fs.unlink(tmp).catch(() => {});
@@ -816,7 +829,9 @@ export async function xcPrune(prefix, keepName) {
               removed++;
             } catch {}
           });
-        } catch {}
+        } catch (err) {
+          console.error(`[gex] xcache prune skipped ${staleKey}: ${err?.message ?? err}`);
+        }
       }
     } else {
       const d = nodeDir();
@@ -859,6 +874,10 @@ export async function xcPrune(prefix, keepName) {
         for (const staleKey of staleKeys) {
           try {
             await withNodeFileLock(d, staleKey, async (fsLocked, _crypto, myK, lockDir) => {
+              const genDir = `${d}/.${staleKey}.gen`;
+              // Fail closed: validate all authoritative immutable generation
+              // headers BEFORE persisting a prune floor or removing payloads.
+              const { gens } = await scanNodeGenerations(fsLocked, genDir, true);
               // Fail closed: persist the immutable prune floor `${myK}.floor`
               // BEFORE removing any older floor or payload. Any non-EEXIST
               // error aborts pruning for `staleKey`, leaving existing floors
@@ -882,9 +901,7 @@ export async function xcPrune(prefix, keepName) {
               // `.gen/<max>` authoritatively above `maxFloor`, even a suspended
               // pruner later unlinking `${d}/${staleKey}` cannot hide a newer
               // post-prune generation `> myK`.
-              const genDir = `${d}/.${staleKey}.gen`;
               try {
-                const { gens } = await scanNodeGenerations(fsLocked, genDir, false);
                 for (const g of gens) {
                   if (g.ord <= myK) {
                     await fsLocked.unlink(`${genDir}/${g.entry}`).catch(() => {});
@@ -897,7 +914,9 @@ export async function xcPrune(prefix, keepName) {
                 removed++;
               } catch {}
             });
-          } catch {}
+          } catch (err) {
+            console.error(`[gex] xcache prune skipped ${staleKey}: ${err?.message ?? err}`);
+          }
         }
       }
     }

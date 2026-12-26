@@ -421,6 +421,65 @@ test('xcache envelope roundtrip, chunk-boundary invariance, and corruption rejec
     writeFileSync(join(dir, '.suspend-test.gen', '11'), new Uint8Array(64).fill(0x99));
     assert.equal(await xcRead('suspend-test'), null, 'xcRead must never fall back to superseded order 10 when higher generation is unreadable/invalid');
 
+    // 11b. Deterministic disappearance across ENOENT retry (zero test seams):
+    // (1) Generation 10 and 11 both exist; when `.disappear.gen/11` is unlinked
+    //     right after `xcRead` observes it in `readdir` (before `readFile`),
+    //     the ENOENT retry sees generation 10 (< minAcceptable=11) and MUST
+    //     return null rather than downgrading to generation 10 or main link.
+    // (2) When generation 11 disappears because generation 12 replaces it, the
+    //     ENOENT retry discovers generation 12 (>= minAcceptable=11) and returns 12.
+    assert.equal(await xcWrite('disappear-down', pay10, { order: 10n }), true);
+    const rawDis10 = readFileSync(join(dir, 'disappear-down'));
+    assert.equal(await xcWrite('disappear-down', pay11, { order: 11n }), true);
+    // Restore `.disappear-down.gen/10` beside `11` so `10` is discoverable on retry.
+    writeFileSync(join(dir, '.disappear-down.gen', '10'), rawDis10);
+
+    const pay12 = new Uint8Array(512).fill(0xcc);
+    assert.equal(await xcWrite('disappear-up-src', pay12, { order: 12n }), true);
+    const rawDis12 = readFileSync(join(dir, 'disappear-up-src'));
+    assert.equal(await xcWrite('disappear-up', pay10, { order: 10n }), true);
+    assert.equal(await xcWrite('disappear-up', pay11, { order: 11n }), true);
+
+    const runDisappearWorker = (cacheName, replaceWithRaw12) => new Promise((resolve, reject) => {
+      const code = `
+        const { workerData, parentPort } = await import('node:worker_threads');
+        const fsMod = await import('node:fs');
+        const { syncBuiltinESMExports } = await import('node:module');
+        const { xcRead } = await import(${JSON.stringify(xcacheUrl)});
+        const origReadFile = fsMod.promises.readFile;
+        let intercepted = false;
+        fsMod.promises.readFile = async function(path, ...args) {
+          if (!intercepted && typeof path === 'string' && path.endsWith('/.' + workerData.cacheName + '.gen/11')) {
+            intercepted = true;
+            // Remove generation 11 right before the real readFile so it throws ENOENT.
+            fsMod.unlinkSync(path);
+            if (workerData.raw12) {
+              fsMod.writeFileSync(path.replace(/\\/11$/, '/12'), Buffer.from(workerData.raw12));
+            }
+          }
+          return origReadFile.call(this, path, ...args);
+        };
+        syncBuiltinESMExports();
+        const result = await xcRead(workerData.cacheName);
+        parentPort.postMessage({ intercepted, len: result ? result.byteLength : null, first: result ? result[0] : null });
+      `;
+      const w = new Worker(`(async () => { ${code} })()`, {
+        eval: true,
+        workerData: { cacheName, raw12: replaceWithRaw12 ? Array.from(replaceWithRaw12) : null },
+        env: { ...process.env, GEX_XCACHE_DIR: dir },
+      });
+      w.once('message', resolve);
+      w.once('error', reject);
+      w.once('exit', (c) => { if (c !== 0) reject(new Error(`worker exited ${c}`)); });
+    });
+    const downRes = await runDisappearWorker('disappear-down', null);
+    assert.equal(downRes.intercepted, true, 'must deterministically hit ENOENT on observed generation 11');
+    assert.equal(downRes.len, null, 'xcRead must return null instead of downgrading to generation 10 after generation 11 disappears');
+    const upRes = await runDisappearWorker('disappear-up', rawDis12);
+    assert.equal(upRes.intercepted, true, 'must deterministically hit ENOENT on superseded generation 11');
+    assert.equal(upRes.len, 512, 'xcRead retry must discover and return replacement generation 12');
+    assert.equal(upRes.first, 0xcc);
+
     // 12. Concurrent prune safety & suspended-pruner resilience (Node):
     //   (a) writer B capturing X after prune gets order > prune floor (not 1),
     //   (b) writer A resuming with its pre-prune order is rejected as superseded,
@@ -675,8 +734,14 @@ test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalida
     assert.equal(await xcWrite('android17-old00001', new Uint8Array([5, 6, 7, 8])), true);
     writeFileSync(join(dir, `.${keep}.seq`), '2');
     writeFileSync(join(dir, '.android17-old00001.seq'), '1');
-    // Indeterminate corrupt sibling must fail closed and be preserved rather than blindly pruned.
+    // Indeterminate corrupt compatibility sibling must fail closed and be preserved.
     writeFileSync(join(dir, 'android17-corrupt01'), 'stale');
+    // Indeterminate immutable generation with ABSENT compatibility link must fail closed.
+    mkdirSync(join(dir, '.android17-badgen-nolink.gen'), { recursive: true });
+    writeFileSync(join(dir, '.android17-badgen-nolink.gen', '1'), new Uint8Array(12).fill(0x55));
+    // Indeterminate immutable generation with VALID compatibility link must fail closed.
+    assert.equal(await xcWrite('android17-badgen-validlink', new Uint8Array([9, 8, 7, 6])), true);
+    writeFileSync(join(dir, '.android17-badgen-validlink.gen', '2'), new Uint8Array(12).fill(0x66));
     const oldTmp = join(dir, 'android17-keep0001.1234.9999.tmp');
     const liveTmp = join(dir, 'android17-keep0001.5678.live.tmp');
     writeFileSync(oldTmp, 'orphan');
@@ -686,9 +751,23 @@ test('xcPrune removes stale siblings and orphan .tmp files; xcCacheName invalida
     utimesSync(oldTmp, staleDate, staleDate);
 
     const removed = await xcPrune('android17-', keep);
-    assert.equal(removed, 2, 'valid stale sibling + aged .tmp removed; live .tmp & indeterminate file preserved');
+    assert.equal(removed, 2, 'valid stale sibling + aged .tmp removed; live .tmp & indeterminate siblings preserved');
     assert.equal(existsSync(join(dir, 'android17-old00001')), false);
     assert.equal(existsSync(join(dir, 'android17-corrupt01')), true, 'indeterminate sibling must fail closed on prune');
+    assert.equal(existsSync(join(dir, '.android17-badgen-nolink.gen', '1')), true, 'indeterminate generation without link must be preserved');
+    assert.equal(
+      existsSync(join(dir, '.android17-badgen-nolink.lock.d'))
+        && readdirSync(join(dir, '.android17-badgen-nolink.lock.d')).some((f) => f.endsWith('.floor')),
+      false,
+      'failed prune must not publish a .floor marker for badgen-nolink',
+    );
+    assert.equal(existsSync(join(dir, 'android17-badgen-validlink')), true, 'valid link with indeterminate generation must be preserved');
+    assert.equal(existsSync(join(dir, '.android17-badgen-validlink.gen', '2')), true, 'indeterminate generation with valid link must be preserved');
+    assert.equal(
+      readdirSync(join(dir, '.android17-badgen-validlink.lock.d')).some((f) => f.endsWith('.floor')),
+      false,
+      'failed prune must not publish a .floor marker for badgen-validlink',
+    );
     assert.equal(existsSync(join(dir, '.android17-old00001.seq')), false);
     assert.equal(existsSync(join(dir, `.${keep}.seq`)), false);
     assert.equal(existsSync(join(dir, keep)), true);
